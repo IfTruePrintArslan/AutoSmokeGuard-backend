@@ -27,9 +27,17 @@ CONTRACT_KEYS = {
     'max_video_seconds', 'updated_at', 'updated_by', 'runtime',
 }
 RUNTIME_KEYS = {
-    'device', 'segmenter_mode', 'yolo_weights_present',
+    'device', 'detector_model', 'segmenter_mode', 'yolo_weights_present',
     'segmenter_weights_present', 'worker_threads', 'model_metrics',
 }
+
+
+def test_runtime_detector_model_is_an_id_not_a_path(settings):
+    from system_config.serializers import _runtime_snapshot
+    from analysis.services import default_model_name
+    value = _runtime_snapshot()['detector_model']
+    assert value == default_model_name()
+    assert '/' not in value and not value.endswith('.pt')
 
 
 # ---------------------------------------------------------------------------
