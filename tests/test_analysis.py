@@ -55,6 +55,8 @@ from common.storage import analysis_artifact_dir
 from system_config.models import SystemSetting
 from uploads.models import UploadedMedia
 
+from .conftest import signed_media_path
+
 # ---------------------------------------------------------------------------
 # The fake ML core
 # ---------------------------------------------------------------------------
@@ -1282,10 +1284,13 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
     # the client to work it out from `report: null` plus a stopwatch.
     assert body['report_status'] == REPORT_SKIPPED
     assert set(body['media']) == {'media_id', 'filename', 'media_type', 'url'}
-    assert body['media']['url'].startswith('/media/uploads/')
-    assert body['preview_url'] == f'/media/analyses/{job_id}/preview.jpg'
+    # Every media URL is signed and live (security review ASG-04); the path
+    # inside it is what the contract fixes.
+    assert signed_media_path(body['media']['url']).startswith('uploads/')
+    assert (signed_media_path(body['preview_url'])
+            == f'analyses/{job_id}/preview.jpg')
     assert body['annotated_frames']
-    assert all(url.startswith(f'/media/analyses/{job_id}/frames/')
+    assert all(signed_media_path(url).startswith(f'analyses/{job_id}/frames/')
                for url in body['annotated_frames'])
     assert body['report'] is None
     assert body['segmenter_mode'] == 'unet'
@@ -1303,12 +1308,13 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
                           'confidence', 'frame_number', 'timestamp_seconds',
                           'crop_path', 'smoke'}
     assert truck['bounding_box'] == {'x': 412, 'y': 233, 'w': 180, 'h': 140}
-    assert truck['crop_path'].startswith(f'/media/analyses/{job_id}/crops/')
+    assert signed_media_path(truck['crop_path']).startswith(
+        f'analyses/{job_id}/crops/')
     assert set(truck['smoke']) == {'smoke_id', 'mask_path', 'intensity',
                                    'severity', 'confidence', 'area_ratio',
                                    'opacity'}
-    assert truck['smoke']['mask_path'].startswith(
-        f'/media/analyses/{job_id}/masks/')
+    assert signed_media_path(truck['smoke']['mask_path']).startswith(
+        f'analyses/{job_id}/masks/')
     assert truck['smoke']['severity'] == 'high'
 
     car = next(v for v in body['vehicles'] if v['vehicle_type'] == 'car')

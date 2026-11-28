@@ -16,6 +16,7 @@ import importlib
 import logging
 import os
 import struct
+import time
 import zlib
 from pathlib import Path
 
@@ -24,7 +25,9 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 
 from analysis.models import STATUS_DONE, AnalysisResult, default_severity_counts
+from common import media_signing
 from common.middleware import MediaGuardMiddleware
+from common.storage import media_url
 from common.validators import (
     MAX_IMAGE_DIMENSION,
     MAX_IMAGE_PIXELS,
@@ -332,10 +335,13 @@ class TestA01PrivilegeEscalation:
 
 class TestA01MediaGuard:
     """
-    ``/media/`` tree hardening (finding ASG-04).
+    ``/media/`` tree hardening (finding ASG-04) — the path-level half.
 
     The PDF report tree must not be reachable as a static file — it has an
     authenticated endpoint — and no media URL may traverse out of the root.
+    These are properties of the *path*, decided before any signature is
+    looked at; :class:`TestA01SignedMediaUrls` covers the signature half that
+    closed the capability-URL residual risk.
     """
 
     @pytest.mark.parametrize('relative', [
@@ -367,7 +373,12 @@ class TestA01MediaGuard:
         'analyses/5678/masks/smoke.png',
     ])
     def test_legitimate_media_is_still_served(self, relative):
-        """The guard must not break the SPA's <img> sources."""
+        """
+        The guard must not break the SPA's <img> sources.
+
+        Passing the guard is necessary, not sufficient: the request still
+        needs a live signature (:class:`TestA01SignedMediaUrls`).
+        """
         assert MediaGuardMiddleware._denial_reason(relative) is None
 
     def test_report_pdf_is_not_reachable_over_http(self, client, db,
@@ -381,6 +392,20 @@ class TestA01MediaGuard:
         response = client.get(f'/media/{report.report_path}')
         assert response.status_code == 404
 
+    def test_report_pdf_is_not_reachable_even_with_a_valid_signature(
+            self, client, db, user_factory):
+        """The guard runs before, and independently of, the signature."""
+        owner = user_factory()
+        report = generate_report_for_analysis(_make_analysis(owner))
+
+        for spelling in (report.report_path, report.report_path.upper()
+                         .replace('.PDF', '.pdf')):
+            url = media_url(spelling)
+            assert url is not None
+            response = client.get(url)
+            assert response.status_code == 404, spelling
+            assert not response.has_header('X-Accel-Redirect')
+
     def test_owner_can_download_the_pdf_through_the_api(self, db, user_factory):
         """The supported path still returns the bytes."""
         from rest_framework.test import APIClient
@@ -393,6 +418,382 @@ class TestA01MediaGuard:
         response = client.get(f'/api/download-report/{report.report_id}')
         assert response.status_code == 200
         assert response['Content-Type'] == 'application/pdf'
+
+
+@pytest.mark.django_db
+class TestA01SignedMediaUrls:
+    """
+    Signed, expiring ``/media/`` URLs (finding ASG-04, the formerly accepted
+    half).
+
+    Uploads and pipeline artefacts used to be capability URLs: the UUID path
+    alone fetched the file, anonymously and forever.  Every media URL is now
+    ``/media/<path>?exp=<unix>&sig=<hmac>`` and ``common.views.serve_media``
+    refuses anything else with ``403`` — in every configuration, because the
+    route is no longer DEBUG-only and nginx proxies ``/media/`` to it.
+    """
+
+    RELATIVE = 'uploads/7/0b9c8f1e-capture.jpg'
+    OTHER = 'uploads/8/5d2f7a10-other.jpg'
+
+    @pytest.fixture
+    def stored(self, tmp_media):
+        """Two real files under MEDIA_ROOT; returns ``{relative: bytes}``."""
+        files = {}
+        for relative, colour in ((self.RELATIVE, (10, 20, 30)),
+                                 (self.OTHER, (200, 10, 10))):
+            data = make_jpeg_bytes(colour=colour)
+            target = tmp_media / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            files[relative] = data
+        return files
+
+    @staticmethod
+    def _split(url):
+        path, _, query = url.partition('?')
+        params = dict(pair.split('=', 1) for pair in query.split('&'))
+        return path, params['exp'], params['sig']
+
+    @staticmethod
+    def _assert_refused(response, code='media_link_invalid'):
+        assert response.status_code == 403
+        assert response['Content-Type'].startswith('application/json')
+        body = response.json()
+        assert set(body) == {'detail', 'code', 'errors'}
+        assert body['code'] == code
+        assert response['Cache-Control'] == 'no-store'
+        assert not response.has_header('X-Accel-Redirect')
+
+    # --- refusals ----------------------------------------------------------
+
+    def test_unsigned_url_is_refused(self, client, stored):
+        """The pre-fix capability URL no longer works for anybody."""
+        self._assert_refused(client.get(f'/media/{self.RELATIVE}'))
+
+    @pytest.mark.parametrize('query', ['?exp=9999999999', '?sig=abc',
+                                       '?exp=&sig=', '?exp=12x4&sig=abc',
+                                       '?exp=0001&sig=abc'])
+    def test_incomplete_or_malformed_parameters_are_refused(self, client,
+                                                            stored, query):
+        self._assert_refused(client.get(f'/media/{self.RELATIVE}{query}'))
+
+    def test_tampered_signature_is_refused(self, client, stored):
+        path, exp, sig = self._split(media_url(self.RELATIVE))
+        flipped = ('A' if sig[0] != 'A' else 'B') + sig[1:]
+        self._assert_refused(client.get(f'{path}?exp={exp}&sig={flipped}'))
+
+    def test_signature_for_another_path_is_refused(self, client, stored):
+        """A live link to one file is not a key to its neighbours."""
+        _, exp, sig = self._split(media_url(self.OTHER))
+        self._assert_refused(
+            client.get(f'/media/{self.RELATIVE}?exp={exp}&sig={sig}'))
+
+    def test_extended_expiry_is_refused(self, client, stored):
+        """``exp`` is inside the MAC: pushing it forward breaks the sig."""
+        path, exp, sig = self._split(media_url(self.RELATIVE))
+        self._assert_refused(
+            client.get(f'{path}?exp={int(exp) + 3600}&sig={sig}'))
+
+    def test_expired_link_is_refused(self, client, stored):
+        issued = int(time.time()) - media_signing.max_lifetime_seconds() - 60
+        url = media_url(self.RELATIVE, now=issued)
+        _, exp, _ = self._split(url)
+        assert int(exp) < time.time()
+
+        self._assert_refused(client.get(url), code='media_link_expired')
+
+    def test_far_future_expiry_is_refused_even_when_correctly_signed(
+            self, client, stored):
+        """No link may outlive what this server would ever issue."""
+        exp = (int(time.time()) + media_signing.max_lifetime_seconds()
+               + 3600)
+        sig = media_signing.compute_signature(self.RELATIVE, exp)
+        self._assert_refused(
+            client.get(f'/media/{self.RELATIVE}?exp={exp}&sig={sig}'))
+
+    def test_non_canonical_spelling_of_a_signed_path_is_refused(
+            self, client, stored):
+        path, exp, sig = self._split(media_url(self.RELATIVE))
+        respelled = path.replace('/uploads/7/', '/uploads/7/./')
+        self._assert_refused(client.get(f'{respelled}?exp={exp}&sig={sig}'))
+
+    def test_secret_key_rotation_revokes_outstanding_links(
+            self, client, stored, settings):
+        url = media_url(self.RELATIVE)
+        old_key = settings.SECRET_KEY
+        settings.SECRET_KEY = 'rotated-' + 'k' * 50
+
+        # With the old key kept as a fallback, links on screen keep working.
+        settings.SECRET_KEY_FALLBACKS = [old_key]
+        assert client.get(url).status_code == 200
+
+        # Dropping it is the emergency revoke the capability URLs lacked.
+        settings.SECRET_KEY_FALLBACKS = []
+        self._assert_refused(client.get(url))
+
+    @pytest.mark.parametrize('method', ['post', 'put', 'delete'])
+    def test_only_safe_methods_are_allowed(self, client, stored, method):
+        response = getattr(client, method)(media_url(self.RELATIVE))
+        assert response.status_code == 405
+
+    # --- path guard still applies on top of the signature ----------------
+
+    @pytest.mark.parametrize('raw_path', [
+        '../db.sqlite3',
+        '..%2fdb.sqlite3',
+        '%2e%2e/db.sqlite3',
+        'uploads/../../db.sqlite3',
+    ])
+    def test_traversal_is_blocked_even_with_a_valid_signature(
+            self, client, stored, raw_path):
+        from urllib.parse import unquote
+        exp = media_signing.expiry_for()
+        sig = media_signing.compute_signature(unquote(raw_path), exp)
+        response = client.get(f'/media/{raw_path}?exp={exp}&sig={sig}')
+        assert response.status_code == 404
+
+    def test_the_view_repeats_the_guard_without_the_middleware(
+            self, stored, rf):
+        """Defence in depth: removing the middleware must not reopen it."""
+        from common.views import serve_media
+
+        for relative in ('reports/x.pdf', '../db.sqlite3'):
+            exp = media_signing.expiry_for()
+            sig = media_signing.compute_signature(relative, exp)
+            request = rf.get(f'/media/{relative}', {'exp': exp, 'sig': sig})
+            assert serve_media(request, relative).status_code == 404
+
+    def test_missing_file_with_a_valid_signature_is_404(self, client,
+                                                        tmp_media):
+        response = client.get(media_url('uploads/7/gone.jpg'))
+        assert response.status_code == 404
+
+    def test_route_exists_whatever_debug_says(self):
+        """It used to be DEBUG-only — and then nginx served the volume raw."""
+        from django.urls import resolve
+
+        from common.views import serve_media
+
+        assert resolve(f'/media/{self.RELATIVE}').func is serve_media
+
+    # --- serving ------------------------------------------------------------
+
+    def test_valid_link_serves_the_bytes(self, client, stored):
+        response = client.get(media_url(self.RELATIVE))
+
+        assert response.status_code == 200
+        assert b''.join(response.streaming_content) == stored[self.RELATIVE]
+        assert response['Content-Type'] == 'image/jpeg'
+        assert response['X-Content-Type-Options'] == 'nosniff'
+        assert response['Accept-Ranges'] == 'bytes'
+        assert not response.has_header('X-Accel-Redirect')
+
+        directive, max_age = response['Cache-Control'].split(', max-age=')
+        assert directive == 'private'
+        assert 0 < int(max_age) <= media_signing.max_lifetime_seconds()
+
+    def test_cache_lifetime_never_outlives_the_link(self, client, stored,
+                                                    monkeypatch):
+        issued = 1_800_000_000
+        url = media_url(self.RELATIVE, now=issued)
+        exp = int(self._split(url)[1])
+        monkeypatch.setattr(media_signing, '_now', lambda: exp - 90)
+
+        response = client.get(url)
+        assert response.status_code == 200
+        assert response['Cache-Control'] == 'private, max-age=90'
+
+    def test_accel_redirect_hands_the_file_to_nginx(self, client, stored,
+                                                    settings):
+        settings.ASG = {**settings.ASG,
+                        'MEDIA_ACCEL_REDIRECT_PREFIX': '/protected-media/'}
+
+        response = client.get(media_url(self.RELATIVE))
+
+        assert response.status_code == 200
+        assert response['X-Accel-Redirect'] == (
+            f'/protected-media/{self.RELATIVE}')
+        assert response.content == b''
+        # nginx keeps the upstream Content-Type on an internal redirect, so
+        # it must be the file's, not Django's text/html default.
+        assert response['Content-Type'] == 'image/jpeg'
+        assert response['Cache-Control'].startswith('private, max-age=')
+        assert response['X-Content-Type-Options'] == 'nosniff'
+
+    def test_accel_redirect_still_refuses_an_unsigned_request(
+            self, client, stored, settings):
+        settings.ASG = {**settings.ASG,
+                        'MEDIA_ACCEL_REDIRECT_PREFIX': '/protected-media/'}
+        self._assert_refused(client.get(f'/media/{self.RELATIVE}'))
+
+    def test_accel_redirect_percent_encodes_the_path(self, client, tmp_media,
+                                                     settings):
+        """nginx splits X-Accel-Redirect on '?', so the path must be quoted."""
+        settings.ASG = {**settings.ASG,
+                        'MEDIA_ACCEL_REDIRECT_PREFIX': '/protected-media/'}
+        # '?' cannot appear in a Windows filename (CI runs there), so the
+        # on-disk file uses '#' and a space; '?' is checked on the URL alone.
+        relative = 'uploads/7/odd name #1.jpg'
+        target = tmp_media / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(make_jpeg_bytes())
+
+        url = media_url(relative)
+        assert url.startswith('/media/uploads/7/odd%20name%20%231.jpg?exp=')
+        assert media_url('uploads/7/a?b.jpg').startswith(
+            '/media/uploads/7/a%3Fb.jpg?exp=')
+        response = client.get(url)
+
+        assert response.status_code == 200
+        assert response['X-Accel-Redirect'] == (
+            '/protected-media/uploads/7/odd%20name%20%231.jpg')
+
+    # --- Range (runserver has no nginx to do it) ------------------------------
+
+    def test_range_request_gets_partial_content(self, client, stored):
+        data = stored[self.RELATIVE]
+        url = media_url(self.RELATIVE)
+
+        response = client.get(url, HTTP_RANGE='bytes=0-9')
+        assert response.status_code == 206
+        assert response['Content-Range'] == f'bytes 0-9/{len(data)}'
+        assert response['Content-Length'] == '10'
+        assert b''.join(response.streaming_content) == data[:10]
+
+        response = client.get(url, HTTP_RANGE='bytes=-5')
+        assert response.status_code == 206
+        assert b''.join(response.streaming_content) == data[-5:]
+
+        response = client.get(url, HTTP_RANGE='bytes=10-')
+        assert response.status_code == 206
+        assert b''.join(response.streaming_content) == data[10:]
+
+    def test_unsatisfiable_range_is_416(self, client, stored):
+        size = len(stored[self.RELATIVE])
+        response = client.get(media_url(self.RELATIVE),
+                              HTTP_RANGE=f'bytes={size}-')
+        assert response.status_code == 416
+        assert response['Content-Range'] == f'bytes */{size}'
+
+    @pytest.mark.parametrize('header', ['bytes=0-1,4-5', 'items=0-1',
+                                        'bytes=9-2'])
+    def test_ranges_it_does_not_handle_get_the_whole_file(self, client,
+                                                          stored, header):
+        response = client.get(media_url(self.RELATIVE), HTTP_RANGE=header)
+        assert response.status_code == 200
+        assert (b''.join(response.streaming_content)
+                == stored[self.RELATIVE])
+
+    def test_range_is_still_behind_the_signature(self, client, stored):
+        self._assert_refused(client.get(f'/media/{self.RELATIVE}',
+                                        HTTP_RANGE='bytes=0-9'))
+
+    # --- URL stability (cacheability) ---------------------------------------
+
+    def test_expiry_is_rounded_up_to_a_bucket_boundary(self):
+        ttl = media_signing.ttl_seconds()
+        bucket = media_signing.bucket_seconds()
+        for now in (1_800_000_000, 1_800_000_001, 1_800_003_599):
+            exp = media_signing.expiry_for(now)
+            assert exp % bucket == 0
+            assert ttl <= exp - now < ttl + bucket
+
+    def test_urls_are_identical_within_a_bucket(self, settings):
+        bucket = media_signing.bucket_seconds()
+        start = 1_800_000_000 - (1_800_000_000 % bucket)  # a boundary
+
+        first = media_url(self.RELATIVE, now=start + 1)
+        assert media_url(self.RELATIVE, now=start + bucket - 1) == first
+        assert media_url(self.RELATIVE, now=start + bucket + 1) != first
+
+    def test_ttl_and_bucket_come_from_settings(self, settings):
+        settings.ASG = {**settings.ASG, 'MEDIA_URL_TTL_SECONDS': 600,
+                        'MEDIA_URL_BUCKET_SECONDS': 300}
+        assert media_signing.expiry_for(1_000) == 1_800
+        assert media_signing.max_lifetime_seconds() == 900
+
+    # --- emitted by the API, end to end ---------------------------------------
+
+    def test_api_emits_signed_urls_that_work_without_a_login(
+            self, client, db, user_factory, monkeypatch):
+        """
+        The serializer URL fetches anonymously while it is live — that is
+        the point of a signed URL — but only while it is live, and only in
+        the exact form the API emitted.
+        """
+        from rest_framework.test import APIClient
+
+        owner = user_factory()
+        analysis = _make_analysis(owner)
+        api = authenticate(APIClient(), owner)
+
+        clock = [int(time.time())]
+        monkeypatch.setattr(media_signing, '_now', lambda: clock[0])
+
+        first = api.get(f'/api/media/{analysis.media.media_id}').json()['url']
+        again = api.get(f'/api/media/{analysis.media.media_id}').json()['url']
+        assert again == first, 'same bucket must give a byte-identical URL'
+
+        response = client.get(first)  # no Authorization header at all
+        assert response.status_code == 200
+        with analysis.media.file.open('rb') as handle:
+            assert b''.join(response.streaming_content) == handle.read()
+        self._assert_refused(client.get(first.partition('?')[0]))
+
+        clock[0] += media_signing.max_lifetime_seconds() + 1
+        self._assert_refused(client.get(first), code='media_link_expired')
+        fresh = api.get(f'/api/media/{analysis.media.media_id}').json()['url']
+        assert fresh != first
+        assert client.get(fresh).status_code == 200
+
+
+class TestA01SignedMediaSettings:
+    """The ASG-04 knobs refuse values that would silently weaken them."""
+
+    @pytest.mark.parametrize('raw', ['0', '-5', '1.5', 'six hours', '١٢'])
+    def test_lifetime_settings_refuse_garbage(self, monkeypatch, raw):
+        from django.core.exceptions import ImproperlyConfigured
+
+        from config.settings import _env_positive_seconds
+
+        monkeypatch.setenv('ASG_TEST_SECONDS', raw)
+        with pytest.raises(ImproperlyConfigured):
+            _env_positive_seconds('ASG_TEST_SECONDS', 60)
+
+    def test_lifetime_settings_default_when_blank(self, monkeypatch):
+        from config.settings import _env_positive_seconds
+
+        monkeypatch.setenv('ASG_TEST_SECONDS', '  ')
+        assert _env_positive_seconds('ASG_TEST_SECONDS', 60) == 60
+        monkeypatch.setenv('ASG_TEST_SECONDS', '900')
+        assert _env_positive_seconds('ASG_TEST_SECONDS', 60) == 900
+
+    @pytest.mark.parametrize('raw,expected', [
+        ('', ''),
+        ('/protected-media/', '/protected-media/'),
+        ('/protected-media', '/protected-media/'),
+        ('/internal/media/', '/internal/media/'),
+    ])
+    def test_accel_prefix_accepts_location_paths(self, monkeypatch, raw,
+                                                 expected):
+        from config.settings import _env_accel_redirect_prefix
+
+        monkeypatch.setenv('ASG_TEST_PREFIX', raw)
+        assert _env_accel_redirect_prefix('ASG_TEST_PREFIX') == expected
+
+    @pytest.mark.parametrize('raw', ['/', 'protected-media/',
+                                     'http://nginx/protected-media/',
+                                     '/a//b/', '/a/../b/', '/a b/',
+                                     '/media?x=1'])
+    def test_accel_prefix_refuses_anything_else(self, monkeypatch, raw):
+        from django.core.exceptions import ImproperlyConfigured
+
+        from config.settings import _env_accel_redirect_prefix
+
+        monkeypatch.setenv('ASG_TEST_PREFIX', raw)
+        with pytest.raises(ImproperlyConfigured):
+            _env_accel_redirect_prefix('ASG_TEST_PREFIX')
 
 
 # ---------------------------------------------------------------------------

@@ -301,3 +301,31 @@ def sample_files():
         'mp4': make_mp4_bytes(),
         'avi': make_avi_bytes(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Signed media URLs (security review ASG-04)
+# ---------------------------------------------------------------------------
+
+def signed_media_path(url):
+    """
+    The MEDIA_ROOT-relative path a signed ``/media/`` URL points at.
+
+    Asserts on the way that ``url`` has exactly the shape
+    ``common.storage.media_url`` emits — ``/media/<path>?exp=..&sig=..`` —
+    and that its signature is live right now, so a serializer test that
+    goes through this cannot pass on an unsigned or stale URL.
+    """
+    from urllib.parse import parse_qs, unquote, urlsplit
+
+    from common.media_signing import check_signature
+
+    parts = urlsplit(url)
+    assert parts.path.startswith('/media/'), url
+    assert not parts.scheme and not parts.netloc, url
+    query = parse_qs(parts.query, strict_parsing=True)
+    assert set(query) == {'exp', 'sig'}, url
+    relative = unquote(parts.path[len('/media/'):])
+    verdict = check_signature(relative, query['exp'][0], query['sig'][0])
+    assert verdict is None, f'{url}: {verdict}'
+    return relative
