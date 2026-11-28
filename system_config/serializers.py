@@ -23,10 +23,10 @@ The serializer additionally:
 """
 import json
 import logging
-import re
 from pathlib import Path
 
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -35,6 +35,7 @@ from common.validators import (
     SUPPORTED_VIDEO_EXTENSIONS,
 )
 
+from . import rules
 from .models import SystemSetting
 
 logger = logging.getLogger('asg.sysconfig')
@@ -45,7 +46,7 @@ logger = logging.getLogger('asg.sysconfig')
 
 #: Lower-case letters/digits only, 2-5 characters — rejects dots, slashes,
 #: whitespace and anything else that is not a bare extension token.
-FORMAT_TOKEN_RE = re.compile(r'^[a-z0-9]{2,5}$')
+FORMAT_TOKEN_RE = rules.FORMAT_TOKEN_RE
 
 #: What this deployment can actually decode — re-exported from the uploader's
 #: own policy table rather than restated here.
@@ -65,20 +66,7 @@ SUPPORTED_IMAGE_FORMATS = SUPPORTED_IMAGE_EXTENSIONS
 SUPPORTED_VIDEO_FORMATS = SUPPORTED_VIDEO_EXTENSIONS
 
 
-def _normalise_tokens(raw_items):
-    """
-    Lower-case, dot-strip, whitespace-strip and de-duplicate format tokens,
-    preserving first-seen order.
-
-    Pure and side-effect free so both directions of :class:`FormatListField`
-    (and the tests) can share it.
-    """
-    tokens = []
-    for item in raw_items:
-        token = str(item).strip().lstrip('.').lower()
-        if token and token not in tokens:
-            tokens.append(token)
-    return tokens
+_normalise_tokens = rules.normalise_tokens
 
 
 @extend_schema_field(serializers.ListField(child=serializers.CharField()))
@@ -97,12 +85,9 @@ class FormatListField(serializers.Field):
     default_error_messages = {
         'not_a_list': 'Expected a list of format strings (or a comma-separated string).',
         'not_a_string': 'Each format must be a string.',
-        'empty': 'At least one format is required.',
-        'bad_token': (
-            '"{value}" is not a valid format token — use lower-case letters/'
-            'digits only, 2-5 characters, no dots, slashes or whitespace.'
-        ),
-        'unsupported': '"{value}" is not supported. Supported formats: {supported}.',
+        'empty': rules.EMPTY_MESSAGE,
+        'bad_token': rules.BAD_TOKEN_MESSAGE,
+        'unsupported': rules.UNSUPPORTED_MESSAGE,
     }
 
     def __init__(self, whitelist, **kwargs):
@@ -262,14 +247,14 @@ class SystemSettingSerializer(serializers.ModelSerializer):
     allowed_image_formats = FormatListField(whitelist=SUPPORTED_IMAGE_FORMATS)
     allowed_video_formats = FormatListField(whitelist=SUPPORTED_VIDEO_FORMATS)
 
-    max_upload_mb = serializers.IntegerField(min_value=1, max_value=4096)
-    max_video_seconds = serializers.IntegerField(min_value=1, max_value=3600)
-    frame_sample_rate = serializers.IntegerField(min_value=1, max_value=60)
+    max_upload_mb = serializers.IntegerField(min_value=rules.MAX_UPLOAD_MB_MIN, max_value=rules.MAX_UPLOAD_MB_MAX)
+    max_video_seconds = serializers.IntegerField(min_value=rules.MAX_VIDEO_SECONDS_MIN, max_value=rules.MAX_VIDEO_SECONDS_MAX)
+    frame_sample_rate = serializers.IntegerField(min_value=rules.FRAME_SAMPLE_RATE_MIN, max_value=rules.FRAME_SAMPLE_RATE_MAX)
 
-    confidence_threshold = serializers.FloatField(min_value=0.0, max_value=1.0)
-    smoke_mask_threshold = serializers.FloatField(min_value=0.0, max_value=1.0)
-    severity_low_max = serializers.FloatField(min_value=0.0, max_value=1.0)
-    severity_moderate_max = serializers.FloatField(min_value=0.0, max_value=1.0)
+    confidence_threshold = serializers.FloatField(min_value=rules.CONFIDENCE_MIN, max_value=rules.CONFIDENCE_MAX)
+    smoke_mask_threshold = serializers.FloatField(min_value=rules.MASK_THRESHOLD_MIN, max_value=rules.MASK_THRESHOLD_MAX)
+    severity_low_max = serializers.FloatField(min_value=rules.SEVERITY_MIN, max_value=rules.SEVERITY_MAX)
+    severity_moderate_max = serializers.FloatField(min_value=rules.SEVERITY_MIN, max_value=rules.SEVERITY_MAX)
 
     auto_generate_pdf = serializers.BooleanField()
 
@@ -321,12 +306,11 @@ class SystemSettingSerializer(serializers.ModelSerializer):
             'severity_moderate_max',
             getattr(instance, 'severity_moderate_max', None) if instance else None,
         )
-        if low is not None and moderate is not None and low >= moderate:
+        try:
+            rules.check_severity_order(low, moderate)
+        except DjangoValidationError as exc:
             raise serializers.ValidationError({
-                'severity_low_max': (
-                    'severity_low_max must be strictly less than '
-                    'severity_moderate_max.'
-                ),
+                'severity_low_max': exc.messages,
             })
         return attrs
 
