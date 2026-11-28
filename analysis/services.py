@@ -36,6 +36,7 @@ module scope would add seconds to ``manage.py`` startup, would break
 make the test suite impossible to monkeypatch.
 """
 import logging
+import math
 import random
 import time
 from datetime import timedelta
@@ -202,9 +203,16 @@ def retry_on_lock(operation, description, attempts=DB_RETRY_ATTEMPTS):
 # ---------------------------------------------------------------------------
 
 def clamp_float(value, low, high, default=None):
-    """Coerce ``value`` to a float inside ``[low, high]``; ``default`` if junk."""
+    """
+    Coerce ``value`` to a float inside ``[low, high]``; ``default`` if junk.
+
+    An int too large for a float (``float(10**400)``) is out of range, not
+    junk: it clamps to the bound on its own side, like ``1e999`` does.
+    """
     try:
         number = float(value)
+    except OverflowError:
+        number = math.inf if value > 0 else -math.inf
     except (TypeError, ValueError):
         return default
     if number != number:            # NaN — the only value that fails self-equality.
@@ -213,11 +221,23 @@ def clamp_float(value, low, high, default=None):
 
 
 def clamp_int(value, low, high, default=None):
-    """Coerce ``value`` to an int inside ``[low, high]``; ``default`` if junk."""
+    """
+    Coerce ``value`` to an int inside ``[low, high]``; ``default`` if junk.
+
+    Ints are clamped exactly, without a round trip through ``float`` (which
+    overflows for ints beyond ~1e308). Infinities clamp to the bound on their
+    own side; NaN is junk and yields ``default``.
+    """
     try:
-        number = int(float(value))
+        number = int(value) if isinstance(value, int) else float(value)
     except (TypeError, ValueError):
         return default
+    if isinstance(number, float):
+        if number != number:        # NaN
+            return default
+        if math.isinf(number):
+            return high if number > 0 else low
+        number = int(number)
     return min(max(number, low), high)
 
 
