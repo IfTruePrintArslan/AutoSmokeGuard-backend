@@ -128,7 +128,45 @@ _SECRET_KEY_FROM_ENV = os.environ.get('SECRET_KEY', '').strip()
 # publicly known key.  docker-compose.yml already enforces the same rule from
 # the outside (``${SECRET_KEY:?...}``); this covers every other way the app
 # can be started.
-if _SECRET_KEY_FROM_ENV:
+#: Published placeholders (.env.example) that people copy unchanged.  Matched
+#: case-insensitively as a prefix so ``replace-me-...`` variants are caught too.
+_PLACEHOLDER_SECRET_KEY_PREFIXES = (
+    'replace-me',
+    'changeme',
+    'change-me',
+    'django-insecure-',
+)
+
+
+def _secret_key_problem(key):
+    """Why ``key`` is unusable as a production key, or ``None`` if it is fine.
+
+    Mirrors Django's own ``check_secret_key`` heuristics (at least 50
+    characters, at least 5 unique characters, not a ``django-insecure-``
+    key) and adds the placeholders this repository publishes.
+    """
+    lowered = key.lower()
+    if lowered.startswith(_PLACEHOLDER_SECRET_KEY_PREFIXES):
+        return 'it is a published placeholder value, not a real secret'
+    if len(key) < 50:
+        return 'it is shorter than 50 characters (%d)' % len(key)
+    if len(set(key)) < 5:
+        return 'it has fewer than 5 unique characters'
+    return None
+
+
+if _SECRET_KEY_FROM_ENV and not DEBUG and _secret_key_problem(_SECRET_KEY_FROM_ENV):
+    from django.core.exceptions import ImproperlyConfigured
+
+    raise ImproperlyConfigured(
+        'SECRET_KEY is not acceptable when DEBUG=False: %s. It signs every '
+        'JWT this service issues, so a guessable or publicly known key lets '
+        'anyone forge a token for any account. Generate one with:\n'
+        '    python -c "import secrets; print(secrets.token_urlsafe(64))"\n'
+        'and supply it via the SECRET_KEY environment variable or backend/.env.'
+        % _secret_key_problem(_SECRET_KEY_FROM_ENV)
+    )
+elif _SECRET_KEY_FROM_ENV:
     SECRET_KEY = _SECRET_KEY_FROM_ENV
 elif DEBUG:
     SECRET_KEY = INSECURE_DEV_SECRET_KEY
