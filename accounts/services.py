@@ -27,16 +27,24 @@ logger = logging.getLogger('asg.accounts')
 
 def get_client_ip(request):
     """
-    Best-effort caller address for the audit log.
+    The caller's address, as far as this deployment can vouch for it.
 
-    Prefers the first hop recorded in ``X-Forwarded-For`` (the address a
-    reverse proxy/load balancer saw) and falls back to the socket peer
-    address Django itself observed.
+    Delegates to DRF's ``BaseThrottle.get_ident`` — the very method every
+    per-IP throttle keys on — so the audit log always names the address that
+    is actually being rate limited, and there is one definition of "client
+    address" in the project rather than two that can drift.
+
+    That method honours ``REST_FRAMEWORK['NUM_PROXIES']`` (env
+    ``ASG_TRUSTED_PROXIES``, see config/settings.py): with 0 it returns the
+    socket peer (``REMOTE_ADDR``) and ignores ``X-Forwarded-For`` entirely;
+    with N it returns the N-th entry from the *right* of that header, i.e.
+    the address the outermost trusted proxy appended.  This used to return
+    the *first* X-Forwarded-For entry, which is whatever the client chose to
+    send, so a failed-login line could be made to blame any address at all.
     """
-    forwarded = request.META.get('HTTP_X_FORWARDED_FOR')
-    if forwarded:
-        return forwarded.split(',')[0].strip()
-    return request.META.get('REMOTE_ADDR', '')
+    from rest_framework.throttling import BaseThrottle
+
+    return BaseThrottle().get_ident(request) or ''
 
 
 # ---------------------------------------------------------------------------

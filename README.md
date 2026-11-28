@@ -229,6 +229,12 @@ reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 | `DEBUG` | `True` | only the exact string `"True"` enables debug mode |
 | `ALLOWED_HOSTS` | `127.0.0.1,localhost` | comma-separated |
 | `CORS_ORIGINS` | Vite dev (5173) + preview (4173), both `localhost`/`127.0.0.1` | comma-separated allowed browser origins |
+| `ASG_TRUSTED_PROXIES` | `0` | reverse proxies in front of Django that append to `X-Forwarded-For` (`REST_FRAMEWORK['NUM_PROXIES']`); decides the client address every per-IP throttle and the auth audit log use. `0` ignores the header (runserver / direct exposure); **the docker-compose stack must set `1`** (its nginx appends the real peer). Never set it above the real proxy count — the extra hop is client-written and escapes every rate limit. Non-integer values refuse to boot |
+| `ASG_THROTTLE_ANON` | `60/min` | per client address, unauthenticated requests (DRF `anon` scope). All `ASG_THROTTLE_*` rates are `<count>/<period>` (`s`/`sec`/`second(s)`, `m`/`min`/`minute(s)`, `h`/`hour(s)`, `d`/`day(s)`); blank keeps the default, anything else refuses to boot (DRF alone would read `10/month` as ten per *minute*). Over the limit → `429`, `code="throttled"` |
+| `ASG_THROTTLE_USER` | `600/min` | per signed-in user (DRF `user` scope) |
+| `ASG_THROTTLE_LOGIN` | `10/min` | per client address, `POST /api/login` |
+| `ASG_THROTTLE_REGISTER` | `20/hour` | per client address, `POST /api/register` |
+| `ASG_THROTTLE_PASSWORD_RESET` | `5/hour` | per client address, `POST /api/password-reset` |
 | `DATABASE_URL` | unset (→ SQLite at `backend/db.sqlite3`) | a `postgres://`/`postgresql://` URL switches to PostgreSQL |
 | `DB_CONN_MAX_AGE` | `60` | PostgreSQL connection reuse, seconds |
 | `ASG_WORKER_THREADS` | `2` | analysis worker pool size |

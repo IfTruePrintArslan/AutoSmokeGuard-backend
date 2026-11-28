@@ -13,10 +13,12 @@ Reference: https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 import os
+import re
 import tempfile
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlparse
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -38,6 +40,61 @@ def _env_int(name, default):
         return int(os.environ.get(name, default))
     except (TypeError, ValueError):
         return int(default)
+
+
+def _env_trusted_proxies(name, default=0):
+    """
+    Read a reverse-proxy hop count: a non-negative integer.
+
+    Unset or blank means ``default``.  Anything else is refused at import
+    time rather than coerced: this value decides which address every per-IP
+    rate limit keys on, and a silent fallback would either let clients pick
+    their own throttle bucket (too high) or put every proxied client in the
+    proxy's single bucket (too low) without anyone noticing.
+    """
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    if not re.fullmatch(r'\d+', raw, flags=re.ASCII):
+        raise ImproperlyConfigured(
+            f'{name} must be a non-negative integer (the number of reverse '
+            f'proxies in front of Django that append to X-Forwarded-For), '
+            f'got {raw!r}.'
+        )
+    return int(raw)
+
+
+#: Period spellings accepted for a throttle rate.  DRF's
+#: ``SimpleRateThrottle.parse_rate`` only looks at the first letter, so it
+#: would happily read '10/month' as ten per *minute*; an explicit allow-list
+#: refuses that instead of silently loosening the limit.
+_THROTTLE_RATE_RE = re.compile(
+    r'(\d+)\s*/\s*(s|sec|second|seconds|m|min|minute|minutes'
+    r'|h|hour|hours|d|day|days)',
+    flags=re.ASCII,
+)
+
+
+def _env_throttle_rate(name, default):
+    """
+    Read a DRF throttle rate (``'<count>/<period>'``, e.g. ``'10/min'``).
+
+    Unset or blank means ``default``.  A malformed value is refused at import
+    time: DRF only parses rates when a throttled request arrives, so a typo
+    would otherwise surface as a 500 on every request to the endpoint.
+    """
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    match = _THROTTLE_RATE_RE.fullmatch(raw)
+    if match is None:
+        raise ImproperlyConfigured(
+            f"{name} must look like '<count>/<period>' with period one of "
+            f"s/sec/second(s), m/min/minute(s), h/hour(s), d/day(s) "
+            f"(e.g. '10/min'), got {raw!r}."
+        )
+    count, period = match.groups()
+    return f'{int(count)}/{period}'
 
 
 # ---------------------------------------------------------------------------
@@ -404,10 +461,41 @@ REST_FRAMEWORK = {
         'rest_framework.throttling.AnonRateThrottle',
         'rest_framework.throttling.UserRateThrottle',
     ),
+    # Every rate is overridable from the environment (ASG_THROTTLE_<SCOPE>)
+    # so an operator can tune it, or an E2E bench relax it, without a code
+    # change.  'login' / 'register' / 'password_reset' are the per-endpoint
+    # scopes of the throttles in accounts.views.
     'DEFAULT_THROTTLE_RATES': {
-        'anon': '60/min',
-        'user': '600/min',
+        'anon': _env_throttle_rate('ASG_THROTTLE_ANON', '60/min'),
+        'user': _env_throttle_rate('ASG_THROTTLE_USER', '600/min'),
+        'login': _env_throttle_rate('ASG_THROTTLE_LOGIN', '10/min'),
+        'register': _env_throttle_rate('ASG_THROTTLE_REGISTER', '20/hour'),
+        'password_reset': _env_throttle_rate(
+            'ASG_THROTTLE_PASSWORD_RESET', '5/hour',
+        ),
     },
+    # How many reverse proxies in front of Django append to X-Forwarded-For,
+    # i.e. how far from the right-hand end of that header the real client
+    # address sits.  This is what every per-IP throttle keys on (DRF's
+    # BaseThrottle.get_ident) and what the audit log records
+    # (accounts.services.get_client_ip).
+    #
+    #   0  (default) X-Forwarded-For is ignored; the socket peer
+    #      (REMOTE_ADDR) is the client.  Right for runserver and for any
+    #      deployment where clients reach Django directly.
+    #   1  one proxy — the docker-compose stack, whose nginx sets
+    #      ``X-Forwarded-For $proxy_add_x_forwarded_for`` (it *appends* the
+    #      peer it saw), so the last entry is the client.  Set
+    #      ASG_TRUSTED_PROXIES=1 there.
+    #   N  add one per additional appending proxy (e.g. an ALB/CloudFront in
+    #      front of that nginx).
+    #
+    # It must never be left as DRF's default of ``None``: in that mode DRF
+    # keys the throttle on the *entire raw header*, so a client sending a
+    # fresh X-Forwarded-For per request got a fresh bucket every time and
+    # was never rate limited at all.  It must also not exceed the real number
+    # of proxies, or the address it picks is again one the client wrote.
+    'NUM_PROXIES': _env_trusted_proxies('ASG_TRUSTED_PROXIES', 0),
 }
 
 
