@@ -28,6 +28,7 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.settings import api_settings as jwt_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from common.exceptions import error_response
@@ -344,7 +345,13 @@ class RefreshTokenView(APIView):
 
 class LogoutView(APIView):
     """
-    Blacklist the caller's refresh token.
+    Blacklist the caller's OWN refresh token and ignore tokens issued to
+    other accounts.
+
+    A refresh token is only blacklisted when its user-id claim matches the
+    authenticated caller. A token belonging to someone else is logged and
+    left untouched, but the response is still the same 200 — logout must
+    not reveal whether a token is valid or whose it is.
 
     Always answers 200 — a missing, malformed or already-blacklisted token
     is swallowed rather than raised, because a sign-out action must never
@@ -366,7 +373,16 @@ class LogoutView(APIView):
 
         if raw:
             try:
-                RefreshToken(raw).blacklist()
+                token = RefreshToken(raw)
+                owner = str(token.get(jwt_settings.USER_ID_CLAIM))
+                caller = str(getattr(request.user, jwt_settings.USER_ID_FIELD))
+                if owner == caller:
+                    token.blacklist()
+                else:
+                    logger.warning(
+                        'User %s presented a refresh token belonging to another '
+                        'account at logout; ignored', request.user.email,
+                    )
             except TokenError:
                 pass  # already blacklisted / malformed — never fail logout
 

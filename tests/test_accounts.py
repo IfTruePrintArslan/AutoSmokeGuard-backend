@@ -338,6 +338,27 @@ class TestLogout:
         assert reuse.status_code == 401
         assert reuse.data['code'] == 'token_not_valid'
 
+    def test_logout_with_another_accounts_refresh_token_does_not_blacklist_it(
+            self, api, user_factory):
+        user_factory(email='alice@example.com', password=DEFAULT_TEST_PASSWORD)
+        user_factory(email='bob@example.com', password=DEFAULT_TEST_PASSWORD)
+        alice = _login(api, 'alice@example.com')
+        bob = _login(api, 'bob@example.com')
+        bob_refresh = bob.data['refresh']
+        api.credentials(HTTP_AUTHORIZATION=f'Bearer {alice.data["access"]}')
+
+        response = api.post('/api/logout', {'refresh': bob_refresh},
+                            format='json')
+
+        # Same 200 contract as a real sign-out — no leak of whose token it is.
+        assert response.status_code == 200
+        assert response.data == {'detail': 'Signed out.'}
+
+        # Bob's token was not revoked by Alice's logout.
+        reuse = api.post('/api/refresh-token', {'refresh': bob_refresh},
+                         format='json')
+        assert reuse.status_code == 200
+
     def test_logout_twice_still_returns_200(self, api, user_factory):
         user_factory(email='jack@example.com', password=DEFAULT_TEST_PASSWORD)
         login = _login(api, 'jack@example.com')
