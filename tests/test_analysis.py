@@ -958,12 +958,73 @@ def test_no_smoke_means_no_overall_severity(auth_client, media, fake_mlcore):
     response = analyze(auth_client, media)
     analysis = AnalysisResult.objects.get(pk=response.json()['analysis_id'])
 
-    assert analysis.overall_severity == ''
+    assert analysis.overall_severity == 'none'
     assert analysis.total_smoke == 0
 
     body = auth_client.get(
         reverse('analysis-detail', args=[analysis.analysis_id])).json()
-    assert body['overall_severity'] is None
+    assert body['overall_severity'] == 'none'
+
+
+@pytest.mark.django_db
+def test_overall_severity_contract_across_endpoints(auth_client, media_factory):
+    """none = done and clean (incl. legacy ''); null = no verdict / failed."""
+    user = auth_client.user
+    clean = make_analysis(user, media_factory(user, filename='clean.mp4'),
+                          overall_severity='none', total_smoke=0,
+                          severity_counts={'low': 0, 'moderate': 0, 'high': 0})
+    legacy = make_analysis(user, media_factory(user, filename='legacy.mp4'),
+                           overall_severity='', total_smoke=0)
+    running = make_analysis(user, media_factory(user, filename='run.mp4'),
+                            status=STATUS_RUNNING, overall_severity='',
+                            end_time=None)
+    failed = make_analysis(user, media_factory(user, filename='fail.mp4'),
+                           status=STATUS_FAILED, overall_severity='',
+                           end_time=None)
+    expected = {clean: 'none', legacy: 'none', running: None, failed: None}
+
+    for analysis, want in expected.items():
+        aid = analysis.analysis_id
+        detail = auth_client.get(reverse('analysis-detail', args=[aid])).json()
+        status = auth_client.get(reverse('analysis-status', args=[aid])).json()
+        assert detail['overall_severity'] == want
+        assert status['overall_severity'] == want
+
+    def by_id(rows):
+        return {r['analysis_id']: r['overall_severity'] for r in rows}
+
+    history = auth_client.get(reverse('analysis-history')).json()['results']
+    dash = auth_client.get(reverse('dashboard-stats')).json()
+    for rows in (by_id(history), by_id(dash['recent_analyses'])):
+        for analysis, want in expected.items():
+            assert rows[str(analysis.analysis_id)] == want
+
+    # "none" is not a donut slice; the distribution stays low/moderate/high.
+    assert [s['key'] for s in dash['severity_distribution']] == [
+        'low', 'moderate', 'high']
+
+    filtered = auth_client.get(
+        reverse('analysis-history'), {'severity': 'none'}).json()['results']
+    assert {r['analysis_id'] for r in filtered} == {str(clean.analysis_id)}
+
+
+@pytest.mark.django_db
+def test_migration_maps_done_empty_rows_to_none(auth_client, media_factory):
+    import importlib
+
+    from django.apps import apps as django_apps
+    user = auth_client.user
+    done = make_analysis(user, media_factory(user, filename='a.mp4'),
+                         overall_severity='')
+    run = make_analysis(user, media_factory(user, filename='b.mp4'),
+                        status=STATUS_RUNNING, overall_severity='', end_time=None)
+    mod = importlib.import_module(
+        'analysis.migrations.0003_overall_severity_none')
+    mod.clean_done_rows_to_none(django_apps, None)
+    done.refresh_from_db()
+    run.refresh_from_db()
+    assert done.overall_severity == 'none'
+    assert run.overall_severity == ''
 
 
 # ---------------------------------------------------------------------------

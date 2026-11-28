@@ -54,7 +54,13 @@ from uploads.models import UploadedMedia
 
 from . import services
 from .filters import ALLOWED_ORDERING, AnalysisFilterSet
-from .models import STATUS_DONE, STATUS_QUEUED, AnalysisResult, SmokeRegion
+from .models import (
+    STATUS_DONE,
+    STATUS_QUEUED,
+    AnalysisResult,
+    SmokeRegion,
+    public_severity,
+)
 from .serializers import (
     AnalysisConflictSerializer,
     AnalysisDetailSerializer,
@@ -322,7 +328,8 @@ class StatusView(APIView):
             'report_id': row['report__report_id'],
             'total_vehicles': row['total_vehicles'],
             'total_smoke': row['total_smoke'],
-            'overall_severity': row['overall_severity'] or None,
+            'overall_severity': public_severity(
+                row['status'], row['overall_severity']),
         }
         return Response(StatusSerializer(body).data)
 
@@ -389,7 +396,7 @@ class HistoryView(AnalysisListView):
         ),
         parameters=[
             OpenApiParameter('severity', OpenApiTypes.STR,
-                             description='low | moderate | high'),
+                             description='low | moderate | high | none'),
             OpenApiParameter('vehicle_type', OpenApiTypes.STR,
                              description='car | motorcycle | bus | truck — '
                                          'keeps runs containing at least one.'),

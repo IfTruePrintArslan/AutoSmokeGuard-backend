@@ -31,6 +31,8 @@ from rest_framework import serializers
 
 from analysis.serializers import AnalysisDetailSerializer
 
+from analysis.models import public_severity
+
 from .models import GeneratedReport
 
 
@@ -62,8 +64,8 @@ class _ReportRowAnalysisSerializer(serializers.Serializer):
     media = _ReportRowMediaSerializer(read_only=True)
 
     def get_overall_severity(self, analysis) -> str | None:
-        """Severity band, or ``null`` when nothing was detected."""
-        return analysis.overall_severity or None
+        """Severity band, ``"none"`` for a clean completed run, else ``null``."""
+        return public_severity(analysis.status, analysis.overall_severity)
 
 
 class ReportListSerializer(serializers.ModelSerializer):
