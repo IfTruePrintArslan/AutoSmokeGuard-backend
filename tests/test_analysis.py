@@ -1675,6 +1675,31 @@ def test_history_searches_the_filename(auth_client, history_rows):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize('stored, query', [
+    ('ÜNICODE-clip.mp4', 'ünicode'),
+    ('ünicode-clip.mp4', 'ÜNICODE'),
+    ('煙-scene.mp4', '煙'),
+    ('Straße.mp4', 'STRASSE'),
+    ('STRASSE.mp4', 'straße'),
+    ('Plain-ASCII.mp4', 'plain-ascii'),
+])
+def test_history_search_is_unicode_case_insensitive(
+        auth_client, media_factory, stored, query):
+    """Search folds Unicode case the same way on SQLite and PostgreSQL."""
+    hit = make_analysis(auth_client.user,
+                        media_factory(auth_client.user, filename=stored))
+    make_analysis(auth_client.user,
+                  media_factory(auth_client.user, filename='other.mp4'))
+
+    response = auth_client.get(reverse('analysis-history'), {'search': query})
+    assert ids_in(response) == [str(hit.analysis_id)]
+
+    miss = auth_client.get(reverse('analysis-history'),
+                           {'search': query + '-nope'})
+    assert miss.json()['count'] == 0
+
+
+@pytest.mark.django_db
 def test_history_ordering_is_whitelisted(auth_client, history_rows):
     """Known sort keys work; an unknown one is a 400, not a silent default."""
     by_vehicles = auth_client.get(reverse('analysis-history'),
