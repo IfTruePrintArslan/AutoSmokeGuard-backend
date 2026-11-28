@@ -1664,6 +1664,40 @@ def test_history_filters_by_inclusive_date_range(auth_client, history_rows):
 
 
 @pytest.mark.django_db
+def test_history_date_filter_honours_tz_offset(
+        auth_client, history_rows, media_factory):
+    """A UTC+5 row at 20:30Z on the 25th is the 26th locally."""
+    from datetime import datetime, timezone as dt_tz
+    late = make_analysis(
+        auth_client.user, media_factory(auth_client.user, filename='tz.mp4'),
+        overall_severity='low', total_vehicles=1, avg_confidence=0.5,
+        created_at=datetime(2026, 11, 25, 20, 30, tzinfo=dt_tz.utc),
+    )
+    url = reverse('analysis-history')
+    day = {'date_from': '2026-11-26', 'date_to': '2026-11-26'}
+
+    assert str(late.analysis_id) not in ids_in(auth_client.get(url, day))
+    assert str(late.analysis_id) in ids_in(
+        auth_client.get(url, {**day, 'tz_offset': 300}))
+    # Same instant seen from UTC-5 is still the 25th.
+    assert str(late.analysis_id) not in ids_in(
+        auth_client.get(url, {**day, 'tz_offset': -300}))
+    assert str(late.analysis_id) in ids_in(auth_client.get(
+        url, {'date_from': '2026-11-25', 'date_to': '2026-11-25',
+              'tz_offset': -300}))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bad', ['abc', '841', '-841', '1.5'])
+def test_history_rejects_invalid_tz_offset(auth_client, history_rows, bad):
+    """tz_offset must be an integer within -840..840."""
+    response = auth_client.get(
+        reverse('analysis-history'),
+        {'date_from': '2026-11-26', 'tz_offset': bad})
+    assert response.status_code == 400
+
+
+@pytest.mark.django_db
 def test_history_searches_the_filename(auth_client, history_rows):
     """search is a case-insensitive substring of the source filename."""
     hits = auth_client.get(reverse('analysis-history'), {'search': 'TRUCK'})
