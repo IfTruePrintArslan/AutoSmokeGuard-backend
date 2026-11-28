@@ -238,6 +238,76 @@ class TestDeduplication:
 
 
 # ===========================================================================
+# De-duplication must not bypass the *current* upload policy (B-L2-6)
+#
+# A dedup hit returns a row that was accepted under the policy in force when
+# it was first uploaded.  If the admin has since tightened that policy, the
+# same bytes must be rejected exactly as a fresh upload would be.
+# ===========================================================================
+
+@pytest.mark.django_db
+class TestDeduplicationRespectsCurrentLimits:
+
+    def test_unchanged_limits_still_deduplicate_a_video(self, auth_client, sample_files):
+        first = upload_file(auth_client, 'clip.mp4', sample_files['mp4'], 'video/mp4')
+        assert first.status_code == 201
+        media_id = first.data['media_id']
+
+        second = upload_file(auth_client, 'clip-copy.mp4', sample_files['mp4'], 'video/mp4')
+
+        assert second.status_code == 200
+        assert second.data['deduplicated'] is True
+        assert second.data['media_id'] == media_id
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+    def test_lowered_max_video_seconds_rejects_a_duplicate_video(self, auth_client, sample_files, settings_row):
+        first = upload_file(auth_client, 'clip.mp4', sample_files['mp4'], 'video/mp4')
+        assert first.status_code == 201
+        assert VIDEO_DURATION_SECONDS > 1, 'fixture clip is too short to test the limit'
+
+        settings_row.max_video_seconds = 1
+        settings_row.save()
+
+        response = upload_file(auth_client, 'long.mp4', sample_files['mp4'], 'video/mp4')
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'video_too_long'
+        assert 'the limit is 1s' in response.data['detail']
+        # The stored original is untouched; the rejected copy is not persisted.
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+    def test_lowered_max_upload_mb_rejects_a_duplicate(self, auth_client, sample_files, settings_row):
+        # Padded so the stored copy is larger than 1 MB; trailing bytes after
+        # the JPEG end-of-image marker still decode.
+        big = sample_files['jpg'] + (b'\x00' * (2 * ONE_MB))
+        first = upload_file(auth_client, 'big.jpg', big, 'image/jpeg')
+        assert first.status_code == 201
+
+        settings_row.max_upload_mb = 1
+        settings_row.save()
+
+        response = upload_file(auth_client, 'big-copy.jpg', big, 'image/jpeg')
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'file_too_large'
+        assert '1 MB' in response.data['detail']
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+    def test_disallowed_format_rejects_a_duplicate(self, auth_client, sample_files, settings_row):
+        first = upload_file(auth_client, 'photo.jpg', sample_files['jpg'], 'image/jpeg')
+        assert first.status_code == 201
+
+        settings_row.allowed_image_formats = 'png'
+        settings_row.save()
+
+        response = upload_file(auth_client, 'photo-copy.jpg', sample_files['jpg'], 'image/jpeg')
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'invalid_format'
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+
+# ===========================================================================
 # List / detail / delete — ownership, isolation, admin visibility
 # ===========================================================================
 
