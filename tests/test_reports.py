@@ -15,12 +15,16 @@ import re
 import time
 import uuid
 import zlib
+from datetime import datetime, timezone as dt_timezone
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 from PIL import Image
+from reportlab.pdfbase import pdfmetrics
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
 from analysis.models import (
     REPORT_FAILED,
@@ -35,6 +39,7 @@ from analysis.models import (
     default_severity_counts,
 )
 from common.storage import analysis_artifact_dir, from_media_relative
+from reports import pdf as report_pdf
 from reports import services as reports_services
 from reports.models import GeneratedReport
 from reports.services import ReportNotReady, generate_report_for_analysis
@@ -647,9 +652,13 @@ class TestDetectionRowCap:
         report = generate_report_for_analysis(analysis)
         text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
 
-        assert '…and 15 more detection(s), not shown.' in text
-        # Exactly one remainder note -- not one per page the table spills onto.
-        assert text.count('not shown.') == 1
+        note = ('Showing the first 200 of 215 detections — '
+                'full data in the AutoSmokeGuard web app / API.')
+        assert note in text
+        # Stated before the table, not after its last row several pages on.
+        assert text.index(note) < text.index('Vehicle')
+        # Exactly one note -- not one per page the table spills onto.
+        assert text.count('Showing the first') == 1
         assert report.page_count > 1
 
     def test_exactly_200_vehicles_shows_no_remainder_message(self, auth_client):
@@ -660,7 +669,183 @@ class TestDetectionRowCap:
         report = generate_report_for_analysis(analysis)
         text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
 
-        assert 'not shown.' not in text
+        assert 'Showing the first' not in text
+
+
+# ===========================================================================
+# Layout: long filenames wrap at their own break points, never mid-word.
+# ===========================================================================
+
+def _filename_cell():
+    """``(style, width, measure)`` of the summary's 'Source file' value cell."""
+    style = report_pdf._styles()['kv_value_unicode']
+    width = report_pdf.CONTENT_WIDTH / 4.0 - 2 * report_pdf._KV_CELL_PADDING
+    return style, width, lambda s: pdfmetrics.stringWidth(s, style.fontName, style.fontSize)
+
+
+class TestFilenameWrapping:
+
+    def test_the_reported_filename_breaks_after_an_underscore_not_mid_word(self):
+        style, width, _measure = _filename_cell()
+        markup = report_pdf._truncate(
+            'sample_truck_smoking.mp4', fontname=style.fontName,
+            font_size=style.fontSize, max_width=width,
+        )
+        assert markup == 'sample_truck_<br/>smoking.mp4'
+
+    @pytest.mark.parametrize('name', [
+        'sample_truck_smoking.mp4',
+        'clip.mp4',
+        'a_very_long-file.name_for-testing_the-wrapping_behaviour.mp4',
+        'dashcam 2026-11-28 morning commute.mp4',
+        'x' * 60 + '.mp4',            # no break point at all: split by character
+        'ÜNICODE_ファイル_名前.jpg',
+    ])
+    def test_every_line_fits_and_nothing_is_lost(self, name):
+        _style, width, measure = _filename_cell()
+        lines = report_pdf._break_lines(name, width, measure)
+
+        assert ''.join(lines) == name
+        assert all(measure(line) <= width for line in lines)
+        for line in lines[:-1]:
+            # Each line ends at a break point, unless the segment it ends in
+            # was too wide for any line on its own.
+            segment = re.split(r'[_\-./\\ ]', line)[-1]
+            assert line[-1] in report_pdf._FILENAME_BREAK_AFTER or measure(segment) > width * 0.9
+
+    def test_reportlab_keeps_the_prewrapped_lines_as_they_are(self):
+        style, width, _measure = _filename_cell()
+        markup = report_pdf._truncate(
+            'a_very_long-file.name_for-testing.mp4', fontname=style.fontName,
+            font_size=style.fontSize, max_width=width,
+        )
+        _w, height = Paragraph(markup, style).wrap(width, 1000)
+        assert height == pytest.approx(style.leading * (markup.count('<br/>') + 1))
+
+    def test_markup_characters_are_escaped_inside_the_wrapped_value(self):
+        style, width, _measure = _filename_cell()
+        markup = report_pdf._truncate(
+            'a&b_<i>x</i>_smoking_truck.mp4', fontname=style.fontName,
+            font_size=style.fontSize, max_width=width,
+        )
+        assert '<i>' not in markup
+        assert '&amp;' in markup and '&lt;i&gt;' in markup
+
+
+# ===========================================================================
+# Layout: a section heading must never be the last thing on a page.
+# ===========================================================================
+
+class _PageRecordingDoc(SimpleDocTemplate):
+    """Records ``(page, flowable)`` for every flowable as it is drawn."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.placed = []
+
+    def afterFlowable(self, flowable):
+        self.placed.append((self.page, flowable))
+
+
+def _heading_and_next_pages(build_section, title, filler):
+    """
+    Lay out *build_section()* below a *filler*-point spacer and return the
+    page the *title* heading landed on and the page of the first real
+    content drawn after it.
+    """
+    doc = _PageRecordingDoc(
+        BytesIO(), pagesize=report_pdf.PAGE_SIZE,
+        leftMargin=report_pdf.MARGIN, rightMargin=report_pdf.MARGIN,
+        topMargin=report_pdf.MARGIN, bottomMargin=report_pdf.MARGIN,
+    )
+    doc.build([Spacer(1, filler)] + build_section())
+    placed = doc.placed
+    index = next(
+        i for i, (_page, f) in enumerate(placed)
+        if isinstance(f, Paragraph) and f.getPlainText() == title
+    )
+    following = next(
+        page for page, f in placed[index + 1:] if not isinstance(f, Spacer)
+    )
+    return placed[index][0], following
+
+
+#: Filler heights sweeping the bottom of page 1 in 8pt steps, from "plenty
+#: of room" down to "not even the heading fits" (the frame is ~728pt tall).
+_FILLERS = range(440, 728, 8)
+
+
+@pytest.mark.django_db
+class TestHeadingsNeverEndAPage:
+
+    def test_annotated_evidence_heading_stays_with_the_first_frames(self, auth_client):
+        analysis = _make_analysis(auth_client.user)
+        _populate_vehicles(analysis, 4)
+        for frame_number in range(4):
+            _write_frame(analysis, frame_number)
+
+        for filler in _FILLERS:
+            heading_page, content_page = _heading_and_next_pages(
+                lambda: report_pdf._evidence_section(analysis), 'Annotated Evidence', filler,
+            )
+            assert heading_page == content_page, f'orphaned with a {filler}pt filler'
+
+    def test_detections_heading_stays_with_the_table(self, auth_client):
+        analysis = _make_analysis(auth_client.user)
+        _populate_vehicles(analysis, 40)
+
+        for filler in _FILLERS:
+            heading_page, content_page = _heading_and_next_pages(
+                lambda: report_pdf._detections_section(analysis), 'Detections', filler,
+            )
+            assert heading_page == content_page, f'orphaned with a {filler}pt filler'
+
+    def test_methodology_heading_stays_with_its_table(self, auth_client):
+        analysis = _make_analysis(auth_client.user)
+
+        for filler in _FILLERS:
+            heading_page, content_page = _heading_and_next_pages(
+                lambda: report_pdf._methodology_section(analysis), 'Methodology & Thresholds', filler,
+            )
+            assert heading_page == content_page, f'orphaned with a {filler}pt filler'
+
+
+# ===========================================================================
+# Layout: every wall-clock timestamp names its time zone.
+# ===========================================================================
+
+_INSTANT = datetime(2026, 11, 28, 2, 14, 11, tzinfo=dt_timezone.utc)
+
+
+class TestTimestampsAreZoneLabelled:
+
+    def test_utc_is_labelled(self):
+        assert report_pdf._fmt_dt(_INSTANT) == '2026-11-28 02:14:11 UTC'
+
+    def test_a_configured_zone_is_converted_and_labelled(self):
+        with timezone.override('Asia/Karachi'):
+            assert report_pdf._fmt_dt(_INSTANT) == '2026-11-28 07:14:11 PKT'
+
+    def test_a_zone_without_an_abbreviation_is_labelled_by_offset(self):
+        with timezone.override('Asia/Kathmandu'):
+            assert report_pdf._fmt_dt(_INSTANT) == '2026-11-28 07:59:11 UTC+05:45'
+
+    def test_a_missing_value_is_still_an_em_dash(self):
+        assert report_pdf._fmt_dt(None) == '—'
+
+    @pytest.mark.django_db
+    def test_no_unlabelled_timestamp_reaches_the_pdf(self, auth_client):
+        analysis = _make_analysis(auth_client.user)
+        _populate_vehicles(analysis, 3)
+
+        report = generate_report_for_analysis(analysis)
+        text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
+
+        stamp = r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'
+        assert re.search(rf'Generated: {stamp} UTC', text)
+        # Generated, Uploaded, Analysis started, Analysis ended.
+        assert len(re.findall(rf'{stamp} UTC', text)) >= 4
+        assert not re.search(rf'{stamp}(?! UTC)', text)
 
 
 # ===========================================================================
