@@ -128,9 +128,40 @@ def _map_validation_error(err_code, err_message, meta, settings_row):
 # ---------------------------------------------------------------------------
 
 
+#: EXIF Orientation values (tag 0x0112) whose displayed frame is the stored
+#: frame turned on its side: 5-8 transpose the axes, 1-4 do not.
+_AXIS_SWAPPING_ORIENTATIONS = frozenset({5, 6, 7, 8})
+_EXIF_ORIENTATION_TAG = 0x0112
+
+
+def _displayed_size(img):
+    """
+    Return the ``(width, height)`` a viewer shows for ``img``.
+
+    A camera that stores a sideways frame records the rotation in EXIF
+    Orientation rather than rotating the pixels.  The ML pipeline decodes with
+    OpenCV ``IMREAD_COLOR``, which applies that rotation, so detections and
+    previews are in the displayed frame; the reported size has to match it.
+    Only the EXIF block is read here, never the pixels, so this stays a
+    header-cost operation.
+    """
+    width, height = img.size
+    try:
+        orientation = img.getexif().get(_EXIF_ORIENTATION_TAG, 1)
+    except Exception:  # noqa: BLE001 - a malformed EXIF block must not reject the file
+        orientation = 1
+    if orientation in _AXIS_SWAPPING_ORIENTATIONS:
+        return height, width
+    return width, height
+
+
 def probe_image(path):
     """
     Decode the image at ``path`` and return ``(width, height)``.
+
+    The returned size is the *displayed* size: an EXIF Orientation that turns
+    the frame sideways swaps the two dimensions (see :func:`_displayed_size`).
+    The geometry guards run on that same size.
 
     Three gates, cheapest first:
 
@@ -165,7 +196,7 @@ def probe_image(path):
     # -- 1. Header only: reject an oversized canvas before decoding it -------
     try:
         with Image.open(path) as header:
-            width, height = header.size
+            width, height = _displayed_size(header)
     except Image.DecompressionBombError as exc:
         # Pillow refused the geometry outright (declared pixels > 2x limit).
         raise UploadError(
@@ -199,7 +230,7 @@ def probe_image(path):
     # -- 3. Geometry from a fresh handle -------------------------------------
     try:
         with Image.open(path) as reopened:
-            width, height = reopened.size
+            width, height = _displayed_size(reopened)
     except decode_errors as exc:
         raise UploadError(
             'corrupt_file',

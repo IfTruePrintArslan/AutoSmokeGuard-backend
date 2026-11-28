@@ -23,6 +23,7 @@ from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.settings import api_settings
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
@@ -61,38 +62,63 @@ _RESET_REQUESTED_DETAIL = (
 # ---------------------------------------------------------------------------
 # Throttles
 #
-# Each hardcodes its own ``rate`` as a class attribute rather than reading
-# ``DEFAULT_THROTTLE_RATES[scope]`` from settings: ``SimpleRateThrottle``
-# only consults that dict when the class does not already carry a ``rate``,
-# so the limit can live right next to the endpoint it protects instead of a
-# shared settings mapping this agent does not own.
+# Per-client-address limits on the unauthenticated auth endpoints.  Each
+# rate lives in ``REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'][scope]`` (env
+# ``ASG_THROTTLE_<SCOPE>``, see config/settings.py) rather than in a
+# hard-coded ``rate`` attribute, so operators can tune it and an E2E bench
+# can relax it without patching code.
+#
+# "Per client address" means DRF's ``BaseThrottle.get_ident``, which honours
+# ``REST_FRAMEWORK['NUM_PROXIES']`` (env ``ASG_TRUSTED_PROXIES``): only the
+# X-Forwarded-For hop appended by a trusted proxy is believed, never one the
+# client wrote itself.  ``accounts.services.get_client_ip`` delegates to the
+# same method, so the audit log names exactly the address being throttled.
 # ---------------------------------------------------------------------------
 
-class RegisterRateThrottle(AnonRateThrottle):
-    """20 registrations per hour per IP — blunts scripted account creation."""
-
-    scope = 'accounts_register'
-    rate = '20/hour'
-
-
-class LoginRateThrottle(AnonRateThrottle):
-    """10 attempts per minute per IP — blunts credential stuffing."""
-
-    scope = 'accounts_login'
-    rate = '10/min'
-
-
-class PasswordResetRateThrottle(AnonRateThrottle):
+class _ConfiguredAnonRateThrottle(AnonRateThrottle):
     """
-    5 requests per hour per IP.
+    ``AnonRateThrottle`` whose rate is looked up in settings per request.
+
+    ``SimpleRateThrottle.THROTTLE_RATES`` is bound once, when DRF's
+    throttling module is imported, so it never sees a later settings change
+    (``override_settings``, pytest-django's ``settings`` fixture).  Throttle
+    instances are created per request, so reading DRF's live ``api_settings``
+    here costs nothing and keeps the configured rate authoritative.
+    """
+
+    def get_rate(self):
+        self.THROTTLE_RATES = api_settings.DEFAULT_THROTTLE_RATES
+        return super().get_rate()
+
+
+class RegisterRateThrottle(_ConfiguredAnonRateThrottle):
+    """
+    Registrations per client address (default 20/hour) — blunts scripted
+    account creation.
+    """
+
+    scope = 'register'
+
+
+class LoginRateThrottle(_ConfiguredAnonRateThrottle):
+    """
+    Login attempts per client address (default 10/min) — blunts credential
+    stuffing and password brute force.
+    """
+
+    scope = 'login'
+
+
+class PasswordResetRateThrottle(_ConfiguredAnonRateThrottle):
+    """
+    Reset requests per client address (default 5/hour).
 
     The endpoint itself never reveals whether an address has an account, so
     this rate limit is the main defence against it being hammered as an
     enumeration or mail-bombing oracle.
     """
 
-    scope = 'accounts_password_reset'
-    rate = '5/hour'
+    scope = 'password_reset'
 
 
 # ---------------------------------------------------------------------------
