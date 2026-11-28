@@ -541,6 +541,69 @@ class TestA02Cryptography:
         spec.loader.exec_module(module)
         assert module.SECRET_KEY == 'replace-me-with-a-real-secret-key'
 
+    @staticmethod
+    def _load_settings_with_database_url(monkeypatch, database_url, debug,
+                                         name):
+        """Evaluate config/settings.py with a chosen DATABASE_URL and DEBUG."""
+        monkeypatch.setenv('SECRET_KEY', 'aB3$' * 4 + 'zQ9-' * 12)
+        monkeypatch.setenv('DEBUG', debug)
+        monkeypatch.setenv('DATABASE_URL', database_url)
+        monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
+
+        spec = importlib.util.spec_from_file_location(
+            name,
+            Path(__file__).resolve().parent.parent / 'config' / 'settings.py',
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @pytest.mark.parametrize('password', [
+        'replace-me-with-a-real-password',              # .env.example
+        'REPLACE-ME-with-a-real-password',              # case-insensitive
+        'replace%2Dme-with-a-real-password',            # percent-encoded
+    ])
+    def test_placeholder_database_password_is_rejected_when_debug_is_off(
+            self, monkeypatch, password):
+        from django.core.exceptions import ImproperlyConfigured
+
+        url = f'postgresql://asg:{password}@db:5432/asg'
+        with pytest.raises(ImproperlyConfigured, match='DATABASE_URL') as exc:
+            self._load_settings_with_database_url(
+                monkeypatch, url, 'False', '_settings_db_placeholder')
+
+        # The message must never echo the password back.
+        assert password not in str(exc.value)
+
+    def test_real_database_password_is_accepted_when_debug_is_off(
+            self, monkeypatch):
+        url = 'postgresql://asg:q7Vn2xK9mTz4Lw8RbE1sYc@db:5432/asg'
+        module = self._load_settings_with_database_url(
+            monkeypatch, url, 'False', '_settings_db_real')
+
+        assert module.DATABASES['default']['PASSWORD'] == (
+            'q7Vn2xK9mTz4Lw8RbE1sYc')
+        assert module.DATABASES['default']['ENGINE'] == (
+            'django.db.backends.postgresql')
+
+    def test_placeholder_database_password_is_still_fine_with_debug_on(
+            self, monkeypatch):
+        url = 'postgresql://asg:replace-me-with-a-real-password@db:5432/asg'
+        module = self._load_settings_with_database_url(
+            monkeypatch, url, 'True', '_settings_db_debug')
+
+        assert module.DATABASES['default']['PASSWORD'] == (
+            'replace-me-with-a-real-password')
+
+    def test_sqlite_database_url_is_unaffected_by_the_password_guard(
+            self, monkeypatch):
+        module = self._load_settings_with_database_url(
+            monkeypatch, 'sqlite:////tmp/asg-unused.sqlite3', 'False',
+            '_settings_db_sqlite')
+
+        assert module.DATABASES['default']['ENGINE'] == (
+            'django.db.backends.sqlite3')
+
     def test_jwt_signing_key_tracks_secret_key(self, settings):
         """A forged token is only impossible while these two agree."""
         assert settings.SIMPLE_JWT['SIGNING_KEY'] == settings.SECRET_KEY
