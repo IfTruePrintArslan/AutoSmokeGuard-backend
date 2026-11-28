@@ -14,8 +14,12 @@ def _is_admin(user):
     return bool(
         user
         and user.is_authenticated
-        and (getattr(user, 'role', None) == 'admin' or user.is_staff)
+        and getattr(user, 'is_admin', False)
     )
+
+
+#: Public name of the one app-level admin check (``role == 'admin'``).
+is_app_admin = _is_admin
 
 
 def _owner_of(obj):
@@ -37,7 +41,7 @@ def _owner_of(obj):
 
 
 class IsAdminRole(BasePermission):
-    """Allow only administrators (``role == 'admin'`` or ``is_staff``)."""
+    """Allow only administrators (``role == 'admin'``)."""
 
     message = 'Administrator privileges are required for this action.'
 

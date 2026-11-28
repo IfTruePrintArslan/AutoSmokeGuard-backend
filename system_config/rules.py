@@ -1,0 +1,106 @@
+"""
+Single source of truth for what a valid system configuration looks like.
+
+Three layers enforce these rules and all of them import from here so the
+numbers can never drift apart:
+
+* the model (field validators + :meth:`SystemSetting.clean`), which the Django
+  admin form runs;
+* the DRF serializer behind ``PATCH /api/settings``;
+* the analysis pipeline, whose run-time clamps *are* the saved bounds (a
+  value the settings screen accepts is a value a run will honour).
+
+This module must stay import-light: ``analysis.services`` and
+``system_config.models`` both import it.
+"""
+import re
+
+from django.core.exceptions import ValidationError
+
+from common.validators import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    SUPPORTED_VIDEO_EXTENSIONS,
+)
+
+# -- numeric bounds ---------------------------------------------------------
+
+MAX_UPLOAD_MB_MIN = 1
+MAX_UPLOAD_MB_MAX = 4096
+MAX_VIDEO_SECONDS_MIN = 1
+MAX_VIDEO_SECONDS_MAX = 3600
+FRAME_SAMPLE_RATE_MIN = 1
+FRAME_SAMPLE_RATE_MAX = 60
+
+#: Analyses clamp to these; the saved value must therefore live inside them.
+CONFIDENCE_MIN = 0.05
+CONFIDENCE_MAX = 0.95
+MASK_THRESHOLD_MIN = 0.05
+MASK_THRESHOLD_MAX = 0.95
+
+SEVERITY_MIN = 0.0
+SEVERITY_MAX = 1.0
+
+# -- format tokens ----------------------------------------------------------
+
+#: Lower-case letters/digits only, 2-5 characters.
+FORMAT_TOKEN_RE = re.compile(r'^[a-z0-9]{2,5}$')
+
+BAD_TOKEN_MESSAGE = (
+    '"{value}" is not a valid format token — use lower-case letters/'
+    'digits only, 2-5 characters, no dots, slashes or whitespace.'
+)
+UNSUPPORTED_MESSAGE = '"{value}" is not supported. Supported formats: {supported}.'
+EMPTY_MESSAGE = 'At least one format is required.'
+SEVERITY_ORDER_MESSAGE = (
+    'severity_low_max must be strictly less than severity_moderate_max.'
+)
+
+
+def normalise_tokens(raw_items):
+    """Lower-case, dot-strip, whitespace-strip and de-duplicate, in order."""
+    tokens = []
+    for item in raw_items:
+        token = str(item).strip().lstrip('.').lower()
+        if token and token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
+def check_format_tokens(tokens, whitelist):
+    """
+    Validate already-normalised ``tokens``; raise ``ValidationError`` on the
+    first problem.  Returns ``tokens`` for chaining.
+    """
+    if not tokens:
+        raise ValidationError(EMPTY_MESSAGE, code='empty')
+    for token in tokens:
+        if not FORMAT_TOKEN_RE.match(token):
+            raise ValidationError(
+                BAD_TOKEN_MESSAGE.format(value=token), code='bad_token')
+        if token not in whitelist:
+            raise ValidationError(
+                UNSUPPORTED_MESSAGE.format(
+                    value=token, supported=', '.join(whitelist)),
+                code='unsupported')
+    return tokens
+
+
+def validate_format_csv(value, whitelist):
+    """Validate a stored/entered CSV string against ``whitelist``."""
+    check_format_tokens(normalise_tokens((value or '').split(',')), whitelist)
+
+
+def validate_image_formats(value):
+    """Model field validator for ``allowed_image_formats``."""
+    validate_format_csv(value, SUPPORTED_IMAGE_EXTENSIONS)
+
+
+def validate_video_formats(value):
+    """Model field validator for ``allowed_video_formats``."""
+    validate_format_csv(value, SUPPORTED_VIDEO_EXTENSIONS)
+
+
+def check_severity_order(low, moderate):
+    """``low`` must be strictly below ``moderate`` (when both are known)."""
+    if low is not None and moderate is not None and low >= moderate:
+        raise ValidationError(SEVERITY_ORDER_MESSAGE, code='severity_order')

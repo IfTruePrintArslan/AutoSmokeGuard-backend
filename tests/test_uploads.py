@@ -238,6 +238,76 @@ class TestDeduplication:
 
 
 # ===========================================================================
+# De-duplication must not bypass the *current* upload policy (B-L2-6)
+#
+# A dedup hit returns a row that was accepted under the policy in force when
+# it was first uploaded.  If the admin has since tightened that policy, the
+# same bytes must be rejected exactly as a fresh upload would be.
+# ===========================================================================
+
+@pytest.mark.django_db
+class TestDeduplicationRespectsCurrentLimits:
+
+    def test_unchanged_limits_still_deduplicate_a_video(self, auth_client, sample_files):
+        first = upload_file(auth_client, 'clip.mp4', sample_files['mp4'], 'video/mp4')
+        assert first.status_code == 201
+        media_id = first.data['media_id']
+
+        second = upload_file(auth_client, 'clip-copy.mp4', sample_files['mp4'], 'video/mp4')
+
+        assert second.status_code == 200
+        assert second.data['deduplicated'] is True
+        assert second.data['media_id'] == media_id
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+    def test_lowered_max_video_seconds_rejects_a_duplicate_video(self, auth_client, sample_files, settings_row):
+        first = upload_file(auth_client, 'clip.mp4', sample_files['mp4'], 'video/mp4')
+        assert first.status_code == 201
+        assert VIDEO_DURATION_SECONDS > 1, 'fixture clip is too short to test the limit'
+
+        settings_row.max_video_seconds = 1
+        settings_row.save()
+
+        response = upload_file(auth_client, 'long.mp4', sample_files['mp4'], 'video/mp4')
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'video_too_long'
+        assert 'the limit is 1s' in response.data['detail']
+        # The stored original is untouched; the rejected copy is not persisted.
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+    def test_lowered_max_upload_mb_rejects_a_duplicate(self, auth_client, sample_files, settings_row):
+        # Padded so the stored copy is larger than 1 MB; trailing bytes after
+        # the JPEG end-of-image marker still decode.
+        big = sample_files['jpg'] + (b'\x00' * (2 * ONE_MB))
+        first = upload_file(auth_client, 'big.jpg', big, 'image/jpeg')
+        assert first.status_code == 201
+
+        settings_row.max_upload_mb = 1
+        settings_row.save()
+
+        response = upload_file(auth_client, 'big-copy.jpg', big, 'image/jpeg')
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'file_too_large'
+        assert '1 MB' in response.data['detail']
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+    def test_disallowed_format_rejects_a_duplicate(self, auth_client, sample_files, settings_row):
+        first = upload_file(auth_client, 'photo.jpg', sample_files['jpg'], 'image/jpeg')
+        assert first.status_code == 201
+
+        settings_row.allowed_image_formats = 'png'
+        settings_row.save()
+
+        response = upload_file(auth_client, 'photo-copy.jpg', sample_files['jpg'], 'image/jpeg')
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'invalid_format'
+        assert UploadedMedia.objects.filter(user=auth_client.user).count() == 1
+
+
+# ===========================================================================
 # List / detail / delete — ownership, isolation, admin visibility
 # ===========================================================================
 
@@ -371,6 +441,89 @@ class TestPagination:
         assert len(page_two.data['results']) == 5
 
 
+@pytest.mark.django_db
+class TestMediaTypeFilter:
+    """``?media_type=`` narrows the list; junk values are a 400, like history."""
+
+    @staticmethod
+    def _make(user, index, media_type):
+        ext = 'jpg' if media_type == 'image' else 'mp4'
+        filename = f'{media_type}-{index}.{ext}'
+        media = UploadedMedia(
+            user=user,
+            filename=filename,
+            format=ext,
+            media_type=media_type,
+            size_bytes=100,
+            checksum=f'{media_type}-checksum-{index}',
+            width=10,
+            height=10,
+            duration_seconds=2.0 if media_type == 'video' else None,
+        )
+        media.file.save(
+            filename, SimpleUploadedFile(filename, b'x' * 16), save=False,
+        )
+        media.save()
+        return media
+
+    @pytest.fixture
+    def mixed_media(self, auth_client):
+        images = [self._make(auth_client.user, i, 'image') for i in range(2)]
+        videos = [self._make(auth_client.user, i, 'video') for i in range(3)]
+        return auth_client, images, videos
+
+    def test_image_filter_returns_only_images(self, mixed_media):
+        client, images, _videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': 'image'})
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(images)
+        assert {row['media_type'] for row in response.data['results']} == {'image'}
+        assert {row['media_id'] for row in response.data['results']} == {
+            str(m.media_id) for m in images
+        }
+
+    def test_video_filter_returns_only_videos(self, mixed_media):
+        client, _images, videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': 'video'})
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(videos)
+        assert {row['media_type'] for row in response.data['results']} == {'video'}
+        assert {row['media_id'] for row in response.data['results']} == {
+            str(m.media_id) for m in videos
+        }
+
+    def test_unknown_media_type_is_400_with_standard_envelope(self, mixed_media):
+        client, _images, _videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': 'foo'})
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body['code'] == 'validation_error'
+        assert 'media_type' in body['errors']
+        assert set(body) == {'detail', 'code', 'errors'}
+
+    def test_empty_media_type_means_no_filter(self, mixed_media):
+        client, images, videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': ''})
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(images) + len(videos)
+
+    def test_no_media_type_returns_everything(self, mixed_media):
+        client, images, videos = mixed_media
+
+        response = client.get('/api/media')
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(images) + len(videos)
+
+
 # ===========================================================================
 # NFR — acknowledge within 3 seconds
 # ===========================================================================
@@ -391,3 +544,59 @@ class TestUploadPerformance:
 
         assert response.status_code == 201
         assert elapsed < 3.0, f'upload took {elapsed:.2f}s, over the 3s NFR budget'
+
+
+# ===========================================================================
+# EXIF orientation — reported size is the displayed size
+# ===========================================================================
+
+#: EXIF Orientation -> whether the displayed frame is the stored frame turned
+#: on its side.  Values 5-8 transpose the axes; 1-4 do not.
+EXIF_SWAPS_AXES = {1: False, 2: False, 3: False, 4: False, 5: True, 6: True, 7: True, 8: True}
+
+
+@pytest.mark.django_db
+class TestExifOrientation:
+    """
+    The width/height reported for an upload are the oriented frame, the one
+    the ML pipeline (OpenCV ``IMREAD_COLOR``) decodes and the detections refer
+    to.  A sideways JPEG stored 40x20 with orientation 6 displays as 20x40.
+    """
+
+    @pytest.mark.parametrize('orientation', sorted(EXIF_SWAPS_AXES))
+    def test_reported_size_matches_displayed_orientation(self, auth_client, orientation):
+        data = make_jpeg_bytes(width=40, height=20, orientation=orientation)
+
+        response = upload_file(auth_client, 'rotated.jpg', data, 'image/jpeg')
+
+        assert response.status_code == 201
+        expected = (20, 40) if EXIF_SWAPS_AXES[orientation] else (40, 20)
+        assert (response.data['width'], response.data['height']) == expected
+
+        media = UploadedMedia.objects.get(media_id=response.data['media_id'])
+        assert (media.width, media.height) == expected
+
+    def test_orientation_six_sideways_jpeg_reports_portrait_size(self, auth_client):
+        data = make_jpeg_bytes(width=40, height=20, orientation=6)
+
+        response = upload_file(auth_client, 'phone.jpg', data, 'image/jpeg')
+
+        assert response.status_code == 201
+        assert response.data['width'] == 20
+        assert response.data['height'] == 40
+
+    def test_jpeg_without_exif_is_unchanged(self, auth_client):
+        data = make_jpeg_bytes(width=40, height=20)
+
+        response = upload_file(auth_client, 'plain.jpg', data, 'image/jpeg')
+
+        assert response.status_code == 201
+        assert (response.data['width'], response.data['height']) == (40, 20)
+
+    def test_png_is_unchanged(self, auth_client):
+        data = make_png_bytes(width=40, height=20)
+
+        response = upload_file(auth_client, 'plain.png', data, 'image/png')
+
+        assert response.status_code == 201
+        assert (response.data['width'], response.data['height']) == (40, 20)
