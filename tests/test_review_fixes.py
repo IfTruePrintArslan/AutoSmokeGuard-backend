@@ -59,7 +59,12 @@ from reports.models import GeneratedReport
 from reports.services import generate_report_for_analysis
 from uploads.models import UploadedMedia
 
-from .conftest import DEFAULT_TEST_PASSWORD, authenticate, make_jpeg_bytes
+from .conftest import (
+    DEFAULT_TEST_PASSWORD,
+    authenticate,
+    make_jpeg_bytes,
+    signed_media_path,
+)
 
 User = get_user_model()
 
@@ -596,8 +601,8 @@ def test_f10_annotated_frames_survive_the_nested_serialisation(auth_client):
     nested = auth_client.get(
         reverse('report-detail', args=[report.report_id])).json()['analysis']
 
-    assert nested['annotated_frames'] == [
-        f'/media/analyses/{analysis.analysis_id}/frames/0001.jpg']
+    assert [signed_media_path(url) for url in nested['annotated_frames']] == [
+        f'analyses/{analysis.analysis_id}/frames/0001.jpg']
     assert nested['segmenter_mode'] == 'unet'
     assert nested['device'] == 'cpu'
 

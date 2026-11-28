@@ -97,6 +97,51 @@ def _env_throttle_rate(name, default):
     return f'{int(count)}/{period}'
 
 
+def _env_positive_seconds(name, default):
+    """
+    Read a strictly positive whole number of seconds.
+
+    Unset or blank means ``default``.  Anything else that is not a positive
+    integer is refused at import time rather than coerced: these values bound
+    how long a signed media link stays valid, and a silent fallback (or a
+    zero that later divides by zero) would change that lifetime without
+    anyone noticing.
+    """
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return default
+    if not re.fullmatch(r'\d+', raw, flags=re.ASCII) or int(raw) <= 0:
+        raise ImproperlyConfigured(
+            f'{name} must be a positive whole number of seconds, got {raw!r}.'
+        )
+    return int(raw)
+
+
+def _env_accel_redirect_prefix(name):
+    """
+    Read the internal nginx location media is handed off to, or ``''``.
+
+    Blank/unset disables the hand-off and Django streams media itself.  When
+    set it must be an absolute URL path (``/protected-media/``); a trailing
+    slash is added if missing so the value can be concatenated with a
+    relative media path.  Anything that could not be a plain location prefix
+    is refused at import time, because a wrong value here does not fail
+    loudly — nginx simply serves its SPA fallback for every image.
+    """
+    raw = os.environ.get(name, '').strip()
+    if not raw:
+        return ''
+    segments = raw.strip('/').split('/')
+    if (not re.fullmatch(r'/[A-Za-z0-9._~/-]+', raw, flags=re.ASCII)
+            or '//' in raw
+            or any(segment in ('', '.', '..') for segment in segments)):
+        raise ImproperlyConfigured(
+            f'{name} must be an absolute URL path such as '
+            f"'/protected-media/', got {raw!r}."
+        )
+    return raw if raw.endswith('/') else raw + '/'
+
+
 # ---------------------------------------------------------------------------
 # Security — read from environment; fall back to dev-only defaults.
 # In production, set SECRET_KEY, DEBUG=False, and ALLOWED_HOSTS via env vars
@@ -227,9 +272,10 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     # Gates the /media/ tree (blocks the reports/ subtree and any traversal
     # attempt) before anything can serve a file from it. Sits this high on
-    # purpose: it must run ahead of WhiteNoise and ahead of the MEDIA_URL
-    # route config.urls adds under DEBUG. See common.middleware for the
-    # scope of what it does and does not protect (finding ASG-04).
+    # purpose: it must run ahead of WhiteNoise and ahead of the signed-URL
+    # media view config.urls registers (which repeats the same check as
+    # defence in depth). See common.middleware for the scope of what it does
+    # and common.media_signing for the signature layer (finding ASG-04).
     'common.middleware.MediaGuardMiddleware',
     # Rewrites an HTML 404 under /api/ into the {detail, code, errors}
     # envelope (robustness finding §B: a malformed <uuid:...> path parameter
@@ -698,6 +744,24 @@ ASG = {
     'ALLOWED_VIDEO_FORMATS': ['mp4', 'avi', 'mov'],
     # Base URL of the React front end, used to build links in e-mails.
     'FRONTEND_URL': os.environ.get('ASG_FRONTEND_URL', 'http://127.0.0.1:5173'),
+
+    # --- Signed, expiring media URLs (security review ASG-04) -------------
+    # Every /media/ URL the API emits carries ?exp=<unix>&sig=<hmac> and is
+    # refused once exp has passed (see common.media_signing).  exp is
+    # (now + TTL) rounded *up* to the next BUCKET boundary, so every response
+    # inside one bucket hands out byte-identical URLs and the browser cache
+    # keeps working; a link therefore lives between TTL and TTL + BUCKET.
+    'MEDIA_URL_TTL_SECONDS': _env_positive_seconds(
+        'ASG_MEDIA_URL_TTL_SECONDS', 6 * 60 * 60),
+    'MEDIA_URL_BUCKET_SECONDS': _env_positive_seconds(
+        'ASG_MEDIA_URL_BUCKET_SECONDS', 60 * 60),
+    # When set (the docker-compose stack sets '/protected-media/'), a verified
+    # media request is answered with an empty body and
+    # ``X-Accel-Redirect: <prefix><path>`` so nginx streams the file from an
+    # ``internal`` location (Range requests included).  Blank: Django streams
+    # the file itself — runserver, or any deployment without nginx in front.
+    'MEDIA_ACCEL_REDIRECT_PREFIX': _env_accel_redirect_prefix(
+        'ASG_MEDIA_ACCEL_REDIRECT_PREFIX'),
 }
 
 

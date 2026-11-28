@@ -17,16 +17,27 @@ scoped to ``/api/``; ``/admin/``, ``/media/`` and everything else keep
 Django's normal HTML behaviour, which is what a browser fetching those
 actually wants.
 
+Media
+-----
+``/media/<path>`` is served by ``common.views.serve_media`` in *every*
+configuration — DEBUG or not, runserver or gunicorn, with or without nginx in
+front — because that view is where the signed-URL check lives (security
+review ASG-04).  There is deliberately no ``static()`` fallback: an unsigned
+route to the media tree, in any mode, would be the old capability-URL hole.
+
 Reference: https://docs.djangoproject.com/en/6.0/topics/http/urls/
 Reference: https://docs.djangoproject.com/en/6.0/ref/urls/#handler404
 """
+from urllib.parse import urlsplit
+
 from django.conf import settings
-from django.conf.urls.static import static
 from django.contrib import admin
 from django.http import JsonResponse
 from django.urls import include, path
 from django.views import defaults as default_views
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
+
+from common.views import serve_media
 
 #: Requests under this prefix must always be answered with the JSON envelope.
 API_PREFIX = '/api/'
@@ -65,11 +76,28 @@ urlpatterns = [
     path('api/', include('system_config.urls')),
 ]
 
-# In development Django itself serves MEDIA_ROOT (uploaded media, annotated
-# previews, smoke masks, generated PDFs).  In production this is the web
-# server's / object store's job and the helper below returns an empty list.
-if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
+# ---------------------------------------------------------------------------
+# Media — signed, expiring URLs only (security review ASG-04)
+#
+# Registered regardless of DEBUG.  This used to be ``static(MEDIA_URL, ...)``
+# under DEBUG and nothing at all otherwise (nginx read the volume directly);
+# both were unauthenticated, so a media URL was a permanent bearer credential.
+# Now every request must carry the ``exp``/``sig`` pair that
+# ``common.storage.media_url`` mints.  The view either streams the file itself
+# (runserver, no proxy) or, when ``ASG['MEDIA_ACCEL_REDIRECT_PREFIX']`` is set,
+# hands it to nginx with ``X-Accel-Redirect`` — see common/views.py.
+# ``MediaGuardMiddleware`` still runs first and 404s ``reports/`` and any
+# traversal attempt before this route is even resolved.
+#
+# An absolute MEDIA_URL (an object store / CDN) means the files are not served
+# by this process at all, so no route is added — mirroring what Django's own
+# ``static()`` helper does for a non-local prefix.
+# ---------------------------------------------------------------------------
+if settings.MEDIA_URL and not urlsplit(settings.MEDIA_URL).netloc:
+    urlpatterns.append(path(
+        f"{settings.MEDIA_URL.strip('/')}/<path:path>", serve_media,
+        name='media',
+    ))
 
 
 # ---------------------------------------------------------------------------

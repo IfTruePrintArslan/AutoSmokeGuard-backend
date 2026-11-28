@@ -35,6 +35,7 @@ from pathlib import Path
 
 from django.conf import settings
 
+from .media_signing import signed_media_url
 from .validators import file_extension
 
 logger = logging.getLogger('asg.storage')
@@ -250,18 +251,25 @@ def from_media_relative(relative_path):
     return Path(candidate_normalised)
 
 
-def media_url(relative_path):
+def media_url(relative_path, *, now=None):
     """
-    Public URL for a relative media path, or ``None`` when there is no path.
+    Signed, expiring URL for a relative media path, or ``None``.
 
-    Keeps ``MEDIA_URL`` joining in one place so serializers never hand-roll it.
+    Returns ``/media/<path>?exp=<unix>&sig=<token>`` — the only form the
+    media view (``common.views.serve_media``) will serve; an unsigned or
+    stale ``/media/`` URL gets ``403`` (security review finding ASG-04).
+    ``None`` when there is no path, or when the path could never be served
+    because it normalises outside ``MEDIA_ROOT``.
+
+    This is the single place a media URL is built, so every serializer
+    field that exposes one (upload ``url``, ``preview_url``,
+    ``annotated_frames``, ``crop_path``, ``mask_path``) is signed by
+    construction.  Repeated calls inside one expiry bucket return the same
+    string, so the browser cache still works; see
+    :mod:`common.media_signing` for the scheme and its settings.  ``now``
+    (Unix seconds) exists for tests.
     """
-    if not relative_path:
-        return None
-    return posixpath.join(
-        settings.MEDIA_URL.rstrip('/') + '/',
-        str(relative_path).lstrip('/'),
-    )
+    return signed_media_url(relative_path, now=now)
 
 
 def _media_root():

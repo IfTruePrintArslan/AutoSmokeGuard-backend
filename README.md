@@ -98,9 +98,30 @@ The full request/response shapes are frozen in
 | `GET /api/reports`, `GET /api/report/{id}`, `GET /api/download-report/{id}` | `reports.ReportListView` / `ReportDetailView` / `ReportDownloadView` | required (owner) |
 | `GET/PATCH /api/settings` | `system_config.SystemSettingsView` | required (`PATCH` = admin only) |
 | `GET /api/health/`, `GET /health/` (legacy alias) | `health.health_check` | public |
+| `GET /media/{path}?exp=…&sig=…` | `common.views.serve_media` | signed URL (no login; see below) |
 
 Permission classes (`common/permissions.py`): `IsAdminRole`, `IsOwner`,
 `IsOwnerOrAdmin`, `IsAdminOrReadOnly`.
+
+**Media URLs are signed and expire** (security review ASG-04). Every media
+URL the API emits — upload `url`, `preview_url`, `annotated_frames`,
+`crop_path`, `mask_path` — is built by `common.storage.media_url` as
+`/media/<path>?exp=<unix>&sig=<hmac>`: HMAC-SHA256 over the path and expiry,
+keyed from `SECRET_KEY` (`common/media_signing.py`). The SPA shows these in
+`<img src>`, which cannot send a Bearer header, so the link itself is the
+credential — but now only for 6–7 hours (`exp` is rounded up to the hour so
+repeated responses return identical, cacheable URLs), and rotating
+`SECRET_KEY` revokes every outstanding link. `serve_media` answers an unsigned,
+tampered, wrong-path or expired link with `403`
+(`code` `media_link_invalid` / `media_link_expired`), `reports/` and traversal
+attempts with `404` (`MediaGuardMiddleware`, also re-checked in the view), and
+otherwise either streams the file itself (with single-range `Range` support,
+for `<video>` seeking under `runserver`) or, when
+`ASG_MEDIA_ACCEL_REDIRECT_PREFIX` is set, returns an empty body with
+`X-Accel-Redirect` so nginx serves it from an `internal` location. The route
+is registered in every mode — there is no unsigned DEBUG-only media route any
+more. A client must use the URL exactly as received (query string included);
+when one expires, refetching the resource that carried it returns a fresh one.
 
 Every failure uses one envelope (`common/exceptions.py`,
 `api_exception_handler`, wired via `REST_FRAMEWORK['EXCEPTION_HANDLER']`):
@@ -243,6 +264,9 @@ reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely |
 | `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |
+| `ASG_MEDIA_URL_TTL_SECONDS` | `21600` (6 h) | minimum lifetime of a signed `/media/` link. Positive integer; anything else refuses to boot |
+| `ASG_MEDIA_URL_BUCKET_SECONDS` | `3600` | a link's `exp` is rounded *up* to a multiple of this so responses within one bucket return identical (cacheable) URLs; a link lives between TTL and TTL + bucket. Positive integer; anything else refuses to boot |
+| `ASG_MEDIA_ACCEL_REDIRECT_PREFIX` | blank | blank: Django streams verified media itself (runserver, no proxy). Set to the nginx `internal` location (the docker-compose stack uses `/protected-media/`) to hand verified requests to nginx via `X-Accel-Redirect`. **Leave blank whenever clients reach Django directly** — with it set, Django returns an empty body and expects nginx to fill it. Must be an absolute path; anything else refuses to boot |
 | `EMAIL_HOST` | unset (→ console if `DEBUG`, else dummy + check warning `asg.W001`) | SMTP server; setting it selects the SMTP backend |
 | `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` | `587`, empty, empty | SMTP port and credentials |
 | `EMAIL_USE_TLS`, `EMAIL_USE_SSL` | `True`, `False` | only the exact string `"True"` enables; SSL wins over TLS |

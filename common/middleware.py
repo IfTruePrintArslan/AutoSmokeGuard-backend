@@ -7,9 +7,9 @@ and every renderer).  Output goes to the ``asg.request`` logger, which
 ``config.settings.LOGGING`` sends to both the console and the rotating file at
 ``backend/logs/backend.log``.
 
-``MediaGuardMiddleware`` sits in front of the ``/media/`` tree; see its
-docstring for what it does and, just as importantly, what it deliberately does
-not try to do.
+``MediaGuardMiddleware`` sits in front of the ``/media/`` tree and decides
+which paths may ever be served; the signed-URL check that decides *who* may
+fetch them lives in ``common.views.serve_media`` / ``common.media_signing``.
 
 ``ApiErrorEnvelopeMiddleware`` is the last line of defence for the project's
 one-error-shape promise: it rewrites an HTML 404 under ``/api/`` into the
@@ -97,47 +97,48 @@ class RequestLogMiddleware:
 
 class MediaGuardMiddleware:
     """
-    Access control for the ``/media/`` tree (security review finding ASG-04).
+    Path-level gate for the ``/media/`` tree (security review finding ASG-04).
 
-    The problem
-    -----------
-    Everything the pipeline writes for a user lives under ``MEDIA_ROOT`` and is
-    served as a static file: by Django while ``DEBUG`` is on
-    (``config.urls`` appends ``static(MEDIA_URL, ...)``), and by nginx in the
-    container (``location ^~ /media/ { alias /media/; }``).  Neither path
-    performs any authorization at all, so possession of the URL *is* the
-    credential.  Verified live during the review: an unauthenticated ``GET``
-    of another user's ``/media/uploads/<user_id>/<uuid>.jpg`` returns 200 with
-    the footage, and ``/media/reports/<report_id>.pdf`` returns the full PDF.
+    Where it sits
+    -------------
+    Every ``/media/`` request now reaches Django — ``config.urls`` registers
+    ``common.views.serve_media`` in all configurations, and the bundled
+    nginx proxies ``/media/`` to it rather than reading the volume itself —
+    so this middleware is in the request path everywhere, not just under
+    ``runserver``.  Access control is split in two layers:
+
+    * **This guard — which paths may ever be served.**  It runs before URL
+      resolution and knows nothing about signatures.
+    * **The signature — who may fetch an allowed path, and until when.**
+      ``serve_media`` refuses (``403``) any request without a valid,
+      unexpired ``?exp=..&sig=..`` minted by ``common.storage.media_url``;
+      see :mod:`common.media_signing`.  That replaced the old capability-URL
+      model, in which possession of the UUID path was a credential that
+      never expired.
 
     What this middleware does
     -------------------------
-    1. **Blocks the ``reports/`` subtree outright.**  Generated PDFs are the
-       most sensitive artefact in the system — they carry the whole analysis,
-       the source filename and the operator's details — and *nothing* needs to
-       fetch them as a static file.  Both the front end and the API contract
-       use the authenticated ``GET /api/download-report/{report_id}``
-       endpoint, which scopes to the owner and 404s otherwise.  Closing the
-       static route therefore removes an unauthenticated copy of the data with
-       no functional cost.
+    1. **Blocks the ``reports/`` subtree outright** — even with a valid
+       signature (``media_url`` is never asked to sign one, and the view
+       re-applies this check, so neither layer relies on the other).
+       Generated PDFs are the most sensitive artefact in the system — they
+       carry the whole analysis, the source filename and the operator's
+       details — and *nothing* needs to fetch them as a static file.  Both
+       the front end and the API contract use the authenticated
+       ``GET /api/download-report/{report_id}`` endpoint, which scopes to
+       the owner and 404s otherwise.
     2. **Rejects traversal and absolute-path tricks** in the media URL before
        any file handler sees them, including percent-encoded forms.
     3. **Logs** every blocked attempt to ``asg.media`` so the access-control
        failure is visible to an incident responder.
 
-    What it deliberately does not do
-    --------------------------------
-    It does not authenticate ``uploads/`` or ``analyses/``.  Those are
-    referenced by ``<img src=...>`` in the SPA, which cannot attach a Bearer
-    header, so gating them needs signed expiring URLs or a cookie-scoped
-    handler — a design change well beyond a review fix, and one that has to be
-    made in the serializers that emit the URLs.  They remain capability URLs
-    (unguessable UUIDv4 paths); see ``docs/SECURITY_REVIEW.md`` for the
-    residual-risk statement and the production fix.
+    It answers ``404``, not ``403``: a ``403`` would confirm the path exists.
+    (The signature layer's ``403`` carries no such signal — it is decided
+    before the filesystem is consulted.)
 
-    It also only covers the Django-served path.  When nginx serves
-    ``/media/`` directly the request never reaches Django, so the production
-    deployment needs the equivalent nginx rule — documented in the review.
+    The nginx config keeps an equivalent ``/media/reports/`` block of its
+    own, so the report tree stays closed even if a future change stops
+    proxying ``/media/`` to Django.
     """
 
     #: Media subtrees that must never be served as plain static files.

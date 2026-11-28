@@ -24,6 +24,7 @@ from common import validators
 from common.pagination import StandardPagination
 from common.permissions import IsAdminRole, IsOwner, IsOwnerOrAdmin
 from common.storage import (
+    media_url,
     report_path,
     to_media_relative,
     user_media_path,
@@ -587,6 +588,17 @@ class TestStorageHelpers:
         assert pdf.parent.is_dir()
         assert to_media_relative(crop) == 'analyses/an-analysis/crops/a-vehicle.jpg'
         assert to_media_relative(pdf) == 'reports/a-report.pdf'
+
+    @pytest.mark.parametrize('value', [None, '', '/', '.', '../outside.jpg',
+                                       'analyses/../../outside.jpg'])
+    def test_media_url_mints_nothing_for_an_unservable_path(self, value):
+        assert media_url(value) is None
+
+    def test_media_url_signs_the_canonical_spelling(self):
+        """A browser resolves dot segments, so the signed form must too."""
+        url = media_url('/analyses/a//b/./preview.jpg', now=1_800_000_000)
+        assert url.startswith('/media/analyses/a/b/preview.jpg?exp=')
+        assert '&sig=' in url
 
 
 # ===========================================================================
