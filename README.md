@@ -218,12 +218,22 @@ back on its queue after the ML warm-up, oldest first. Every non-terminal row
 carries a `(host, pid, boot)` ownership stamp written in the same statement
 as its status, and the sweep only touches rows whose owner is provably gone,
 so under `gunicorn --workers 2` one worker's restart never disturbs the
-other's jobs. Adoption is a compare-and-swap (`UPDATE ... WHERE status =
-'queued' AND <owner is still the dead one I saw>`), so two workers booting
-together can never both take the same job. Bootstrap is skipped under
-pytest, for non-serving management commands (migrate, spectacular, etc. — see
-`NON_SERVING_COMMANDS`), and in the `runserver` autoreloader's parent
-process, so torch is never loaded twice or raced against a cold migration.
+other's jobs. "Gone" means the process, not the pid: restarting the
+container (`docker compose kill backend`, then `docker compose up -d
+backend`) keeps its hostname but starts a fresh PID namespace, and the new
+workers reuse the dead ones' small pids. So the stamp also records the
+owner's start time (Linux `/proc`, macOS `sysctl`) and, on Linux, its PID
+namespace (`analysis/process_identity.py`), and a row is abandoned when its
+owner's namespace no longer exists, when its pid is now the sweeping process
+itself, or when its pid is held by a process that started at a different
+time. Stamps without those fields (Windows, or rows written by an older
+build) fall back to the host, pid and boot checks. Adoption is a
+compare-and-swap (`UPDATE ... WHERE status = 'queued' AND <owner is still
+the dead one I saw>`), so two workers booting together can never both take
+the same job. Bootstrap is skipped under pytest, for non-serving management
+commands (migrate, spectacular, etc. — see `NON_SERVING_COMMANDS`), and in
+the `runserver` autoreloader's parent process, so torch is never loaded twice
+or raced against a cold migration.
 
 **User-facing failure messages.** `_mark_failed` logs the full exception with
 a traceback but stores only a whitelisted, human sentence

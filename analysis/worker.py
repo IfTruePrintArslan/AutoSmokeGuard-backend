@@ -28,12 +28,15 @@ ships ``gunicorn --workers 2``, so two independent Python processes each run
 their own pool, their own ``AppConfig.ready()`` and their own boot-time
 recovery sweep against one shared database.  Everything in this module that
 touches a row another process might own is therefore scoped by an ownership
-stamp — ``(host, pid, boot)`` written into
+stamp — ``(host, pid, boot)``, plus the owner's start time and PID namespace
+where the platform can report them — written into
 ``settings_snapshot['_runtime']['owner']`` atomically with the status
 transition that creates the obligation.  See the "Job ownership" block below;
 it is what stops one worker's restart from failing another worker's live
 analysis, what stops that analysis from later resurrecting the row it was
-told it had lost, and what lets a restarted process resume a dead process's
+told it had lost, what stops a restarted *container* — same hostname, fresh
+PID namespace, same small pids — from mistaking its new processes for the
+dead ones, and what lets a restarted process resume a dead process's
 never-started (``queued``) jobs without two booting processes both adopting
 the same one (:func:`recover_interrupted_jobs`).
 
@@ -85,6 +88,7 @@ from django.utils import timezone
 from common.storage import analysis_artifact_dir, to_media_relative
 from system_config.models import SystemSetting
 
+from . import process_identity
 from .models import (
     REPORT_FAILED,
     REPORT_GENERATING,
@@ -184,6 +188,12 @@ MANAGEMENT_ENTRYPOINTS = frozenset({
 #: Key inside ``settings_snapshot[RUNTIME_KEY]`` recording which process is
 #: responsible for a non-terminal row.  See :func:`process_owner`.
 OWNER_KEY = 'owner'
+
+#: Owner-stamp keys for the identity a reused pid cannot fake (see
+#: :mod:`analysis.process_identity`).  Present only where the platform can
+#: report them; a stamp without them is judged by host and pid alone.
+OWNER_PROC_START_KEY = 'proc_start'
+OWNER_PID_NS_KEY = 'pid_ns'
 
 #: Default age, in seconds, past which a non-terminal job owned by a process
 #: this host cannot ask about (i.e. one on a *different* host) is presumed
@@ -290,11 +300,33 @@ def user_safe_error(exc):
 #   replaced".  It is cached against ``os.getpid()`` so a ``fork`` (gunicorn
 #   ``--preload``, which this project does not use today but might) gives the
 #   child a fresh identity instead of silently inheriting its parent's.
+#
+# ``boot`` settles pid reuse for *this* process, but the sweep also has to
+# judge *other* pids, and a bare pid cannot be judged reliably: restarting a
+# container (``docker compose kill backend && docker compose up -d backend``)
+# keeps its hostname but starts a fresh PID namespace, so the new gunicorn
+# workers come up on the very pids (24, 25, ...) the killed ones held, and
+# "is pid 24 alive?" says yes about a stranger.  So the stamp also carries,
+# where the platform can report them (:mod:`analysis.process_identity`):
+#
+# * **proc_start** — when the owning process was started (Linux ``/proc``,
+#   macOS ``sysctl``).  A live pid with a different start is someone else.
+# * **pid_ns** — which PID namespace and kernel boot the pid belonged to
+#   (Linux).  A different one means that whole namespace — every process
+#   in it, whatever its pid — has gone.
+#
+# Both are read once per process, like ``boot``, and both are optional: a
+# stamp without them (Windows, an unsupported platform, or a row stamped
+# before they existed) is judged exactly as before, by host and pid.
 # ---------------------------------------------------------------------------
 
 #: ``{pid: boot uuid}`` — one entry, replaced whenever the pid changes.
 _boot_ids = {}
 _boot_id_lock = threading.Lock()
+
+#: ``{pid: {OWNER_PROC_START_KEY: ..., OWNER_PID_NS_KEY: ...}}`` — this
+#: process's own identity markers, cached exactly like :data:`_boot_ids`.
+_process_markers_cache = {}
 
 
 def _boot_id():
@@ -310,14 +342,42 @@ def _boot_id():
         return cached
 
 
+def _process_markers():
+    """
+    This process's start identity and PID-namespace identity.
+
+    A dict with :data:`OWNER_PROC_START_KEY` and :data:`OWNER_PID_NS_KEY`,
+    either of which may be ``None`` where the platform cannot report it.
+    Both are fixed for the life of a process, so they are read once — and
+    re-read after a ``fork``, for the same reason :func:`_boot_id` is.
+    """
+    pid = os.getpid()
+    with _boot_id_lock:
+        cached = _process_markers_cache.get(pid)
+        if cached is None:
+            cached = {
+                OWNER_PROC_START_KEY:
+                    process_identity.process_start_identity(pid),
+                OWNER_PID_NS_KEY: process_identity.pid_namespace_identity(),
+            }
+            _process_markers_cache.clear()
+            _process_markers_cache[pid] = cached
+        return cached
+
+
 def process_owner():
     """This process's ownership stamp, as a JSON-serialisable dict."""
-    return {
+    owner = {
         'host': socket.gethostname(),
         'pid': os.getpid(),
         'boot': _boot_id(),
         'at': timezone.now().isoformat(),
     }
+    for key, value in _process_markers().items():
+        if value is not None:
+            # A copy: the stamp is serialised into a row, the cache is not.
+            owner[key] = dict(value) if isinstance(value, dict) else value
+    return owner
 
 
 def owner_of(snapshot):
@@ -414,6 +474,12 @@ def _queued_row_values(snapshot):
 def process_is_alive(pid):
     """
     ``True`` / ``False`` / ``None`` (unknowable) for "is ``pid`` running?".
+
+    This answers for the pid *slot*, not for any particular process: after
+    pid reuse (a restarted container hands out the same small pids again) it
+    says ``True`` about a stranger.  :func:`_recovery_verdict` therefore
+    checks the owner's recorded identity on top of it, and never relies on
+    this alone when that identity is available.
 
     POSIX uses ``os.kill(pid, 0)``, the standard side-effect-free liveness
     probe: it performs the permission checks and then does nothing.
@@ -1286,6 +1352,26 @@ def _recovery_verdict(row, stale_cutoff):
     is only a progress bar that keeps spinning until the next restart.  Every
     "yes" below therefore needs positive evidence that nothing is behind the
     row.
+
+    On this host, the evidence is checked in this order:
+
+    1. **The owner's PID namespace is gone** (its recorded ``pid_ns`` differs
+       from ours).  A restarted container keeps its hostname but gets a fresh
+       namespace, and when a namespace ends every process in it ends, so the
+       pid is not worth probing at all.
+    2. **The owner's pid is our pid** but its ``boot`` is not ours.  One pid
+       is one process at a time, so the stamp names a process that held this
+       pid before us — the single-process-container case, and the one rule
+       that also holds for stamps written before the identity fields existed.
+    3. **The pid is alive but its start identity differs** from the
+       recorded ``proc_start``: the pid has been reused by someone else.
+    4. Otherwise, the pid probe decides, exactly as it always has.
+
+    Like the pid probe itself, these rules assume a hostname names one PID
+    space at a time: two *live* containers sharing a hostname and one
+    database (``--uts=host``, a fixed ``hostname:``) cannot be told apart by
+    any of this, and were never supported.  Missing or unreadable identity
+    is never evidence; it only falls through to the next rule.
     """
     owner = owner_of(row['settings_snapshot'])
 
@@ -1317,8 +1403,27 @@ def _recovery_verdict(row, stale_cutoff):
             return True, f'owned by host {host!r} and untouched since {started}'
         return False, f'owned by another host ({host!r})'
 
+    # Rule 1: the namespace the pid belonged to has been replaced.
+    markers = _process_markers()
+    if process_identity.same_pid_namespace(
+            owner.get(OWNER_PID_NS_KEY),
+            markers[OWNER_PID_NS_KEY]) is False:
+        return True, (f'its owner (pid {pid}) ran in a PID namespace that no '
+                      f'longer exists (the container or machine restarted)')
+
+    if process_identity.as_pid(pid) == os.getpid():
+        # Rule 2: the boot ids differ (checked above), so this is the
+        # process that had our pid before us.
+        return True, (f'its owner (pid {pid}) is gone: that pid now belongs '
+                      f'to this process')
+
     alive = process_is_alive(pid)
     if alive is True:
+        # Rule 3: something holds the pid, but is it the owner?
+        if process_identity.same_process(
+                owner.get(OWNER_PROC_START_KEY), pid) is False:
+            return True, (f'its owner (pid {pid}) is gone: that pid now '
+                          f'belongs to a different process')
         return False, f'its owner (pid {pid}) is still running on this host'
     if alive is False:
         return True, f'its owning process (pid {pid}) is gone'
@@ -1418,6 +1523,13 @@ def recover_interrupted_jobs():
     when it can show that process is gone.  A row owned by a live sibling is
     left strictly alone.  :func:`_recovery_verdict` holds the rules and the
     reasoning for each.
+
+    "Gone" means the *process*, not the pid.  A restarted container keeps its
+    hostname and reuses the same small pids in a fresh PID namespace, so a
+    pid that answers is not enough: the stamp also records the owner's start
+    time and PID namespace where the platform reports them, and a live pid
+    that does not match them is somebody else
+    (:mod:`analysis.process_identity`).
 
     Why re-queued jobs have no retry budget
     ---------------------------------------
