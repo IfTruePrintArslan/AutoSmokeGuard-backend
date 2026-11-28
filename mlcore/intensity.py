@@ -1,9 +1,18 @@
-"""Smoke feature extraction, density scoring and severity classification.
+"""Smoke feature extraction, detection density, severity scoring and banding.
 
-The segmenter says *where* smoke is; this module says *how bad* it is.  The
-density score is a transparent, hand-weighted combination of five physically
-motivated cues rather than a second learned model, so an assessor can read the
-numbers off a report and understand why a vehicle was flagged.
+The segmenter says *where* smoke is; this module measures it.  Two different
+scalars come out of those measurements and they answer different questions:
+
+* :func:`smoke_density` -- "is this response plume-like enough to count at
+  all?"  It feeds the detection floor ``MIN_SMOKE_DENSITY`` in
+  :mod:`mlcore.pipeline` and nothing else.
+* :func:`severity_score` -- "how bad is this emission?"  It is the value
+  stored as a region's ``intensity`` and the one the admin's severity bands
+  (``severity_low_max`` / ``severity_moderate_max``) are applied to.
+
+Both are transparent, hand-set formulas rather than a second learned model,
+so an assessor can read the numbers off a report and see why a plume was
+graded as it was.
 """
 
 from __future__ import annotations
@@ -23,7 +32,16 @@ SEVERITY_ORDER: tuple[str, ...] = ("low", "moderate", "high")
 _SEVERITY_RANK = {name: i for i, name in enumerate(SEVERITY_ORDER)}
 
 # --------------------------------------------------------------------------- #
-# Density weights
+# Density weights (detection floor only -- NOT severity)
+#
+# smoke_density() used to be the severity score as well.  Measured on real
+# footage it could not do that job: inside its own mask the U-Net is saturated
+# (median mean opacity 0.89), so the opacity term is almost a constant and the
+# score sits at 0.38-0.57 for nearly every region -- 146 of 149 PoVSSeg regions
+# were "moderate"; its rank correlation with the ground-truth smoke coverage of
+# the ROI was 0.06; and false-alarm regions on clean clips scored *higher* than
+# real smoke (AUC 0.30).  It is kept, unchanged, because MIN_SMOKE_DENSITY is
+# one of the four detection floors; severity is scored by severity_score().
 #
 # These sum to 1.0.  Each cue answers a different question about the plume and
 # they were ordered by how strongly a roadworthiness inspector weighs them:
@@ -189,10 +207,12 @@ def _largest_component_stats(binary: np.ndarray) -> tuple[float, float]:
 
 
 def smoke_density(features: Mapping[str, float]) -> float:
-    """Combine plume features into a single severity-ready score in ``[0, 1]``.
+    """Combine plume features into the detection density score in ``[0, 1]``.
 
-    The score is ``W_AREA*area' + W_OPACITY*opacity' + W_DARKNESS*darkness +
-    W_EDGE*edge' + W_COMPACT*compactness`` where the primed terms are the raw
+    Used only by the ``MIN_SMOKE_DENSITY`` detection floor; severity is scored
+    by :func:`severity_score`.  The score is ``W_AREA*area' +
+    W_OPACITY*opacity' + W_DARKNESS*darkness + W_EDGE*edge' +
+    W_COMPACT*compactness`` where the primed terms are the raw
     features passed through saturating / floored ramps (see the module-level
     weight documentation).  Saturation keeps a single extreme cue from pinning
     the score at 1.0 on its own.
@@ -227,25 +247,140 @@ def smoke_density(features: Mapping[str, float]) -> float:
     return round(float(np.clip(score, 0.0, 1.0)), 6)
 
 
-def classify_severity(
-    density: float,
-    low_max: float = 0.33,
-    moderate_max: float = 0.66,
-) -> Severity:
-    """Bucket a density score into the product's three severity levels.
+# --------------------------------------------------------------------------- #
+# Resolution reference
+#
+# Pixel-count measurements (the blob floor in mlcore.pipeline, the plume size
+# term below) were calibrated on 854x480 footage.  Frames *smaller* than that
+# are scaled up to it, so a low-resolution clip is not penalised for having
+# fewer pixels across the same scene.  Frames larger than the reference are
+# NOT scaled down: the failure the blob floor exists for -- a tiny ROI
+# upsampled several times into the U-Net's 256x256 input and painted with
+# smoke -- depends on the ROI's own pixel count, not on the frame's, and scaling
+# the floor up with frame area cut correct PoVSSeg detections (1920x1080 and
+# larger) from 15 to 5 of 90 on the tuning split.
+# --------------------------------------------------------------------------- #
+#: Frame area (pixels) the pixel-count thresholds were calibrated at: 854x480.
+REFERENCE_FRAME_AREA = 854 * 480
+
+
+def reference_pixels(pixels: float, frame_shape: Sequence[int] | None) -> float:
+    """Express a native pixel count at the reference resolution.
+
+    ``pixels * max(1, REFERENCE_FRAME_AREA / (H * W))``: unchanged for frames at
+    or above 854x480, scaled up for smaller ones.  An unknown or degenerate
+    frame shape leaves the count unchanged.
+    """
+    value = float(pixels)
+    try:
+        area = float(int(frame_shape[0]) * int(frame_shape[1]))  # type: ignore[index]
+    except (TypeError, ValueError, IndexError):
+        return value
+    if area <= 0.0:
+        return value
+    return value * max(1.0, REFERENCE_FRAME_AREA / area)
+
+
+# --------------------------------------------------------------------------- #
+# Severity score
+#
+#     severity = detection_confidence * (W_SEV_SIZE * size + W_SEV_DARKNESS * darkness)
+#
+#   size        Plume area, log-scaled: 0 at SEVERITY_SIZE_MIN_PIXELS (64 px,
+#               the measurement floor), 1 at SEVERITY_SIZE_FULL_PIXELS (16384
+#               px, a 128x128 plume), in pixels at the reference resolution.
+#               Log because plume area spans three orders of magnitude.
+#   darkness    1 - mean luminance inside the plume (the Ringelmann idea:
+#               black soot is a worse emission than white vapour).
+#   confidence  The vehicle detector's confidence.  An evidence weight: a
+#               plume hanging off a box YOLO is unsure is a vehicle cannot be
+#               graded "high".  This is what keeps false alarms low -- they
+#               sit on small, distant, low-confidence detections.
+#
+# How it was chosen (tuning split only; S/lanes/MLOP, ML_OPERATING_POINT.md
+# "Shipped changes"): candidates were absolute and relative plume area, plume
+# extent relative to the vehicle, darkness, opacity, compactness, edge
+# density, temporal persistence (track hit fraction) and the old density.
+# Relative-to-vehicle extent did not track ground truth (the segmenter
+# over-paints small ROIs); persistence added nothing once the blob floor was
+# in; area alone did not separate false alarms; darkness alone ranked
+# shadows above smoke.  The product above did all three jobs: on held-out
+# PoVSSeg ROIs its rank correlation with ground-truth smoke coverage is
+# 0.33 [0.14, 0.50] (old density 0.06), and it scores ROIs on real smoke
+# above ROIs off it (AUC 0.80 [0.69, 0.90]; old 0.62).
+# --------------------------------------------------------------------------- #
+#: Weight of the plume-size term.
+W_SEV_SIZE = 0.6
+#: Weight of the darkness term.
+W_SEV_DARKNESS = 0.4
+#: Plume area (reference pixels) at which the size term starts above 0.
+SEVERITY_SIZE_MIN_PIXELS = 64.0
+#: Plume area (reference pixels) at which the size term saturates at 1.
+SEVERITY_SIZE_FULL_PIXELS = 16384.0
+
+#: Default band edges for :func:`severity_score`, inclusive ("at or below").
+#: Tuning-split terciles of the score over real-smoke regions (0.502 / 0.653,
+#: rounded).  SystemSetting carries the live values.
+DEFAULT_SEVERITY_LOW_MAX = 0.50
+DEFAULT_SEVERITY_MODERATE_MAX = 0.65
+
+
+def severity_score(
+    features: Mapping[str, float],
+    detection_confidence: float,
+    frame_shape: Sequence[int] | None,
+) -> float:
+    """How bad one smoke region is, in ``[0, 1]`` (see the block comment above).
 
     Args:
-        density: Score from :func:`smoke_density`.
-        low_max: Upper bound (exclusive) of ``"low"``.
-        moderate_max: Upper bound (exclusive) of ``"moderate"``.
+        features: The mapping returned by :func:`extract_features`.
+        detection_confidence: The vehicle detector's confidence for the box the
+            region hangs off, ``0..1``.
+        frame_shape: ``.shape`` of the frame the ROI was cut from; used to put
+            the plume area on the reference resolution.
+
+    Returns:
+        The score, rounded to 6 decimals; ``0.0`` when there is no plume.
+    """
+    if not features or float(features.get("mask_pixels", 0.0)) < 1.0:
+        return 0.0
+    plume = reference_pixels(float(features["mask_pixels"]), frame_shape)
+    size = np.log(max(plume, 1.0) / SEVERITY_SIZE_MIN_PIXELS) / np.log(
+        SEVERITY_SIZE_FULL_PIXELS / SEVERITY_SIZE_MIN_PIXELS
+    )
+    size = float(np.clip(size, 0.0, 1.0))
+    darkness = float(np.clip(float(features.get("darkness", 0.0)), 0.0, 1.0))
+    confidence = float(np.clip(float(detection_confidence or 0.0), 0.0, 1.0))
+    score = confidence * (W_SEV_SIZE * size + W_SEV_DARKNESS * darkness)
+    return round(float(np.clip(score, 0.0, 1.0)), 6)
+
+
+def classify_severity(
+    score: float,
+    low_max: float = DEFAULT_SEVERITY_LOW_MAX,
+    moderate_max: float = DEFAULT_SEVERITY_MODERATE_MAX,
+) -> Severity:
+    """Bucket a severity score into the product's three severity levels.
+
+    The edges are **inclusive**, exactly as the settings screen and
+    :meth:`system_config.models.SystemSetting.severity_for` define them: a
+    score at or below ``low_max`` is ``"low"``, at or below ``moderate_max``
+    is ``"moderate"``, above it ``"high"``.  (This used to be exclusive here
+    and inclusive in the web layer, so a score exactly on an edge could be
+    labelled differently per region and overall.)
+
+    Args:
+        score: Score from :func:`severity_score`.
+        low_max: Inclusive upper bound of ``"low"``.
+        moderate_max: Inclusive upper bound of ``"moderate"``.
 
     Returns:
         ``"low"``, ``"moderate"`` or ``"high"``.
     """
-    value = float(np.clip(density, 0.0, 1.0))
-    if value < float(low_max):
+    value = float(np.clip(score, 0.0, 1.0))
+    if value <= float(low_max):
         return "low"
-    if value < float(moderate_max):
+    if value <= float(moderate_max):
         return "moderate"
     return "high"
 

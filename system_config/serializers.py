@@ -256,8 +256,10 @@ class SystemSettingSerializer(serializers.ModelSerializer):
 
     confidence_threshold = serializers.FloatField(min_value=rules.CONFIDENCE_MIN, max_value=rules.CONFIDENCE_MAX)
     smoke_mask_threshold = serializers.FloatField(min_value=rules.MASK_THRESHOLD_MIN, max_value=rules.MASK_THRESHOLD_MAX)
-    severity_low_max = serializers.FloatField(min_value=rules.SEVERITY_MIN, max_value=rules.SEVERITY_MAX)
-    severity_moderate_max = serializers.FloatField(min_value=rules.SEVERITY_MIN, max_value=rules.SEVERITY_MAX)
+    severity_low_max = serializers.FloatField(min_value=rules.SEVERITY_MIN, max_value=rules.SEVERITY_MAX,
+                                              help_text=rules.SEVERITY_LOW_MAX_HELP)
+    severity_moderate_max = serializers.FloatField(min_value=rules.SEVERITY_MIN, max_value=rules.SEVERITY_MAX,
+                                                   help_text=rules.SEVERITY_MODERATE_MAX_HELP)
 
     auto_generate_pdf = serializers.BooleanField()
 

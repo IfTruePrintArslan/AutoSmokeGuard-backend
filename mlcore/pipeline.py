@@ -23,7 +23,15 @@ import numpy as np
 from .annotate import draw, save_frame
 from .config import MLConfig, device_string
 from .detector import VehicleDetector
-from .intensity import aggregate, classify_severity, extract_features, severity_rank, smoke_density
+from .intensity import (
+    REFERENCE_FRAME_AREA,
+    aggregate,
+    classify_severity,
+    extract_features,
+    severity_rank,
+    severity_score,
+    smoke_density,
+)
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .tracking import VehicleTracker, persistent_tracks
@@ -154,6 +162,59 @@ MIN_SMOKE_BLOB_RATIO = 0.018
 MIN_SMOKE_BLOB_PIXELS = 64
 MIN_MEASURABLE_ROI_SIDE = 12
 MIN_SMOKE_DENSITY = 0.15
+
+# --------------------------------------------------------------------------- #
+# Blob size floor (resolution-scaled)
+#
+# MIN_SMOKE_BLOB_PIXELS above is a measurement-validity floor and stays the
+# absolute minimum.  On top of it the largest blob must reach
+# SMOKE_BLOB_FLOOR_PIXELS at the 854x480 reference resolution; smaller frames
+# get a proportionally smaller floor (by frame area), larger frames keep 1024:
+#
+#     floor = clamp(1024 * H*W / (854*480), 64, 1024)
+#
+# Why: busy-traffic false alarms come from small, distant vehicles (confirmed
+# tracks median 70 px wide) whose "plume" is a few hundred pixels of road the
+# segmenter paints after upsampling a tiny ROI; real alarms come from large,
+# close vehicles (median 469 px).  Evaluation (S/lanes/MLOP,
+# ML_OPERATING_POINT.md "Shipped changes"; tuning split 50 smoky / 33 clean
+# clips, held-out split 18 smoky / 20 clean clips from separate sources):
+#
+#     held-out              64 (was)     this floor
+#     smoky clips alarmed   5/18         5/18
+#     clean clips alarmed   9/20         4/20   (delta -25 pts, CI [-45, -5])
+#     busy traffic          7/8          3/8
+#     PoVSSeg flag on smoke 10/60        9/60
+#
+# Why the floor is not scaled *up* for large frames: the failure depends on the
+# ROI's own pixel count, not the frame's; scaling up with frame area cut
+# correct PoVSSeg detections (1920x1080+) from 15 to 5 of 90 on the tuning
+# split.  Why it is scaled *down* for small ones: a fixed 1024 dropped the
+# 270x480 portrait stack-smoke fixture whose plume blobs are ~1100 px.
+#
+# Known cost: distant smoking vehicles are no longer judged at all, and the
+# 640x480 sedan fixture is no longer alarmed (its alarm rested on one 129 px
+# response at a hit fraction of exactly 5/16).  Harnesses that import the
+# floors must call smoke_blob_floor() -- MIN_SMOKE_BLOB_PIXELS alone no longer
+# describes the product.
+# --------------------------------------------------------------------------- #
+#: Largest-blob floor at the 854x480 reference resolution, in pixels.
+SMOKE_BLOB_FLOOR_PIXELS = 1024
+
+
+def smoke_blob_floor(frame_shape: Sequence[int] | None) -> float:
+    """Minimum largest-blob size (pixels) for a frame of ``frame_shape``.
+
+    ``clamp(SMOKE_BLOB_FLOOR_PIXELS * H*W / REFERENCE_FRAME_AREA,
+    MIN_SMOKE_BLOB_PIXELS, SMOKE_BLOB_FLOOR_PIXELS)``; an unknown shape gets
+    the full floor.
+    """
+    try:
+        area = float(int(frame_shape[0]) * int(frame_shape[1]))  # type: ignore[index]
+    except (TypeError, ValueError, IndexError):
+        return float(SMOKE_BLOB_FLOOR_PIXELS)
+    scaled = float(SMOKE_BLOB_FLOOR_PIXELS) * area / float(REFERENCE_FRAME_AREA)
+    return float(min(float(SMOKE_BLOB_FLOOR_PIXELS), max(float(MIN_SMOKE_BLOB_PIXELS), scaled)))
 
 # --------------------------------------------------------------------------- #
 # Persistence confirmation
@@ -335,6 +396,7 @@ class _FrameAnalyzer:
         rois = [crop_region(working, box) for box in roi_boxes]
         segmented = self.segmenter.segment_many(rois)
 
+        blob_floor = smoke_blob_floor(working.shape)
         vehicles: list[dict[str, Any]] = []
         for detection, roi_box, roi, (mask, seg_confidence) in zip(detections, roi_boxes, rois, segmented):
             record: dict[str, Any] = dict(detection)
@@ -357,17 +419,21 @@ class _FrameAnalyzer:
                 if (
                     features["area_ratio"] >= MIN_SMOKE_AREA_RATIO
                     and features["largest_blob_ratio"] >= MIN_SMOKE_BLOB_RATIO
-                    and features["largest_blob_pixels"] >= MIN_SMOKE_BLOB_PIXELS
+                    and features["largest_blob_pixels"] >= blob_floor
                     and density >= MIN_SMOKE_DENSITY
                 ):
+                    # Severity is scored separately from the detection
+                    # density: see intensity.severity_score for why.
+                    intensity = severity_score(features, detection.get("confidence", 0.0), working.shape)
                     severity = classify_severity(
-                        density, self.config.severity_low_max, self.config.severity_moderate_max
+                        intensity, self.config.severity_low_max, self.config.severity_moderate_max
                     )
                     record["smoke"] = {
                         "mask": mask,
                         "roi": roi_box,
-                        "intensity": density,
+                        "intensity": intensity,
                         "severity": severity,
+                        "density": density,
                         "confidence": round(float(seg_confidence), 6),
                         "area_ratio": features["area_ratio"],
                         "opacity": features["mean_opacity"],

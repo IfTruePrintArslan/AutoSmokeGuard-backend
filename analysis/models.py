@@ -419,10 +419,12 @@ class SmokeRegion(models.Model):
     """
     One segmented exhaust-smoke region belonging to a detected vehicle.
 
-    ``intensity`` is the scalar the severity banding is derived from; the
-    thresholds that turned it into ``severity`` are the ones recorded in the
-    parent analysis's ``settings_snapshot``, so historical reports stay
-    explainable after an admin retunes the system.
+    ``intensity`` is the scalar the severity banding is derived from
+    (``mlcore.intensity.severity_score``); the thresholds that turned it into
+    ``severity`` are the ones recorded in the parent analysis's
+    ``settings_snapshot``, so historical reports stay explainable after an
+    admin retunes the system.  Rows written before system_config migration
+    0003 hold the previous score (the detection density) on the same field.
     """
 
     smoke_id = models.UUIDField(
@@ -450,7 +452,11 @@ class SmokeRegion(models.Model):
                   '{"x","y","width","height","frame_width","frame_height"} '
                   'in pixels. Null for rows saved before this was recorded.',
     )
-    intensity = models.FloatField(help_text='Normalised smoke intensity, 0-1.')
+    intensity = models.FloatField(
+        help_text='Severity score, 0-1: detector confidence x (0.6 x plume '
+                  'size + 0.4 x plume darkness). The severity bands apply to '
+                  'this value.',
+    )
     severity = models.CharField(max_length=10, choices=SEVERITY_CHOICES)
     confidence = models.FloatField(help_text='Segmenter confidence, 0-1.')
     area_ratio = models.FloatField(

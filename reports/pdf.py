@@ -1065,7 +1065,7 @@ def _detections_section(analysis):
         analysis.vehicles.prefetch_related('smoke_regions').all()[:MAX_DETECTION_ROWS]
     )
 
-    header = ['#', 'Vehicle', 'Frame', 'Time', 'Conf.', 'Severity', 'Intensity', 'Area']
+    header = ['#', 'Vehicle', 'Frame', 'Time', 'Conf.', 'Severity', 'Score', 'Area']
     rows = [header]
     for index, vehicle in enumerate(vehicles, start=1):
         smoke_regions = list(vehicle.smoke_regions.all())
@@ -1215,10 +1215,12 @@ def _disclaimer_section():
         'This report was generated automatically by AutoSmokeGuard’s vehicle '
         'detection and smoke segmentation pipeline, without human review. It is '
         'intended as supporting evidence for further investigation, not as a '
-        'legal certification of an emissions violation. Severity bands (low / '
-        'moderate / high) are derived from the confidence and intensity '
-        'thresholds configured in the system at the time of analysis — see '
-        '“Methodology &amp; Thresholds” above for the exact values used.'
+        'legal certification of an emissions violation. Each smoke region’s '
+        'severity score (0-1) is the vehicle detector’s confidence multiplied '
+        'by the plume’s size and darkness; the bands (low / moderate / high) '
+        'apply the boundaries configured in the system at the time of '
+        'analysis, each boundary inclusive — see “Methodology &amp; '
+        'Thresholds” above for the exact values used.'
     )
     return [
         Spacer(1, 4 * mm),

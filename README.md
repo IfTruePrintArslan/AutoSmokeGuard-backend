@@ -46,7 +46,7 @@ the API hand out the same identifier it stores).
 | `uploads_media` | `UploadedMedia` | `media_id` (UUID PK), `filename`, `format`, `media_type`, `size_bytes`, `upload_timestamp`, `file`/`file_path`, `width`, `height`, `duration_seconds`, `checksum` | FK → `User` |
 | `analysis_result` | `AnalysisResult` | `analysis_id` (UUID PK), `status` (`pending`\|`queued`\|`running`\|`done`\|`failed`\|`cancelled`), `progress`, `stage`, `start_time`, `end_time`, `cancel_requested_at`, `total_vehicles`, `total_smoke`, `frames_processed`, `avg_confidence`, `overall_severity`, `severity_counts` (JSON), `settings_snapshot` (JSON), `preview_path` | FK → `UploadedMedia`, FK → `User` (denormalised — see below) |
 | `analysis_detected_vehicle` | `DetectedVehicle` | `vehicle_id` (UUID PK), `vehicle_type`, `bounding_box` (JSON), `confidence`, `frame_number`, `timestamp_seconds`, `crop_path` | FK → `AnalysisResult` |
-| `analysis_smoke_region` | `SmokeRegion` | `smoke_id` (UUID PK), `mask_path`, `intensity`, `severity`, `confidence`, `area_ratio`, `opacity` | FK → `DetectedVehicle` |
+| `analysis_smoke_region` | `SmokeRegion` | `smoke_id` (UUID PK), `mask_path`, `mask_box`, `intensity` (the severity score, 0-1, that `severity` is banded from), `severity`, `confidence`, `area_ratio`, `opacity` | FK → `DetectedVehicle` |
 | `reports_generated_report` | `GeneratedReport` | `report_id` (UUID PK), `report_path`, `generated_at`, `page_count`, `file_size_bytes` | O2O → `AnalysisResult` |
 | `sysconfig_system_setting` | `SystemSetting` | singleton (`pk=1`): upload policy (`allowed_image_formats`, `allowed_video_formats`, `max_upload_mb`, `max_video_seconds`), model thresholds (`confidence_threshold`, `smoke_mask_threshold`), severity banding (`severity_low_max`, `severity_moderate_max`), `frame_sample_rate`, `auto_generate_pdf`, `updated_at`, `updated_by` | FK → `User` (`updated_by`, nullable) |
 
@@ -275,7 +275,10 @@ report or a UI.
 `mlcore.analyze_media` (called from `worker._execute`) runs, per frame:
 detect vehicles with YOLO → compute each vehicle's exhaust ROI → segment
 smoke in that ROI with `SmokeUNet` (or the classical fallback) → gate the
-result against three density/area floors → score severity → write annotated
+result against the detection floors (area, blob ratio, a resolution-scaled
+blob-size floor, density) → score severity (detector confidence × plume size
+and darkness; bands from `SystemSetting.severity_low_max` /
+`severity_moderate_max`, edges inclusive) → write annotated
 artifacts (crops, masks, up to 12 annotated frames, one preview image).
 Progress is reported at 5 (loading), 15 (detecting), 40→72 (segmenting,
 scaled across the frame loop), 90 (writing artifacts), 100 (done). See

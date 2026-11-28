@@ -19,7 +19,7 @@ exactly one function, `mlcore.analyze_media`, from `analysis/worker.py`.
 | `detector.py` | `VehicleDetector` — thin wrapper over an Ultralytics YOLO model restricted to COCO classes `{2: car, 3: motorcycle, 5: bus, 7: truck}`; computes the exhaust ROI under each detection |
 | `model.py` | `SmokeUNet` — the segmentation network architecture |
 | `segmenter.py` | `SmokeSegmenter` — loads `SmokeUNet` checkpoints, runs batched inference, and falls back to a classical CV heuristic when no checkpoint is present |
-| `intensity.py` | Turns a probability mask into `area_ratio` / `mean_opacity` / `edge_density` / `darkness` / `compactness` / `largest_blob_ratio` features, combines them into a single `smoke_density` score, classifies severity, and aggregates per-region results into a media-level verdict |
+| `intensity.py` | Turns a probability mask into `area_ratio` / `mean_opacity` / `edge_density` / `darkness` / `compactness` / `largest_blob_ratio` / `largest_blob_pixels` features; `smoke_density` (the detection-floor score); `severity_score` (the severity of a region: detector confidence × (0.6 × log plume size + 0.4 × darkness)); `classify_severity` (inclusive band edges); `aggregate` (worst-case-present media verdict) |
 | `tracking.py` | `VehicleTracker` — greedy IoU association of detections into per-vehicle tracks across sampled frames, plus `track_is_persistent`, the rule that decides whether a vehicle's smoke responses persisted long enough to count (see "Why one firing ROI is not an emission" below) |
 | `annotate.py` | Draws vehicle boxes, smoke overlays and severity chips onto frames for the PDF/UI artifacts |
 | `pipeline.py` | `analyze_media` — the single entry point; orchestrates detection → segmentation → density gating → **persistence confirmation** → artifact writing → progress reporting for one image or video |
@@ -232,15 +232,17 @@ cached numbers, and overwrites `ml_assets/metrics.json`).
 
 ## The `largest_blob_ratio` gate
 
-At inference, `pipeline.py` only reports a smoke region when **all three** of
+At inference, `pipeline.py` only reports a smoke region when **all** of
 these floors clear, on the segmenter's raw probability mask for that
 vehicle's exhaust ROI:
 
 | Floor | Constant | Value | Purpose |
 |---|---|---|---|
 | Total thresholded area | `MIN_SMOKE_AREA_RATIO` | 0.02 | Filters stray pixels every model produces on a hard crop |
-| Largest connected-component area | `MIN_SMOKE_BLOB_RATIO` | 0.018 | The discriminating gate — see below |
+| Largest connected-component area | `MIN_SMOKE_BLOB_RATIO` | 0.018 | Ratio gate — see below |
+| Largest connected-component size, pixels | `smoke_blob_floor(frame_shape)` | `clamp(1024 × H·W / (854·480), 64, 1024)` | Rejects the tiny-ROI "plumes" behind busy-traffic false alarms; see "The resolution-scaled blob floor" below |
 | Combined density score | `MIN_SMOKE_DENSITY` | 0.15 | Rejects a plume that is large but transparent/textureless/pale |
+| ROI side | `MIN_MEASURABLE_ROI_SIDE` | 12 px | Declines to measure (vehicle kept, `smoke_not_measured`) |
 
 `largest_blob_ratio` (computed in `intensity.extract_features`, "share of the
 ROI taken up by the single biggest 8-connected component") is the gate that
@@ -267,15 +269,56 @@ retrained**, since a retrained network's probability calibration on the bus
 crop specifically is not guaranteed to reproduce 0.0207.
 
 As of this writing, running `python -m mlcore.selftest` against the four
-bundled sample files (on `mps`) passes all checks with this gate in place:
-`sample_bus_smoking.jpg` reports 1 smoke region (moderate), `sample_car_clean.mp4`
-and `sample_street_clean.jpg` report 0, and `sample_truck_smoking.mp4` reports
-26 smoke judgements across its sampled frames — all within the NFR budgets
-(see "Performance" below).
+bundled sample files (on `mps`) passes all checks with these gates in place
+(including the resolution-scaled blob floor and the severity score):
+`sample_bus_smoking.jpg` reports 1 smoke region (high), `sample_car_clean.mp4`
+(0 of 49 vehicle judgements) and `sample_street_clean.jpg` report 0, and
+`sample_truck_smoking.mp4` reports 17 smoke judgements across its sampled
+frames (moderate) — all within the NFR budgets (see "Performance" below).
+
+## The resolution-scaled blob floor
+
+The largest blob must reach 1024 px on an 854×480 frame; smaller frames get a
+proportionally smaller floor (by frame area, never below
+`MIN_SMOKE_BLOB_PIXELS` = 64), larger frames keep 1024. Busy-traffic false
+alarms came from small, distant vehicles (confirmed tracks: median 70 px wide)
+whose "plume" is a few hundred pixels painted on an upsampled tiny ROI; real
+alarms come from large, close vehicles (median 469 px). On a source-held-out
+split (18 smoky / 20 clean real clips, never used for tuning), clean-clip
+false alarms fell from 9/20 to 4/20 (busy traffic 7/8 → 3/8) with the same
+5/18 smoky clips alarmed. The floor is not scaled *up* for large frames: the
+failure depends on the ROI's own pixel count, and scaling up cut correct
+PoVSSeg (1080p+) detections from 15 to 5 of 90. Cost: distant smokers are no
+longer judged at all. Evaluation harnesses must call `smoke_blob_floor()`;
+`MIN_SMOKE_BLOB_PIXELS` alone no longer describes the product.
+
+## Severity
+
+A region's severity score (stored as `intensity`) is
+
+    detector confidence × (0.6 × size + 0.4 × darkness)
+
+where `size` is the plume area, log-scaled from 64 px (0) to 16384 px (1) at
+the 854×480 reference (smaller frames scaled up), and `darkness` is
+1 − mean luminance inside the plume. `classify_severity` bands it with the
+admin's `severity_low_max` / `severity_moderate_max` (defaults 0.50 / 0.65,
+both edges inclusive — the same rule as `SystemSetting.severity_for`); the
+media verdict is the worst band present. It replaced `smoke_density`, which
+is still the `MIN_SMOKE_DENSITY` detection floor but could not grade
+severity: the U-Net is saturated inside its mask, so 146 of 149 regions came
+out "moderate", its correlation with ground-truth plume coverage was 0.06,
+and false alarms scored higher than real smoke. Held-out validation of the
+new score: rank correlation with ground-truth smoke coverage 0.33
+[0.14, 0.50] over PoVSSeg ROIs (old 0.06); ROIs on real smoke score above
+ROIs off it, AUC 0.80 [0.69, 0.90] (old 0.62); real-clip regions spread
+50/56/13 low/moderate/high (old 1/117/1) while clean-clip false-alarm
+regions are 62/18/1. Known limits: wide-angle stills skew low (plumes there
+are small and the vehicle detections less confident), and the real-vs-false
+clip AUC (0.70) has a CI spanning 0.5 with only 5 held-out sources.
 
 ## Why one firing ROI is not an emission
 
-The five floors above decide whether **one** exhaust ROI in **one** frame looks
+The floors above decide whether **one** exhaust ROI in **one** frame looks
 like smoke. Combining those decisions into a verdict is a separate problem, and
 for most of this project's life it was solved with `any(...)`: a single firing
 ROI anywhere in a clip made the whole clip "smoking".
