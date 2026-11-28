@@ -37,6 +37,7 @@ from .models import (
     REPORT_READY,
     REPORT_STATUS_CHOICES,
     SEVERITY_CHOICES,
+    public_severity,
     STATUS_CHOICES,
     VEHICLE_TYPE_CHOICES,
     AnalysisResult,
@@ -183,8 +184,8 @@ class AnalysisRowSerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_overall_severity(self, analysis) -> str | None:
-        """Severity band, or ``null`` when nothing was detected."""
-        return analysis.overall_severity or None
+        """Severity band, ``"none"`` for a clean completed run, else ``null``."""
+        return public_severity(analysis.status, analysis.overall_severity)
 
     def get_preview_url(self, analysis) -> str | None:
         """URL of the annotated preview frame, or ``null``."""
@@ -316,7 +317,7 @@ class StatusSerializer(serializers.Serializer):
     total_smoke = serializers.IntegerField(read_only=True)
     # CharField, not ChoiceField: see SeveritySliceSerializer for why a second
     # field name carrying the severity vocabulary confuses enum naming in the
-    # generated OpenAPI document. Values are still low|moderate|high|null.
+    # generated OpenAPI document. Values are low|moderate|high|none|null.
     overall_severity = serializers.CharField(read_only=True, allow_null=True)
 
 
