@@ -513,6 +513,40 @@ if not DEBUG:
 
 
 # ---------------------------------------------------------------------------
+# E-mail — used for the password-reset link.  Backend selection:
+#   EMAIL_BACKEND env, if set; else SMTP when EMAIL_HOST is set; else console
+#   under DEBUG (messages are printed — fine for development); else the dummy
+#   backend.  The console backend is deliberately NOT the production fallback:
+#   it would print live reset links (credentials) into the server logs.  An
+#   unconfigured production deployment sends nothing and accounts.checks
+#   raises warning asg.W001.
+# ---------------------------------------------------------------------------
+
+def _default_email_backend(debug, host):
+    """Pick the e-mail backend when EMAIL_BACKEND is not given explicitly."""
+    if host:
+        return 'django.core.mail.backends.smtp.EmailBackend'
+    if debug:
+        return 'django.core.mail.backends.console.EmailBackend'
+    return 'django.core.mail.backends.dummy.EmailBackend'
+
+
+EMAIL_HOST = os.environ.get('EMAIL_HOST', '')
+EMAIL_BACKEND = os.environ.get(
+    'EMAIL_BACKEND', _default_email_backend(DEBUG, EMAIL_HOST),
+)
+EMAIL_PORT = _env_int('EMAIL_PORT', 587)
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+EMAIL_USE_SSL = _env_bool('EMAIL_USE_SSL', 'False')
+# TLS and SSL are mutually exclusive in Django; SSL wins when both are asked for.
+EMAIL_USE_TLS = _env_bool('EMAIL_USE_TLS', 'True') and not EMAIL_USE_SSL
+EMAIL_TIMEOUT = _env_int('EMAIL_TIMEOUT', 10)
+DEFAULT_FROM_EMAIL = os.environ.get(
+    'DEFAULT_FROM_EMAIL', 'AutoSmokeGuard <no-reply@autosmokeguard.local>',
+)
+
+# ---------------------------------------------------------------------------
 # AutoSmokeGuard application settings
 # One namespaced dict rather than a dozen loose module-level names, so app code
 # can do `settings.ASG['YOLO_WEIGHTS']` and tests can override the whole block.
@@ -530,6 +564,8 @@ ASG = {
     'MAX_UPLOAD_MB': int(os.environ.get('ASG_MAX_UPLOAD_MB', '512')),
     'ALLOWED_IMAGE_FORMATS': ['jpg', 'jpeg', 'png'],
     'ALLOWED_VIDEO_FORMATS': ['mp4', 'avi', 'mov'],
+    # Base URL of the React front end, used to build links in e-mails.
+    'FRONTEND_URL': os.environ.get('ASG_FRONTEND_URL', 'http://127.0.0.1:5173'),
 }
 
 
