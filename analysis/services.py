@@ -239,16 +239,29 @@ def worst_severity(counts):
 # Configuration freezing
 # ---------------------------------------------------------------------------
 
+#: Detector checkpoints a client may select via ``settings.model``.  Anything
+#: else in ``ml_assets`` (the segmenter, training checkpoints) is not a YOLO
+#: detector and must never be loaded as one.
+SELECTABLE_DETECTOR_MODELS = frozenset({'yolo11n', 'yolov8n'})
+
+
+def default_model_name():
+    """Model id (file stem, never a path) of the configured default detector."""
+    from pathlib import Path
+
+    return Path(str(settings.ASG['YOLO_WEIGHTS'])).stem
+
+
 def _resolve_model_weights(name):
     """
     Turn a client-supplied ``model`` name into a weights path, or ``None``.
 
-    Security: the client picks a *file name*, never a path.  The candidate is
-    reduced to its basename, must end in ``.pt``, and must already exist
-    directly inside ``ASG['ML_ASSETS_DIR']``.  Anything else — an absolute
-    path, a traversal, a name we do not ship — is ignored and the run uses the
-    configured default.  This is the only place a user's input is allowed
-    anywhere near the filesystem in this app.
+    Security: the client picks a *model id*, never a path.  The candidate is
+    reduced to its basename, stripped of ``.pt`` and must be in
+    :data:`SELECTABLE_DETECTOR_MODELS` *and* exist directly inside
+    ``ASG['ML_ASSETS_DIR']``.  Anything else -- an absolute path, a traversal,
+    a non-detector checkpoint, a name we do not ship -- is silently ignored and
+    the run uses the configured default.
     """
     if not name:
         return None
@@ -256,18 +269,18 @@ def _resolve_model_weights(name):
     from pathlib import Path
 
     candidate = Path(str(name)).name
-    if not candidate.endswith('.pt'):
-        candidate = f'{candidate}.pt'
+    if candidate.endswith('.pt'):
+        candidate = candidate[:-3]
+    if candidate not in SELECTABLE_DETECTOR_MODELS:
+        logger.debug('Ignoring unknown model %r; using the configured '
+                     'default.', name)
+        return None
 
     assets_dir = Path(settings.ASG['ML_ASSETS_DIR'])
-    weights = assets_dir / candidate
-    try:
-        weights.relative_to(assets_dir)
-    except ValueError:                                   # pragma: no cover
-        return None
+    weights = assets_dir / f'{candidate}.pt'
     if not weights.is_file():
-        logger.info('Ignoring unknown model %r; using the configured default.',
-                    name)
+        logger.debug('Model %r is not installed; using the configured '
+                     'default.', name)
         return None
     return str(weights)
 
@@ -353,10 +366,11 @@ def build_settings_snapshot(setting=None, overrides=None):
     if 'auto_generate_pdf' in overrides:
         snapshot['auto_generate_pdf'] = bool(overrides['auto_generate_pdf'])
 
+    # The snapshot records the model id actually used -- never a path, never
+    # the raw request value.  ``build_ml_config`` re-resolves id -> file.
     weights = _resolve_model_weights(overrides.get('model'))
-    if weights:
-        snapshot['model'] = str(overrides['model'])
-        snapshot['yolo_weights'] = weights
+    from pathlib import Path
+    snapshot['model'] = Path(weights).stem if weights else default_model_name()
 
     # Belt and braces: clamp the server-side values too.  An admin can write
     # anything into SystemSetting through the Django admin, and a bad row must
@@ -365,10 +379,10 @@ def build_settings_snapshot(setting=None, overrides=None):
         snapshot.get('confidence_threshold'), CONFIDENCE_MIN, CONFIDENCE_MAX,
         default=0.35,
     )
-    snapshot['smoke_mask_threshold'] = clamp_float(
+    snapshot['smoke_mask_threshold'] = round(clamp_float(
         snapshot.get('smoke_mask_threshold'),
         MASK_THRESHOLD_MIN, MASK_THRESHOLD_MAX, default=0.5,
-    )
+    ), 4)
     snapshot['frame_sample_rate'] = clamp_int(
         snapshot.get('frame_sample_rate'),
         FRAME_SAMPLE_RATE_MIN, FRAME_SAMPLE_RATE_MAX, default=5,
@@ -388,9 +402,10 @@ def build_ml_config(snapshot):
     from mlcore import MLConfig
 
     snapshot = snapshot or {}
+    yolo_weights = (_resolve_model_weights(snapshot.get('model'))
+                    or str(settings.ASG['YOLO_WEIGHTS']))
     kwargs = {
-        'yolo_weights': snapshot.get('yolo_weights')
-                        or str(settings.ASG['YOLO_WEIGHTS']),
+        'yolo_weights': yolo_weights,
         'segmenter_weights': str(settings.ASG['SEGMENTER_WEIGHTS']),
         'conf_threshold': snapshot.get('confidence_threshold', 0.35),
         'mask_threshold': snapshot.get('smoke_mask_threshold', 0.5),

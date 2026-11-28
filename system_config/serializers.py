@@ -220,6 +220,7 @@ def _runtime_snapshot():
 
     return {
         'device': device,
+        'detector_model': Path(str(asg['YOLO_WEIGHTS'])).stem,
         'segmenter_mode': segmenter_mode,
         'yolo_weights_present': yolo_present,
         'segmenter_weights_present': segmenter_present,
@@ -236,6 +237,8 @@ class SystemRuntimeSerializer(serializers.Serializer):
     of drf-spectacular defaulting an untyped dict to a bare string.
     """
     device = serializers.CharField()
+    detector_model = serializers.CharField(
+        help_text='Model id (file stem, never a path) of the default detector.')
     segmenter_mode = serializers.CharField()
     yolo_weights_present = serializers.BooleanField()
     segmenter_weights_present = serializers.BooleanField()

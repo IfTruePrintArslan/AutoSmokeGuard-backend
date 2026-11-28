@@ -102,6 +102,7 @@ from .models import (
 from .services import (
     RUNTIME_KEY,
     build_ml_config,
+    default_model_name,
     is_lock_error,
     retry_on_lock,
     set_report_status,
@@ -203,6 +204,8 @@ _SAFE_MESSAGES = {
     'FileNotFoundError': 'The uploaded file is no longer available on the '
                          'server. Please upload it again.',
     'PermissionError': 'The server could not read the uploaded file.',
+    'DetectorUnavailableError': 'The selected detection model could not be '
+                                'loaded. Please choose another model.',
     'MemoryError': 'The server ran out of memory while processing this file. '
                    'Try a shorter clip or a smaller image.',
     'ModuleNotFoundError': 'The analysis engine is not available on this '
@@ -544,6 +547,10 @@ def _claim(analysis_id):
         return None
 
 
+class DetectorUnavailableError(RuntimeError):
+    """The requested detector weights could not be loaded."""
+
+
 def _execute(analysis):
     """
     Run the pipeline and persist everything it produced.
@@ -552,10 +559,19 @@ def _execute(analysis):
     :func:`_persist` declined it because the row is no longer this process's
     to write (review finding ASG-R06).
     """
+    import mlcore
     from mlcore import analyze_media
 
     snapshot = analysis.settings_snapshot or {}
     config = build_ml_config(snapshot)
+
+    # A run that asked for a non-default detector must not silently fall back
+    # to "no detections" when those weights will not load: fail it instead.
+    if snapshot.get('model') and snapshot['model'] != default_model_name():
+        detector_cls = getattr(mlcore, 'VehicleDetector', None)
+        if detector_cls is not None and not detector_cls(config).available:
+            raise DetectorUnavailableError(
+                f"detector model {snapshot['model']!r} failed to load")
 
     media = analysis.media
     media_path = Path(settings.MEDIA_ROOT) / (media.file_path or media.file.name)
