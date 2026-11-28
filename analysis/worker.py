@@ -40,7 +40,7 @@ dead ones, and what lets a restarted process resume a dead process's
 never-started (``queued``) jobs without two booting processes both adopting
 the same one (:func:`recover_interrupted_jobs`).
 
-Four things this module is careful about
+Five things this module is careful about
 ----------------------------------------
 **Database connections.**  Every thread Django touches gets its own
 connection, and nothing ever closes it for a thread that is not a request.
@@ -65,6 +65,13 @@ go through :func:`analysis.services.retry_on_lock`.
 segmenter across the whole process, and driving them from two threads at once
 aborts the interpreter on Apple silicon.  :data:`_INFERENCE_LOCK` serialises
 the forward pass; see the long comment on it for the full reasoning.
+
+**Cancellation is cooperative.**  A thread cannot be killed from outside, so
+``POST /api/analysis/{id}/cancel`` only *asks*: it stamps
+``cancel_requested_at`` on the row, and the run notices on its next progress
+tick and stops itself.  See the "Cancellation" block below for how that
+question is answered without adding a query to the hot path, and why the
+signal is a ``BaseException``.
 """
 import atexit
 import logging
@@ -81,11 +88,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from django.conf import settings
-from django.db import OperationalError, connections, transaction
-from django.db.models import Q
+from django.db import OperationalError, connections, models, transaction
+from django.db.models import Case, Q, Value, When
 from django.utils import timezone
 
-from common.storage import analysis_artifact_dir, to_media_relative
+from common.storage import analysis_artifact_dir, delete_paths, to_media_relative
 from system_config.models import SystemSetting
 
 from . import process_identity
@@ -98,6 +105,7 @@ from .models import (
     SEVERITY_LOW,
     SEVERITY_NONE,
     SEVERITY_MODERATE,
+    STATUS_CANCELLED,
     STATUS_DONE,
     STATUS_FAILED,
     STATUS_PENDING,
@@ -110,6 +118,7 @@ from .models import (
 )
 from .services import (
     RUNTIME_KEY,
+    STAGE_CANCELLED,
     build_ml_config,
     default_model_name,
     is_lock_error,
@@ -122,6 +131,16 @@ logger = logging.getLogger('asg.worker')
 
 #: Minimum wall-clock gap between two progress writes for one analysis.
 PROGRESS_WRITE_INTERVAL = 0.4
+
+#: Longest a run goes without asking the database whether it has been
+#: cancelled, when it has had no progress to write in the meantime.  Only the
+#: cross-process case pays this; a cancel that lands in the process running
+#: the job is seen on the very next tick (see :class:`_CancelSignals`).
+CANCEL_POLL_INTERVAL = 1.0
+
+#: How often a job waiting for :data:`_INFERENCE_LOCK` wakes up to check
+#: whether it has been cancelled while it waits.
+INFERENCE_LOCK_POLL_SECONDS = 0.25
 
 # ---------------------------------------------------------------------------
 # Why inference is serialised
@@ -528,6 +547,136 @@ def stale_job_seconds():
 
 
 # ---------------------------------------------------------------------------
+# Cancellation
+#
+# ``POST /api/analysis/{id}/cancel`` runs on a request thread; the analysis
+# runs on a pool thread, possibly in a different gunicorn worker process.
+# Python cannot stop a thread from outside, so cancellation is a request the
+# run honours itself, at the points where it already hands control back to
+# this module: every ``progress_cb(percent, stage)`` the pipeline makes
+# (several per stage, one per sampled frame), and every
+# :data:`INFERENCE_LOCK_POLL_SECONDS` while it queues for the inference lock.
+#
+# How the run finds out — two channels, one per deployment shape
+# ----------------------------------------------------------------
+# * **Durable: ``AnalysisResult.cancel_requested_at``.**  Set by the request,
+#   visible to every process.  The worker does not *read* it on a timer in the
+#   common case: its throttled progress ``UPDATE`` carries
+#   ``cancel_requested_at IS NULL`` in its ``WHERE`` clause, so a write it was
+#   making anyway comes back "0 rows" exactly when somebody has asked it to
+#   stop.  Only then does it spend a ``SELECT`` to confirm why.  A run with no
+#   new progress to write (a long frame) polls at most once per
+#   :data:`CANCEL_POLL_INTERVAL`.
+# * **Immediate: an in-process ``threading.Event`` per running analysis**
+#   (:class:`_CancelSignals`).  When the request lands in the same process as
+#   the run — always, under ``runserver`` — the view sets it right after the
+#   durable write, and the run sees it on the next tick with no database
+#   round trip at all.  It is an accelerator, never the source of truth: the
+#   column is written first, and a run whose event was never set still finds
+#   the column.
+#
+# Why the signal is a ``BaseException``
+# -------------------------------------
+# ``mlcore`` calls the progress callback through ``pipeline._emit``, which
+# deliberately swallows every ``Exception`` ("a broken callback must not
+# abort a run").  Cancellation is the one thing a callback *must* be able to
+# abort a run with, so :class:`AnalysisCancelled` derives from
+# ``BaseException`` and passes straight through that guard — the same reason
+# ``asyncio.CancelledError`` stopped being an ``Exception`` in Python 3.8.
+# That keeps ``mlcore`` free of any knowledge of Django, of this worker, or of
+# a cancellation protocol, and it means the ``except Exception`` in
+# :func:`run_analysis` cannot mistake a cancel for a failure.  The inference
+# lock is released on the way out by ``try``/``finally``, like any other
+# exception.
+# ---------------------------------------------------------------------------
+
+class AnalysisCancelled(BaseException):                 # noqa: N818 - signal
+    """
+    Raised inside a run to stop it because its user asked; never a failure.
+
+    Caught only by :func:`run_analysis`, which turns it into a ``cancelled``
+    row via :func:`_finish_cancelled`.  See the block comment above for why
+    this is a ``BaseException``.
+    """
+
+
+class _CancelSignals:
+    """
+    Process-local ``{analysis_id: threading.Event}`` for the runs in flight here.
+
+    Registered by :func:`run_analysis` for exactly the lifetime of one run, so
+    a signal for an analysis this process is not running is a cheap no-op —
+    which is what lets the cancel view call :meth:`signal` unconditionally
+    without first working out which process owns the job.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._events = {}
+
+    def open(self, analysis_id):
+        """Register a fresh event for ``analysis_id`` and return it."""
+        event = threading.Event()
+        with self._lock:
+            self._events[str(analysis_id)] = event
+        return event
+
+    def close(self, analysis_id, event):
+        """Forget ``analysis_id``'s event — only if it is still ``event``."""
+        with self._lock:
+            if self._events.get(str(analysis_id)) is event:
+                del self._events[str(analysis_id)]
+
+    def signal(self, analysis_id):
+        """Wake the run for ``analysis_id`` if it is in this process."""
+        with self._lock:
+            event = self._events.get(str(analysis_id))
+        if event is None:
+            return False
+        event.set()
+        return True
+
+    def __len__(self):
+        with self._lock:
+            return len(self._events)
+
+
+#: The one registry. Use :func:`signal_cancel` from outside this module.
+_cancel_signals = _CancelSignals()
+
+
+def signal_cancel(analysis_id):
+    """
+    Tell this process's run of ``analysis_id`` to stop, if it has one.
+
+    The fast path only.  Callers must have written ``cancel_requested_at``
+    first (``analysis.services.cancel_analysis`` does): that is what a run in
+    another process — or one that registers a moment after this call — reads.
+    Returns whether a run in this process was signalled.
+    """
+    return _cancel_signals.signal(analysis_id)
+
+
+def discard_partial_artifacts(analysis_id):
+    """
+    Remove whatever a stopped run had written under ``analyses/<id>/``.
+
+    The same reclaim the delete paths use (``common.storage.delete_paths``
+    over ``analysis_artifact_dir``, as in ``analysis.signals``), so it is
+    confined to ``MEDIA_ROOT`` and silent about a tree that was never
+    created — a run cancelled while still queued for the inference lock has
+    written nothing.  No report PDF can exist yet: reports are only rendered
+    after a run is ``done``.  Never raises; a leaked directory is
+    recoverable, a crashed worker thread is not.
+    """
+    try:
+        delete_paths([analysis_artifact_dir(analysis_id, create=False)])
+    except Exception:                                 # noqa: BLE001
+        logger.warning('Could not discard the partial artefacts of analysis '
+                       '%s', analysis_id, exc_info=True)
+
+
+# ---------------------------------------------------------------------------
 # Progress reporting
 # ---------------------------------------------------------------------------
 
@@ -535,39 +684,100 @@ class _ProgressReporter:
     """
     Throttled ``(percent, stage) -> UPDATE`` callback handed to the pipeline.
 
+    Doubles as the run's cancellation check (see "Cancellation" above): it
+    raises :class:`AnalysisCancelled` out of the pipeline as soon as it learns
+    that the run has been cancelled.
+
     Instances are per-run and are touched from exactly one thread, but the
     lock is kept anyway: ``mlcore`` is free to parallelise internally, and a
     torn read of ``_last_write`` would defeat the throttle silently.
     """
 
-    def __init__(self, analysis_id, min_interval=PROGRESS_WRITE_INTERVAL):
+    def __init__(self, analysis_id, min_interval=PROGRESS_WRITE_INTERVAL,
+                 cancel_event=None, poll_interval=None):
         self._analysis_id = analysis_id
         self._min_interval = float(min_interval)
+        # Resolved per instance, not bound at import, so a test can shorten
+        # the module constant for one run.
+        self._poll_interval = float(
+            CANCEL_POLL_INTERVAL if poll_interval is None else poll_interval)
+        self._cancel_event = cancel_event
         self._lock = threading.Lock()
-        self._last_write = 0.0
+        # -inf, not 0.0: time.monotonic() may be smaller than an interval on
+        # a freshly booted machine, and the first report must always land.
+        self._last_write = float('-inf')
+        #: Last time this run asked the database anything (write or poll).
+        self._last_contact = float('-inf')
         self._last_state = (None, None)
         self.writes = 0
+        self.polls = 0
 
     def __call__(self, percent, stage):
         """Persist progress, unless it is a duplicate or we wrote recently."""
+        self._raise_if_signalled()
+
         percent = max(0, min(100, int(percent or 0)))
         stage = str(stage or '')[:STAGE_MAX_LENGTH]
         now = time.monotonic()
 
         with self._lock:
-            if (percent, stage) == self._last_state:
-                return
-            if percent < 100 and (now - self._last_write) < self._min_interval:
-                return
-            self._last_write = now
-            self._last_state = (percent, stage)
-            self.writes += 1
+            write = (percent, stage) != self._last_state and (
+                percent >= 100 or (now - self._last_write) >= self._min_interval
+            )
+            if write:
+                self._last_write = now
+                self._last_state = (percent, stage)
+                self.writes += 1
+            poll = self._contact_due(now, wrote=write)
 
         # Outside the lock: never hold a mutex across a database round-trip.
-        # ``exclude(TERMINAL)`` stops a late callback from resurrecting a run
-        # that has already been marked failed.
+        if write:
+            self._write(percent, stage)
+        elif poll:
+            self._poll()
+
+    def check_cancelled(self):
+        """
+        The cancellation half of :meth:`__call__`, with nothing to report.
+
+        For the stretches where the pipeline is not calling back at all —
+        today, waiting for :data:`_INFERENCE_LOCK` behind another job.
+        """
+        self._raise_if_signalled()
+        with self._lock:
+            poll = self._contact_due(time.monotonic(), wrote=False)
+        if poll:
+            self._poll()
+
+    def _contact_due(self, now, wrote):
+        """Whether to poll for a cancel now. Caller must hold ``self._lock``."""
+        if wrote:
+            self._last_contact = now
+            return False
+        if (now - self._last_contact) >= self._poll_interval:
+            self._last_contact = now
+            return True
+        return False
+
+    def _raise_if_signalled(self):
+        """The in-process fast path: an ``Event`` check, no I/O."""
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise AnalysisCancelled(self._analysis_id)
+
+    def _write(self, percent, stage):
+        """
+        The progress ``UPDATE``, which is also the cancellation probe.
+
+        ``exclude(TERMINAL)`` stops a late callback from resurrecting a run
+        that has already been marked failed.  ``cancel_requested_at IS NULL``
+        keeps the ``'cancelling'`` stage the cancel request wrote visible to
+        the poller — and makes "0 rows" the signal that something about this
+        row has changed, which :meth:`_poll` then pins down.
+        """
         try:
-            AnalysisResult.objects.filter(pk=self._analysis_id).exclude(
+            updated = AnalysisResult.objects.filter(
+                pk=self._analysis_id, cancel_requested_at__isnull=True,
+            ).exclude(
                 status__in=TERMINAL_STATUSES,
             ).update(progress=percent, stage=stage)
         except OperationalError as exc:
@@ -577,6 +787,28 @@ class _ProgressReporter:
                 raise
             logger.debug('Dropped a progress update for %s: %s',
                          self._analysis_id, exc)
+            return
+        if not updated:
+            self._poll()
+
+    def _poll(self):
+        """Ask the database whether this run has been cancelled; raise if so."""
+        self.polls += 1
+        try:
+            requested = AnalysisResult.objects.filter(
+                pk=self._analysis_id, cancel_requested_at__isnull=False,
+            ).exists()
+        except OperationalError as exc:
+            if not is_lock_error(exc):
+                raise
+            logger.debug('Could not poll %s for a cancel request: %s',
+                         self._analysis_id, exc)
+            return
+        if requested:
+            if self._cancel_event is not None:
+                # Every later tick now answers from memory.
+                self._cancel_event.set()
+            raise AnalysisCancelled(self._analysis_id)
 
 
 # ---------------------------------------------------------------------------
@@ -588,18 +820,28 @@ def run_analysis(analysis_id):
     Execute one analysis end to end. Never raises.
 
     Safe to call twice with the same id — the second call finds the row in
-    ``running`` and returns immediately.  The caller owns the database
-    connection lifecycle; use :func:`_worker_entrypoint` from a pool thread.
+    ``running`` and returns immediately.  A row cancelled while it was still
+    queued is declined the same way, by :func:`_claim`.  The caller owns the
+    database connection lifecycle; use :func:`_worker_entrypoint` from a pool
+    thread.
     """
     analysis = _claim(analysis_id)
     if analysis is None:
         return None
 
+    # Registered for exactly the life of the run, so the cancel view can
+    # signal it in-process (see "Cancellation" above).
+    cancel_event = _cancel_signals.open(analysis.analysis_id)
     try:
-        persisted = _execute(analysis)
+        persisted = _execute(analysis, cancel_event=cancel_event)
+    except AnalysisCancelled:
+        _finish_cancelled(analysis.analysis_id)
+        return None
     except Exception as exc:                          # noqa: BLE001 - by design
         _mark_failed(analysis_id, exc)
         return None
+    finally:
+        _cancel_signals.close(analysis.analysis_id, cancel_event)
 
     if not persisted:
         # The row belongs to somebody else now (see _persist's ownership
@@ -662,8 +904,8 @@ def _claim(analysis_id):
         f'claiming analysis {analysis_id}',
     )
     if not claimed:
-        logger.info('Analysis %s is not queued; skipping duplicate submission.',
-                    analysis_id)
+        logger.info('Analysis %s is no longer queued (already claimed, or '
+                    'cancelled before it started); skipping it.', analysis_id)
         return None
 
     try:
@@ -682,13 +924,14 @@ class DetectorUnavailableError(RuntimeError):
     """The requested detector weights could not be loaded."""
 
 
-def _execute(analysis):
+def _execute(analysis, cancel_event=None):
     """
     Run the pipeline and persist everything it produced.
 
     Returns ``True`` when the result was written, ``False`` when
     :func:`_persist` declined it because the row is no longer this process's
-    to write (review finding ASG-R06).
+    to write (review finding ASG-R06).  Raises :class:`AnalysisCancelled` when
+    the run was cancelled at any point before its result was committed.
     """
     import mlcore
     from mlcore import analyze_media
@@ -710,10 +953,13 @@ def _execute(analysis):
 
     logger.info('Analysis %s starting on %s', analysis.analysis_id,
                 media.filename)
+    reporter = _ProgressReporter(analysis.analysis_id,
+                                 cancel_event=cancel_event)
     started = time.monotonic()
     # One forward pass at a time, process-wide. See the comment on
     # _INFERENCE_LOCK — without it, two threads on MPS abort the process.
-    with _INFERENCE_LOCK:
+    _acquire_inference_lock(reporter)
+    try:
         waited = time.monotonic() - started
         if waited > 0.1:
             logger.info('Analysis %s waited %.2fs for the inference lock',
@@ -722,8 +968,12 @@ def _execute(analysis):
             str(media_path),
             str(output_dir),
             config,
-            progress_cb=_ProgressReporter(analysis.analysis_id),
+            progress_cb=reporter,
         )
+    finally:
+        # Released on every exit — a result, a pipeline error, or an
+        # AnalysisCancelled raised out of the progress callback.
+        _INFERENCE_LOCK.release()
     elapsed = time.monotonic() - started
 
     if not _persist(analysis, result or {}, output_dir):
@@ -743,6 +993,20 @@ def _execute(analysis):
                 analysis.analysis_id, elapsed, analysis.total_vehicles,
                 analysis.total_smoke)
     return True
+
+
+def _acquire_inference_lock(reporter):
+    """
+    Take :data:`_INFERENCE_LOCK`, checking for a cancel while waiting for it.
+
+    A run claimed behind another job's video can queue here for minutes with
+    its row already ``running``; a plain blocking ``acquire()`` would make a
+    cancel wait out the other job's whole forward pass.  On return the caller
+    holds the lock and must release it.  If :class:`AnalysisCancelled` is
+    raised instead, the lock was never taken.
+    """
+    while not _INFERENCE_LOCK.acquire(timeout=INFERENCE_LOCK_POLL_SECONDS):
+        reporter.check_cancelled()
 
 
 def _persist(analysis, result, output_dir):
@@ -901,12 +1165,20 @@ def _persist(analysis, result, output_dir):
             # from here, so the result is discarded and the loss is logged at
             # ERROR — the artefacts stay on disk for forensics rather than
             # being silently reconciled one way or the other.
-            current = (
-                AnalysisResult.objects
-                .filter(pk=analysis.analysis_id)
-                .values('status', 'settings_snapshot')
-                .first()
-            )
+            #
+            # The same gate is where a cancel that arrived after the
+            # pipeline's last progress tick is honoured: a user who was told
+            # "stopping" must not then get a ``done`` row.  On PostgreSQL the
+            # read takes the row lock, so a concurrent cancel request either
+            # lands before it (and is honoured here) or waits until this
+            # commits (and then finds the row ``done`` and gets a 409).  On
+            # SQLite ``BEGIN IMMEDIATE`` already serialises the two.
+            current_row = AnalysisResult.objects.filter(pk=analysis.analysis_id)
+            if connections[current_row.db].features.has_select_for_update:
+                current_row = current_row.select_for_update()
+            current = current_row.values(
+                'status', 'settings_snapshot', 'cancel_requested_at',
+            ).first()
             if current is None:
                 logger.error(
                     'Analysis %s no longer exists; discarding the result of '
@@ -933,6 +1205,9 @@ def _persist(analysis, result, output_dir):
                     owner_of(current['settings_snapshot']), os.getpid(),
                 )
                 return False
+            if current['cancel_requested_at'] is not None:
+                # Rolls this transaction back: nothing has been written yet.
+                raise AnalysisCancelled(analysis.analysis_id)
 
             # Re-running an analysis in place must not duplicate its children.
             # SmokeRegion rows cascade off the vehicles.
@@ -992,6 +1267,44 @@ def _maybe_generate_report(analysis):
         set_report_status(analysis, REPORT_FAILED)
     else:
         set_report_status(analysis, REPORT_READY)
+
+
+def _finish_cancelled(analysis_id):
+    """
+    Close out a run that stopped because it was cancelled.
+
+    Artefacts first, row second, so that a client which sees ``cancelled``
+    can rely on the partial preview, frames, crops and masks already being
+    gone.  No detection rows need removing: they are only ever written in
+    :func:`_persist`'s final transaction, which a cancelled run never commits.
+
+    Scoped to ``status='running'`` for the same reason :func:`_mark_failed`
+    is: a row somebody else has already resolved (or deleted) is not this
+    worker's to rewrite.  ``report_status`` becomes ``skipped`` in the same
+    statement — a cancelled run never gets a PDF.  ``progress`` is left where
+    the run stopped, which is how far it got.
+    """
+    logger.info('Analysis %s stopped at the user\'s request; discarding its '
+                'partial artefacts.', analysis_id)
+    discard_partial_artifacts(analysis_id)
+    try:
+        retry_on_lock(
+            lambda: AnalysisResult.objects.filter(
+                pk=analysis_id, status=STATUS_RUNNING,
+            ).update(
+                status=STATUS_CANCELLED,
+                stage=STAGE_CANCELLED,
+                error_message='',
+                end_time=timezone.now(),
+                report_status=REPORT_SKIPPED,
+            ),
+            f'cancelling analysis {analysis_id}',
+        )
+    except Exception:                                 # noqa: BLE001
+        # The row keeps cancel_requested_at, so the restart sweep finishes it
+        # as cancelled even if this write never lands.
+        logger.exception('Could not record the cancellation of analysis %s',
+                         analysis_id)
 
 
 def _mark_failed(analysis_id, exc):
@@ -1450,6 +1763,11 @@ class RecoverySweep(NamedTuple):
     #: Rows a live process is still responsible for, including any whose
     #: adoption another booting process won.
     left_alone: int
+    #: ``running`` rows whose owner died after the user had asked to cancel
+    #: them, finished as ``cancelled`` rather than failed as interrupted.
+    #: Last and defaulted so every existing positional or keyword
+    #: construction of this tuple keeps its meaning.
+    cancelled: int = 0
 
 
 def _adopt_orphaned_job(row):
@@ -1485,6 +1803,54 @@ def _adopt_orphaned_job(row):
     ))
 
 
+def _resolve_abandoned_run(pk, now):
+    """
+    Finish a ``running`` row whose owner is gone.  Returns the new status.
+
+    ``failed`` with :data:`INTERRUPTED_MESSAGE` — unless a cancel had been
+    requested, in which case the user asked for exactly this run to stop, the
+    process dying only got there first, and the honest outcome is
+    ``cancelled`` (partial artefacts discarded, as a live cancel would).
+
+    One ``UPDATE`` decides between the two from the column's value *at write
+    time* (``CASE WHEN cancel_requested_at IS NOT NULL``), so a cancel request
+    racing the sweep can never leave the row "interrupted" after the user was
+    told "stopping".  ``None`` when the row is no longer ``running`` (its
+    owner finished it after all since the sweep's ``SELECT``).
+    """
+    asked = Q(cancel_requested_at__isnull=False)
+
+    def pick(if_cancelled, otherwise, field):
+        return Case(When(asked, then=Value(if_cancelled)),
+                    default=Value(otherwise), output_field=field)
+
+    resolved = retry_on_lock(
+        lambda: AnalysisResult.objects.filter(
+            pk=pk, status=STATUS_RUNNING,
+        ).update(
+            status=pick(STATUS_CANCELLED, STATUS_FAILED, models.CharField()),
+            stage=pick(STAGE_CANCELLED, 'failed', models.CharField()),
+            error_message=pick('', INTERRUPTED_MESSAGE, models.TextField()),
+            end_time=now,
+            # Same reasoning as _mark_failed: an interrupted or cancelled
+            # run is never getting a PDF, so the column must not be left
+            # promising one.
+            report_status=REPORT_SKIPPED,
+        ),
+        f'resolving abandoned analysis {pk}',
+    )
+    if not resolved:
+        return None
+    outcome = retry_on_lock(
+        lambda: AnalysisResult.objects.filter(pk=pk)
+        .values_list('status', flat=True).first(),
+        f'reading back analysis {pk}',
+    )
+    if outcome == STATUS_CANCELLED:
+        discard_partial_artifacts(pk)
+    return outcome
+
+
 def recover_interrupted_jobs():
     """
     Resolve jobs that were in flight when *their own* process died.
@@ -1496,7 +1862,9 @@ def recover_interrupted_jobs():
 
     * **running -> failed**, with :data:`INTERRUPTED_MESSAGE`.  The run was
       cut off part-way, its artefacts are partial, and it may well be what
-      took the process down.  The UI offers "Run again".
+      took the process down.  The UI offers "Run again".  The one exception
+      is a run its user had already asked to cancel: that becomes
+      ``cancelled`` instead (:func:`_resolve_abandoned_run`).
     * **queued -> adopted.**  A queued job never started: progress 0, nothing
       decoded, nothing written.  Failing it would throw a user's request away
       purely for bad timing, so it is re-stamped to this process
@@ -1548,6 +1916,10 @@ def recover_interrupted_jobs():
     having waited.  If work is ever moved in front of the claim, this
     reasoning stops holding and a counter becomes necessary.
 
+    ``cancelled`` rows are terminal and never selected, so they are neither
+    adopted nor failed — a job cancelled while queued stays cancelled across
+    any number of restarts.
+
     Returns a :class:`RecoverySweep`.
     """
     now = timezone.now()
@@ -1565,6 +1937,7 @@ def recover_interrupted_jobs():
     )
 
     failed = 0
+    cancelled = 0
     adopted = []
     left_alone = 0
     for row in candidates:
@@ -1595,21 +1968,13 @@ def recover_interrupted_jobs():
             # A running row cannot go back to queued, so this predicate can
             # never hit a row a sibling has just adopted; it only re-asserts
             # that the owner did not finish the job since the SELECT above.
-            failed += retry_on_lock(
-                lambda pk=pk: AnalysisResult.objects.filter(
-                    pk=pk, status=STATUS_RUNNING,
-                ).update(
-                    status=STATUS_FAILED,
-                    stage='failed',
-                    error_message=INTERRUPTED_MESSAGE,
-                    end_time=now,
-                    # Same reasoning as _mark_failed: an interrupted run is
-                    # never getting a PDF, so the column must not be left
-                    # promising one.
-                    report_status=REPORT_SKIPPED,
-                ),
-                f'failing interrupted analysis {pk}',
-            )
+            outcome = _resolve_abandoned_run(pk, now)
+            if outcome == STATUS_CANCELLED:
+                cancelled += 1
+                logger.info('Recovery sweep finished analysis %s as cancelled '
+                            '(a cancel had been requested): %s', pk, reason)
+                continue
+            failed += int(outcome == STATUS_FAILED)
             logger.info('Recovery sweep failed analysis %s (%s): %s',
                         pk, row['status'], reason)
         except Exception:                             # noqa: BLE001
@@ -1619,6 +1984,9 @@ def recover_interrupted_jobs():
     if failed:
         logger.warning('Marked %d interrupted analysis job(s) as failed',
                        failed)
+    if cancelled:
+        logger.warning('Finished %d interrupted analysis job(s) as cancelled; '
+                       'their users had asked to stop them', cancelled)
     if adopted:
         logger.warning('Re-queued %d interrupted analysis job(s) that had not '
                        'started; this process (pid %s) will run them',
@@ -1627,7 +1995,7 @@ def recover_interrupted_jobs():
         logger.info('Recovery sweep left %d in-flight analysis job(s) owned '
                     'by other live processes untouched', left_alone)
     return RecoverySweep(failed=failed, adopted=tuple(adopted),
-                         left_alone=left_alone)
+                         left_alone=left_alone, cancelled=cancelled)
 
 
 def requeue_adopted_jobs(analysis_ids):

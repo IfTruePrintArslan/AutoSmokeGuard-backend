@@ -53,16 +53,27 @@ STATUS_RUNNING = 'running'
 STATUS_DONE = 'done'
 STATUS_FAILED = 'failed'
 
+#: The run was stopped because somebody asked it to stop
+#: (``POST /api/analysis/{id}/cancel``) — never because something broke.  Its
+#: own value rather than ``failed`` plus a magic ``stage`` so that every
+#: consumer that branches on ``status`` (the history filter, the dashboard,
+#: the "Analysis failed" screen, the PDF) can tell "the user withdrew this"
+#: from "the system could not do this" without parsing prose.  Terminal like
+#: the other two: nothing ever moves a row out of it, and "Run again" starts
+#: a new row exactly as it does after a failure.
+STATUS_CANCELLED = 'cancelled'
+
 STATUS_CHOICES = (
     (STATUS_PENDING, 'Pending'),
     (STATUS_QUEUED, 'Queued'),
     (STATUS_RUNNING, 'Running'),
     (STATUS_DONE, 'Done'),
     (STATUS_FAILED, 'Failed'),
+    (STATUS_CANCELLED, 'Cancelled'),
 )
 
 #: Statuses from which no further transition happens.
-TERMINAL_STATUSES = frozenset({STATUS_DONE, STATUS_FAILED})
+TERMINAL_STATUSES = frozenset({STATUS_DONE, STATUS_FAILED, STATUS_CANCELLED})
 
 SEVERITY_LOW = 'low'
 SEVERITY_MODERATE = 'moderate'
@@ -87,10 +98,11 @@ def public_severity(status, stored):
     The wire value of ``overall_severity`` (API_CONTRACT.md).
 
     ``"none"`` = completed and found no confirmed smoke; ``null`` = no verdict
-    yet (pending/queued/running) or the run failed.  A legacy ``done`` row
-    holding ``''`` is a clean run written before ``"none"`` was persisted.
+    yet (pending/queued/running) or the run failed or was cancelled — neither
+    of which produced a verdict.  A legacy ``done`` row holding ``''`` is a
+    clean run written before ``"none"`` was persisted.
     """
-    if status == STATUS_FAILED:
+    if status in (STATUS_FAILED, STATUS_CANCELLED):
         return None
     if stored:
         return stored
@@ -159,6 +171,14 @@ class AnalysisResult(models.Model):
     pool) -> ``running`` (frames being processed, ``progress``/``stage``
     updating) -> ``done`` or ``failed``.
 
+    Cancellation (``POST /api/analysis/{id}/cancel``) can end the run from any
+    non-terminal state, in ``cancelled``.  A ``pending``/``queued`` row has not
+    started, so the request flips it to ``cancelled`` directly.  A ``running``
+    row cannot be stopped from a request thread, so the request only records
+    ``cancel_requested_at``; the worker running it notices on its next
+    progress tick, stops, discards what it wrote and makes the row
+    ``cancelled`` itself (see ``analysis.worker``).
+
     .. warning::
        ``settings_snapshot`` is **not** pure configuration.  The worker also
        stores run outputs under a reserved ``_runtime`` key; read the comment
@@ -202,6 +222,24 @@ class AnalysisResult(models.Model):
     start_time = models.DateTimeField(null=True, blank=True)
     end_time = models.DateTimeField(null=True, blank=True)
     error_message = models.TextField(blank=True)
+
+    # -- cancellation -------------------------------------------------------
+    #
+    # The durable half of a cancel request (``POST /api/analysis/{id}/cancel``).
+    # A column, not another key under ``settings_snapshot['_runtime']``,
+    # because the worker has to *filter* on it: its throttled progress
+    # ``UPDATE`` carries ``cancel_requested_at IS NULL`` in its ``WHERE``, so
+    # "has anyone asked me to stop?" is answered by a write the worker was
+    # making anyway, at zero extra queries in the normal case, and from any
+    # process sharing the database.  A JSON key would need a read-modify-write
+    # of the whole snapshot from the request thread, racing the worker's own
+    # writes to it.  Set once and never cleared: on a ``cancelled`` row it
+    # records when the user asked; on a ``running`` row it means "stopping".
+    cancel_requested_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text='When a user asked to stop this run; null if never.',
+    )
 
     # -- report generation --------------------------------------------------
     #

@@ -15,6 +15,7 @@ the database as a bad query, and the view never has to parse anything.
 from django.urls import path
 
 from .views import (
+    AnalysisCancelView,
     AnalysisDetailView,
     AnalysisListView,
     AnalysisReportView,
@@ -35,6 +36,8 @@ urlpatterns = [
          name='analysis-detail'),
     path('analysis/<uuid:analysis_id>/report', AnalysisReportView.as_view(),
          name='analysis-report'),
+    path('analysis/<uuid:analysis_id>/cancel', AnalysisCancelView.as_view(),
+         name='analysis-cancel'),
 
     # -- screens --------------------------------------------------------
     path('history', HistoryView.as_view(), name='analysis-history'),

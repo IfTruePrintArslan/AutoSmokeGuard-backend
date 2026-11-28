@@ -269,7 +269,13 @@ MAX_CLEAN_CROP_ARTIFACTS = 80
 
 
 def _emit(progress_cb: ProgressCallback | None, percent: int, stage: str) -> None:
-    """Invoke *progress_cb* defensively -- a broken callback must not abort a run."""
+    """Invoke *progress_cb* defensively -- a broken callback must not abort a run.
+
+    Only ``Exception`` is swallowed.  A ``BaseException`` raised by the
+    callback propagates on purpose: that is how a host stops a run early (the
+    web worker's cancellation signal, ``KeyboardInterrupt``), the same split
+    ``asyncio.CancelledError`` relies on.
+    """
     if progress_cb is None:
         return
     try:
@@ -390,7 +396,9 @@ def analyze_media(
         progress_cb: Optional ``(percent, stage)`` callback.  It is invoked at
             least at 5 ``loading``, 15 ``detecting``, 40 ``segmenting``,
             75 ``aggregating``, 90 ``writing artifacts`` and 100 ``done``.
-            Exceptions raised by the callback are logged and swallowed.
+            An ``Exception`` raised by the callback is logged and
+            swallowed; a ``BaseException`` propagates and ends the run,
+            which is how a host cancels one.
 
     Returns:
         A JSON-serialisable result dict (see the module docstring of the

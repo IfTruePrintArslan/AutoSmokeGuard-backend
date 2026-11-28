@@ -634,8 +634,9 @@ def test_tc09_status_reports_progress_then_completion(auth_client, media,
     assert set(body) == {
         'job_id', 'analysis_id', 'status', 'progress', 'stage', 'started_at',
         'ended_at', 'error_message', 'report_id', 'total_vehicles',
-        'total_smoke', 'overall_severity',
+        'total_smoke', 'overall_severity', 'cancel_requested',
     }
+    assert body['cancel_requested'] is False
 
     # Now let the run finish for real (the real function, not the stub above).
     AnalysisResult.objects.filter(pk=job_id).update(status=STATUS_QUEUED)
