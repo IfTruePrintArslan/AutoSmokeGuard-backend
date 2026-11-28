@@ -7,7 +7,11 @@ etc.) so the traceability back to the acceptance criteria is visible from
 the test list alone; everything else covers a specific behaviour called out
 in the accounts API's build brief that does not have its own TC number.
 """
+import smtplib
+
 import pytest
+from django.core import mail
+from django.core.mail.backends.base import BaseEmailBackend
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from rest_framework_simplejwt.tokens import AccessToken
@@ -41,6 +45,11 @@ def _assert_no_forbidden_keys(data):
 # run (or an earlier run of this module) could leave the shared 127.0.0.1
 # counters primed and intermittently 429 an unrelated test.
 # ---------------------------------------------------------------------------
+
+class FailingEmailBackend(BaseEmailBackend):
+    def send_messages(self, email_messages):
+        raise smtplib.SMTPException('simulated SMTP outage')
+
 
 @pytest.fixture(autouse=True)
 def _reset_throttle_cache():
@@ -546,6 +555,139 @@ class TestPasswordReset:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.django_db
+class _InlineThread:
+    """Stand-in for threading.Thread that runs its target on start()."""
+
+    def __init__(self, target, args=(), **kwargs):
+        self._target, self._args = target, args
+
+    def start(self):
+        self._target(*self._args)
+
+
+class TestPasswordResetEmail:
+    """The reset request must actually deliver the link by e-mail."""
+
+    URL = '/api/password-reset'
+
+    @pytest.fixture(autouse=True)
+    def _mail(self, settings, monkeypatch):
+        settings.EMAIL_BACKEND = 'django.core.mail.backends.locmem.EmailBackend'
+        settings.ASG = {**settings.ASG, 'FRONTEND_URL': 'https://app.example.test'}
+        mail.outbox.clear()
+        # Run the off-request dispatch inline so the tests can observe it.
+        monkeypatch.setattr('accounts.services.threading.Thread', _InlineThread)
+
+    def test_known_user_gets_one_email_with_stored_token_link(
+            self, api, user_factory, django_capture_on_commit_callbacks):
+        user = user_factory(email='mailme@example.com')
+
+        with django_capture_on_commit_callbacks(execute=True):
+            response = api.post(self.URL, {'email': 'mailme@example.com'},
+                                format='json')
+
+        assert response.status_code == 200
+        assert len(mail.outbox) == 1
+        message = mail.outbox[0]
+        assert message.to == ['mailme@example.com']
+        token = PasswordResetToken.objects.get(user=user, used=False).token
+        assert f'https://app.example.test/reset-password?token={token}' in message.body
+
+    def test_unknown_email_sends_nothing_and_same_shape(
+            self, api, user_factory, settings, django_capture_on_commit_callbacks):
+        settings.DEBUG = False
+        user_factory(email='real@example.com')
+
+        with django_capture_on_commit_callbacks(execute=True):
+            known = api.post(self.URL, {'email': 'real@example.com'}, format='json')
+        mail.outbox.clear()
+        with django_capture_on_commit_callbacks(execute=True):
+            unknown = api.post(self.URL, {'email': 'ghost@example.com'},
+                               format='json')
+
+        assert unknown.status_code == 200
+        assert mail.outbox == []
+        assert unknown.data == known.data
+
+    def test_inactive_user_gets_no_email(
+            self, api, user_factory, django_capture_on_commit_callbacks):
+        user_factory(email='off@example.com', is_active=False)
+
+        with django_capture_on_commit_callbacks(execute=True):
+            response = api.post(self.URL, {'email': 'off@example.com'},
+                                format='json')
+
+        assert response.status_code == 200
+        assert mail.outbox == []
+
+    def test_smtp_failure_still_returns_200_and_is_logged(
+            self, api, user_factory, settings, caplog,
+            django_capture_on_commit_callbacks):
+        settings.EMAIL_BACKEND = 'tests.test_accounts.FailingEmailBackend'
+        user_factory(email='boom@example.com')
+
+        with caplog.at_level('ERROR', logger='asg.accounts'), \
+                django_capture_on_commit_callbacks(execute=True):
+            response = api.post(self.URL, {'email': 'boom@example.com'},
+                                format='json')
+
+        assert response.status_code == 200
+        assert any(r.levelname == 'ERROR' for r in caplog.records)
+
+    def test_no_debug_token_when_not_debug(self, api, user_factory, settings):
+        settings.DEBUG = False
+        user_factory(email='prod@example.com')
+
+        response = api.post(self.URL, {'email': 'prod@example.com'}, format='json')
+
+        assert response.status_code == 200
+        assert 'debug_token' not in response.data
+
+
+class TestPasswordResetEmailDispatch:
+    """The send must not run on the request path (timing enumeration)."""
+
+    def test_view_does_not_send_inline(
+            self, api, user_factory, settings, monkeypatch,
+            django_capture_on_commit_callbacks):
+        settings.EMAIL_BACKEND = 'tests.test_accounts.FailingEmailBackend'
+        started = []
+
+        class _RecordingThread:
+            def __init__(self, target, args=(), daemon=False, **kw):
+                started.append((target, args, daemon))
+
+            def start(self):
+                pass  # never runs: a slow/failing SMTP cannot affect the response
+
+        monkeypatch.setattr('accounts.services.threading.Thread', _RecordingThread)
+        user_factory(email='slow@example.com')
+
+        with django_capture_on_commit_callbacks(execute=True):
+            response = api.post('/api/password-reset',
+                                {'email': 'slow@example.com'}, format='json')
+
+        assert response.status_code == 200
+        assert mail.outbox == []
+        assert len(started) == 1 and started[0][2] is True
+
+
+class TestDefaultEmailBackend:
+    def test_selection(self):
+        from config.settings import _default_email_backend as pick
+        assert pick(False, 'smtp.x').endswith('smtp.EmailBackend')
+        assert pick(True, 'smtp.x').endswith('smtp.EmailBackend')
+        assert pick(True, '').endswith('console.EmailBackend')
+        assert pick(False, '').endswith('dummy.EmailBackend')
+
+    def test_check_warns_on_dummy_backend(self, settings):
+        from accounts.checks import password_reset_email_configured as check
+        settings.EMAIL_BACKEND = 'django.core.mail.backends.dummy.EmailBackend'
+        assert [w.id for w in check(None)] == ['asg.W001']
+        settings.EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
+        assert check(None) == []
+
+
 class TestMeProfile:
 
     def test_get_me_returns_the_documented_shape(self, auth_client):
