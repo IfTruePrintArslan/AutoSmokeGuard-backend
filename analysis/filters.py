@@ -26,9 +26,12 @@ from datetime import datetime, time, timedelta, timezone as dt_timezone
 
 import django_filters
 from django import forms
+from django.db import connection
+from django.db.models import CharField, F, Func
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 
+from .apps import CASEFOLD_FUNCTION
 from .models import STATUS_CHOICES, AnalysisResult, DetectedVehicle
 
 #: Sort keys the client may ask for, ascending and descending.
@@ -109,8 +112,7 @@ class AnalysisFilterSet(django_filters.FilterSet):
                   '-840..840. Makes date_from/date_to local calendar days.',
     )
     search = django_filters.CharFilter(
-        field_name='media__filename',
-        lookup_expr='icontains',
+        method='filter_search',
         help_text='Case-insensitive substring match on the source filename.',
     )
     ordering = django_filters.OrderingFilter(
@@ -146,6 +148,24 @@ class AnalysisFilterSet(django_filters.FilterSet):
             return queryset
         return queryset.filter(
             created_at__lt=self._day_start_utc(value + timedelta(days=1)))
+
+    def filter_search(self, queryset, name, value):
+        """
+        Case-insensitive substring match on the source filename.
+
+        PostgreSQL keeps plain ``icontains``.  SQLite's ``LIKE`` only folds
+        ASCII, so there both sides are Unicode-casefolded instead (see
+        :func:`analysis.apps.register_sqlite_casefold`).
+        """
+        if not value:
+            return queryset
+        if connection.vendor != 'sqlite':
+            return queryset.filter(media__filename__icontains=value)
+        return queryset.annotate(
+            _filename_fold=Func(F('media__filename'),
+                                function=CASEFOLD_FUNCTION,
+                                output_field=CharField()),
+        ).filter(_filename_fold__contains=value.casefold())
 
     def filter_vehicle_type(self, queryset, name, value):
         """

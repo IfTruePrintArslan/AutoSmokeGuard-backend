@@ -486,7 +486,8 @@ class TestA02Cryptography:
     def test_secret_key_from_env_is_accepted_when_debug_is_off(self,
                                                                monkeypatch):
         """The guard must not block a correctly configured deployment."""
-        monkeypatch.setenv('SECRET_KEY', 'x' * 64)
+        good_key = 'aB3$' * 4 + 'zQ9-' * 12  # 64 chars, 8 unique
+        monkeypatch.setenv('SECRET_KEY', good_key)
         monkeypatch.setenv('DEBUG', 'False')
         monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
 
@@ -497,9 +498,48 @@ class TestA02Cryptography:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
 
-        assert module.SECRET_KEY == 'x' * 64
-        assert module.SIMPLE_JWT['SIGNING_KEY'] == 'x' * 64
+        assert module.SECRET_KEY == good_key
+        assert module.SIMPLE_JWT['SIGNING_KEY'] == good_key
         assert module.DEBUG is False
+
+    @pytest.mark.parametrize('bad_key', [
+        'replace-me-with-a-real-secret-key',            # .env.example
+        'REPLACE-ME-with-a-real-secret-key-' + 'a1b2c3' * 10,
+        'django-insecure-dev-fallback-replace-in-production-do-not-use-as-is',
+        'short-but-varied-key',                         # < 50 chars
+        'x' * 64,                                       # < 5 unique chars
+        'ab' * 40,
+    ])
+    def test_placeholder_or_weak_secret_key_is_rejected_when_debug_is_off(
+            self, monkeypatch, bad_key):
+        """The key people copy from .env.example must not boot production."""
+        from django.core.exceptions import ImproperlyConfigured
+
+        monkeypatch.setenv('SECRET_KEY', bad_key)
+        monkeypatch.setenv('DEBUG', 'False')
+        monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
+
+        spec = importlib.util.spec_from_file_location(
+            '_settings_under_test_weak',
+            Path(__file__).resolve().parent.parent / 'config' / 'settings.py',
+        )
+        module = importlib.util.module_from_spec(spec)
+        with pytest.raises(ImproperlyConfigured, match='SECRET_KEY'):
+            spec.loader.exec_module(module)
+
+    def test_placeholder_secret_key_is_still_fine_with_debug_on(self,
+                                                                monkeypatch):
+        monkeypatch.setenv('SECRET_KEY', 'replace-me-with-a-real-secret-key')
+        monkeypatch.setenv('DEBUG', 'True')
+        monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
+
+        spec = importlib.util.spec_from_file_location(
+            '_settings_under_test_dbg',
+            Path(__file__).resolve().parent.parent / 'config' / 'settings.py',
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.SECRET_KEY == 'replace-me-with-a-real-secret-key'
 
     def test_jwt_signing_key_tracks_secret_key(self, settings):
         """A forged token is only impossible while these two agree."""
@@ -623,7 +663,8 @@ class TestA03Injection:
             f'{model_name!r} resolved to a weights path: '
             f'{snapshot.get("yolo_weights")!r}'
         )
-        assert 'model' not in snapshot
+        from analysis.services import default_model_name
+        assert snapshot['model'] == default_model_name()
 
     def test_resolve_model_weights_rejects_traversal_directly(self):
         """Unit-level check of the resolver itself."""

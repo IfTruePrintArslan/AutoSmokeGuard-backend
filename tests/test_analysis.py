@@ -31,6 +31,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.urls import reverse
 from django.utils import timezone
@@ -51,6 +52,7 @@ from analysis.models import (
     SmokeRegion,
 )
 from common.storage import analysis_artifact_dir
+from system_config.models import SystemSetting
 from uploads.models import UploadedMedia
 
 # ---------------------------------------------------------------------------
@@ -533,7 +535,68 @@ def test_unknown_model_name_cannot_escape_the_assets_directory(
     snapshot = AnalysisResult.objects.get(
         pk=response.json()['analysis_id']).settings_snapshot
     assert 'yolo_weights' not in snapshot
-    assert 'model' not in snapshot
+    assert snapshot['model'] == services.default_model_name()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('name', ['smoke_unet', 'smoke_unet.pt',
+                                  'yolov8-2.3', 'nonexistent'])
+def test_non_detector_or_bogus_model_falls_back_to_default(
+        auth_client, media, fake_mlcore, name, caplog):
+    caplog.set_level('INFO')
+    response = analyze(auth_client, media, model=name)
+    assert response.status_code == 202
+    analysis_id = response.json()['analysis_id']
+
+    body = auth_client.get(
+        reverse('analysis-detail', args=[analysis_id])).content.decode()
+    snapshot = AnalysisResult.objects.get(pk=analysis_id).settings_snapshot
+    assert snapshot['model'] == services.default_model_name()
+    assert 'yolo_weights' not in snapshot
+    assert 'ml_assets' not in body
+    assert '.pt' not in body
+    assert not [r for r in caplog.records if r.levelname == 'ERROR']
+
+
+@pytest.mark.django_db
+def test_yolov8n_override_recorded_by_id_only(auth_client, media, fake_mlcore):
+    if not (Path(settings.ASG['ML_ASSETS_DIR']) / 'yolov8n.pt').is_file():
+        pytest.skip('yolov8n.pt not present')
+    response = analyze(auth_client, media, model='yolov8n')
+    analysis_id = response.json()['analysis_id']
+    snapshot = AnalysisResult.objects.get(pk=analysis_id).settings_snapshot
+    assert snapshot['model'] == 'yolov8n'
+    assert 'yolo_weights' not in snapshot
+    config = services.build_ml_config(snapshot)
+    assert config.yolo_weights.endswith('yolov8n.pt')
+
+
+@pytest.mark.django_db
+def test_detector_load_failure_fails_the_analysis(
+        auth_client, media, fake_mlcore):
+    if not (Path(settings.ASG['ML_ASSETS_DIR']) / 'yolov8n.pt').is_file():
+        pytest.skip('yolov8n.pt not present')
+
+    class BrokenDetector:
+        def __init__(self, config=None):
+            pass
+        available = False
+
+    fake_mlcore.VehicleDetector = BrokenDetector
+    response = analyze(auth_client, media, model='yolov8n')
+    analysis = AnalysisResult.objects.get(pk=response.json()['analysis_id'])
+    assert analysis.status == 'failed'
+    assert analysis.error_message
+    assert '/' not in analysis.error_message
+
+
+@pytest.mark.django_db
+def test_derived_mask_threshold_is_rounded(auth_client, media, fake_mlcore):
+    for sens in range(0, 101):
+        snap = services.build_settings_snapshot(
+            SystemSetting.get_solo(), {'sensitivity': sens})
+        value = snap['smoke_mask_threshold']
+        assert value == round(value, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -1646,6 +1709,31 @@ def test_history_searches_the_filename(auth_client, history_rows):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize('stored, query', [
+    ('ÜNICODE-clip.mp4', 'ünicode'),
+    ('ünicode-clip.mp4', 'ÜNICODE'),
+    ('煙-scene.mp4', '煙'),
+    ('Straße.mp4', 'STRASSE'),
+    ('STRASSE.mp4', 'straße'),
+    ('Plain-ASCII.mp4', 'plain-ascii'),
+])
+def test_history_search_is_unicode_case_insensitive(
+        auth_client, media_factory, stored, query):
+    """Search folds Unicode case the same way on SQLite and PostgreSQL."""
+    hit = make_analysis(auth_client.user,
+                        media_factory(auth_client.user, filename=stored))
+    make_analysis(auth_client.user,
+                  media_factory(auth_client.user, filename='other.mp4'))
+
+    response = auth_client.get(reverse('analysis-history'), {'search': query})
+    assert ids_in(response) == [str(hit.analysis_id)]
+
+    miss = auth_client.get(reverse('analysis-history'),
+                           {'search': query + '-nope'})
+    assert miss.json()['count'] == 0
+
+
+@pytest.mark.django_db
 def test_history_ordering_is_whitelisted(auth_client, history_rows):
     """Known sort keys work; an unknown one is a 400, not a silent default."""
     by_vehicles = auth_client.get(reverse('analysis-history'),
@@ -1717,7 +1805,8 @@ def test_analysis_list_endpoint_mirrors_history(auth_client, history_rows):
 # ---------------------------------------------------------------------------
 
 DASHBOARD_KEYS = {'totals', 'sparklines', 'detections_over_time',
-                  'severity_distribution', 'recent_analyses',
+                  'severity_distribution', 'severity_total',
+                  'severity_ungraded', 'recent_analyses',
                   'processing_queue'}
 
 
@@ -1787,8 +1876,9 @@ def test_dashboard_totals_series_and_percentages(auth_client, media_factory):
         point['date'] for point in series)
     by_date = {point['date']: point for point in series}
     yesterday = (timezone.localdate() - timedelta(days=1)).isoformat()
-    assert by_date[yesterday]['detections'] == 3
-    assert by_date[yesterday]['high'] == 3
+    # 3 analyses x 3 vehicles each (make_analysis default): vehicles, not rows.
+    assert by_date[yesterday]['detections'] == 9
+    assert by_date[yesterday]['high'] == 0
     # Zero-filled, not skipped.
     quiet = (timezone.localdate() - timedelta(days=2)).isoformat()
     assert by_date[quiet]['detections'] == 0
@@ -1841,6 +1931,82 @@ def test_dashboard_deltas_compare_with_the_preceding_window(auth_client,
     assert len(body['detections_over_time']) == 7
     # Sparklines stay 14 points wide regardless of the window.
     assert len(body['sparklines']['analyses']) == 14
+
+
+def _vehicle(analysis, severity=None):
+    vehicle = DetectedVehicle.objects.create(
+        analysis=analysis, vehicle_type='truck',
+        bounding_box={'x': 1, 'y': 2, 'w': 3, 'h': 4}, confidence=0.9)
+    if severity:
+        SmokeRegion.objects.create(vehicle=vehicle, intensity=0.8,
+                                   severity=severity, confidence=0.7)
+    return vehicle
+
+
+@pytest.mark.django_db
+def test_dashboard_series_counts_vehicles_not_analyses(auth_client,
+                                                       media_factory):
+    """Two analyses holding 13 + 1 vehicles show 14, high in vehicle units."""
+    user = auth_client.user
+    now = timezone.now()
+    big = make_analysis(user, media_factory(user), total_vehicles=13,
+                        overall_severity='high', created_at=now)
+    small = make_analysis(user, media_factory(user), total_vehicles=1,
+                          overall_severity='low', created_at=now)
+    # A failed run and another user's run must not contribute.
+    make_analysis(user, media_factory(user), total_vehicles=50,
+                  status=STATUS_FAILED, created_at=now)
+    for _ in range(2):
+        _vehicle(big, 'high')
+    _vehicle(big, 'low')
+    _vehicle(small, 'high')
+    # Two high regions on one vehicle still count as one vehicle.
+    two = _vehicle(big, 'high')
+    SmokeRegion.objects.create(vehicle=two, intensity=0.9, severity='high',
+                               confidence=0.7)
+
+    body = auth_client.get(reverse('dashboard-stats')).json()
+    today = body['detections_over_time'][-1]
+    assert today['date'] == timezone.localdate().isoformat()
+    assert today['detections'] == 14
+    assert today['high'] == 4
+    assert body['totals']['analyses'] == 2 + 1
+
+
+@pytest.mark.django_db
+def test_dashboard_delta_is_null_without_a_previous_period(auth_client,
+                                                           media_factory):
+    """prev == 0 and cur > 0 has no percentage; prev == cur == 0 is 0.0."""
+    user = auth_client.user
+    make_analysis(user, media_factory(user), overall_severity='low',
+                  created_at=timezone.now())
+    totals = auth_client.get(reverse('dashboard-stats')).json()['totals']
+
+    assert totals['analyses_delta_pct'] is None
+    assert totals['confidence_delta_pct'] is None
+    assert totals['high_delta_pct'] == 0.0      # 0 -> 0
+    assert totals['reports_delta_pct'] == 0.0   # 0 -> 0
+
+
+@pytest.mark.django_db
+def test_dashboard_severity_total_and_ungraded(auth_client, media_factory):
+    """The donut total is what the slices add up to; the rest is explained."""
+    user = auth_client.user
+    now = timezone.now()
+    make_analysis(user, media_factory(user), overall_severity='high',
+                  created_at=now)
+    make_analysis(user, media_factory(user), overall_severity='low',
+                  created_at=now)
+    make_analysis(user, media_factory(user), overall_severity='none',
+                  created_at=now)
+    make_analysis(user, media_factory(user), overall_severity='',
+                  status=STATUS_FAILED, created_at=now)
+
+    body = auth_client.get(reverse('dashboard-stats')).json()
+    assert body['totals']['analyses'] == 4
+    assert body['severity_total'] == 2 == sum(
+        s['value'] for s in body['severity_distribution'])
+    assert body['severity_ungraded'] == 2
 
 
 @pytest.mark.django_db
