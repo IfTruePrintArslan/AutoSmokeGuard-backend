@@ -371,6 +371,89 @@ class TestPagination:
         assert len(page_two.data['results']) == 5
 
 
+@pytest.mark.django_db
+class TestMediaTypeFilter:
+    """``?media_type=`` narrows the list; junk values are a 400, like history."""
+
+    @staticmethod
+    def _make(user, index, media_type):
+        ext = 'jpg' if media_type == 'image' else 'mp4'
+        filename = f'{media_type}-{index}.{ext}'
+        media = UploadedMedia(
+            user=user,
+            filename=filename,
+            format=ext,
+            media_type=media_type,
+            size_bytes=100,
+            checksum=f'{media_type}-checksum-{index}',
+            width=10,
+            height=10,
+            duration_seconds=2.0 if media_type == 'video' else None,
+        )
+        media.file.save(
+            filename, SimpleUploadedFile(filename, b'x' * 16), save=False,
+        )
+        media.save()
+        return media
+
+    @pytest.fixture
+    def mixed_media(self, auth_client):
+        images = [self._make(auth_client.user, i, 'image') for i in range(2)]
+        videos = [self._make(auth_client.user, i, 'video') for i in range(3)]
+        return auth_client, images, videos
+
+    def test_image_filter_returns_only_images(self, mixed_media):
+        client, images, _videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': 'image'})
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(images)
+        assert {row['media_type'] for row in response.data['results']} == {'image'}
+        assert {row['media_id'] for row in response.data['results']} == {
+            str(m.media_id) for m in images
+        }
+
+    def test_video_filter_returns_only_videos(self, mixed_media):
+        client, _images, videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': 'video'})
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(videos)
+        assert {row['media_type'] for row in response.data['results']} == {'video'}
+        assert {row['media_id'] for row in response.data['results']} == {
+            str(m.media_id) for m in videos
+        }
+
+    def test_unknown_media_type_is_400_with_standard_envelope(self, mixed_media):
+        client, _images, _videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': 'foo'})
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body['code'] == 'validation_error'
+        assert 'media_type' in body['errors']
+        assert set(body) == {'detail', 'code', 'errors'}
+
+    def test_empty_media_type_means_no_filter(self, mixed_media):
+        client, images, videos = mixed_media
+
+        response = client.get('/api/media', {'media_type': ''})
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(images) + len(videos)
+
+    def test_no_media_type_returns_everything(self, mixed_media):
+        client, images, videos = mixed_media
+
+        response = client.get('/api/media')
+
+        assert response.status_code == 200
+        assert response.data['count'] == len(images) + len(videos)
+
+
 # ===========================================================================
 # NFR — acknowledge within 3 seconds
 # ===========================================================================
