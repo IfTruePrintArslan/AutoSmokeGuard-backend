@@ -722,22 +722,20 @@ class TestNonLatin1FreeText:
 @pytest.mark.django_db
 class TestSeverityChipRobustness:
 
-    def test_overall_severity_none_renders_as_na_like_the_empty_case(self, auth_client):
+    def test_overall_severity_none_renders_as_none_chip(self, auth_client):
         """
         ``AnalysisResult.overall_severity`` genuinely stores the literal
         string ``'none'`` (the pipeline's internal sentinel for "no smoke
         detected" -- see mlcore/pipeline.py), distinct from ``''`` at the
         database level even though both mean the same thing to a reader.
-        Both must render identically as the existing neutral N/A chip, not
-        as a look-alike 'NONE' severity band.
+        A completed clean run now reads "NONE" (a verdict), not N/A.
         """
         analysis = _make_analysis(auth_client.user, overall_severity='none')
 
         report = generate_report_for_analysis(analysis)
         text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
 
-        assert 'N/A' in text
-        assert 'NONE' not in text
+        assert 'NONE' in text
 
     def test_unrecognised_overall_severity_is_flagged_not_legitimised(
             self, auth_client, caplog):
@@ -825,7 +823,7 @@ class TestListEndpoint:
             'media_type': 'video',
         }
 
-    def test_row_analysis_summary_severity_is_null_not_empty_string(self, auth_client):
+    def test_row_analysis_summary_legacy_empty_done_severity_is_none(self, auth_client):
         """
         `overall_severity` is stored as `''` on the model until anything is
         detected; the wire value must be `null`, matching the severity
@@ -838,7 +836,8 @@ class TestListEndpoint:
         response = auth_client.get(LIST_URL)
 
         row = next(r for r in response.data['results'] if r['report_id'] == str(report.report_id))
-        assert row['analysis']['overall_severity'] is None
+        # A done run with a legacy '' verdict is a clean run -> "none".
+        assert row['analysis']['overall_severity'] == 'none'
 
     def test_list_endpoint_analysis_summary_has_no_n_plus_one(self, auth_client, django_assert_num_queries):
         """

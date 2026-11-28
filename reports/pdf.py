@@ -71,6 +71,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from analysis.models import public_severity
 from common.storage import analysis_artifact_dir, from_media_relative
 
 logger = logging.getLogger('asg.reports')
@@ -190,7 +191,7 @@ SEVERITY_ORDER = {'low': 1, 'moderate': 2, 'high': 3}
 #: importing analysis.models keeps this module's only ORM-layer dependency
 #: the already-established one on analysis.models proper, not a sentinel
 #: string owned by the pipeline (mlcore/pipeline.py, analysis/worker.py).
-_CHIP_NONE_VALUES = frozenset({'', 'none'})
+_CHIP_NONE_VALUES = frozenset({''})
 
 PAGE_SIZE = A4
 MARGIN = 18 * mm
@@ -371,7 +372,10 @@ def _chip_drawing(severity, width=28 * mm, height=6 * mm, font_size=8):
     distinct "unknown" style (dashed red outline, no fill) and is logged, so
     a bad value is caught rather than silently legitimised.
     """
-    if severity is None or severity in _CHIP_NONE_VALUES:
+    if severity == 'none':
+        # Completed run, no confirmed smoke: a verdict, not a missing one.
+        fill, stroke, label, text_color = CHIP_NEUTRAL, None, 'NONE', INK
+    elif severity is None or severity in _CHIP_NONE_VALUES:
         fill, stroke, label, text_color = CHIP_NEUTRAL, None, 'N/A', INK
     elif severity in SEVERITY_COLORS:
         fill, stroke, label, text_color = SEVERITY_COLORS[severity], None, severity.upper(), INK
@@ -495,7 +499,7 @@ def _cover_section(analysis, report_id, generated_at):
         Paragraph(f'Analyst: {analyst_name} &lt;{analyst_email}&gt;', styles['meta_unicode']),
     ]
 
-    right = [_chip_drawing(analysis.overall_severity or None, width=32 * mm, height=8 * mm, font_size=9.5)]
+    right = [_chip_drawing(public_severity(analysis.status, analysis.overall_severity), width=32 * mm, height=8 * mm, font_size=9.5)]
     thumbnail = _cover_thumbnail(analysis)
     if thumbnail is not None:
         right.append(Spacer(1, 3 * mm))
@@ -561,7 +565,7 @@ def _summary_section(analysis, media):
 
     severity_row = Table(
         [[Paragraph('Overall severity', styles['kv_label']),
-          _chip_drawing(analysis.overall_severity or None, width=col - 6, height=6 * mm)]],
+          _chip_drawing(public_severity(analysis.status, analysis.overall_severity), width=col - 6, height=6 * mm)]],
         colWidths=[col, col],
     )
     severity_row.setStyle(TableStyle([

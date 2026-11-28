@@ -68,11 +68,33 @@ SEVERITY_LOW = 'low'
 SEVERITY_MODERATE = 'moderate'
 SEVERITY_HIGH = 'high'
 
+#: Verdict of a *completed* run that found no confirmed smoke.  Distinct from
+#: ``''`` ("no verdict written yet"), which the API serves as ``null``.
+SEVERITY_NONE = 'none'
+
 SEVERITY_CHOICES = (
     (SEVERITY_LOW, 'Low'),
     (SEVERITY_MODERATE, 'Moderate'),
     (SEVERITY_HIGH, 'High'),
 )
+
+#: Choices for the run-level verdict only; a single smoke region is never "none".
+OVERALL_SEVERITY_CHOICES = SEVERITY_CHOICES + ((SEVERITY_NONE, 'None'),)
+
+
+def public_severity(status, stored):
+    """
+    The wire value of ``overall_severity`` (API_CONTRACT.md).
+
+    ``"none"`` = completed and found no confirmed smoke; ``null`` = no verdict
+    yet (pending/queued/running) or the run failed.  A legacy ``done`` row
+    holding ``''`` is a clean run written before ``"none"`` was persisted.
+    """
+    if status == STATUS_FAILED:
+        return None
+    if stored:
+        return stored
+    return SEVERITY_NONE if status == STATUS_DONE else None
 
 # ---------------------------------------------------------------------------
 # Report-generation vocabulary
@@ -210,7 +232,7 @@ class AnalysisResult(models.Model):
     avg_confidence = models.FloatField(default=0.0)
     overall_severity = models.CharField(
         max_length=10,
-        choices=SEVERITY_CHOICES,
+        choices=OVERALL_SEVERITY_CHOICES,
         blank=True,
     )
     severity_counts = models.JSONField(

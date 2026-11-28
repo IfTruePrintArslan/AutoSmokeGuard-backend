@@ -88,6 +88,7 @@ from .models import (
     REPORT_SKIPPED,
     SEVERITY_HIGH,
     SEVERITY_LOW,
+    SEVERITY_NONE,
     SEVERITY_MODERATE,
     STATUS_DONE,
     STATUS_FAILED,
@@ -149,8 +150,8 @@ STAGE_MAX_LENGTH = 50
 
 #: The only values ``AnalysisResult.overall_severity`` (a ``SEVERITY_CHOICES``
 #: column) accepts.  ``mlcore`` uses a wider vocabulary internally (it reports
-#: ``"none"`` for "no smoke was ever seen"); anything outside this set maps to
-#: ``''``, the model's own "no verdict" value.
+#: ``"none"`` for "no smoke was ever seen"); anything outside this set is
+#: persisted as ``"none"`` on a completed run (see ``SEVERITY_NONE``).
 VALID_OVERALL_SEVERITIES = frozenset({SEVERITY_LOW, SEVERITY_MODERATE, SEVERITY_HIGH})
 
 #: Marker written onto jobs that were in flight when the process died.
@@ -706,14 +707,16 @@ def _persist(analysis, result, output_dir):
     # See the docstring above for why this can differ from `counts`.
     pipeline_severity = result.get('overall_severity')
     if pipeline_severity not in VALID_OVERALL_SEVERITIES:
-        pipeline_severity = ''  # mlcore's "none", or nothing usable at all.
+        # mlcore's "none", or nothing usable at all: this is a completed run
+        # (status is set to done below), so it is a clean run -> "none".
+        pipeline_severity = SEVERITY_NONE
     analysis.overall_severity = pipeline_severity
 
     # Cheap drift check, not a second implementation: if the live re-banded
     # counts disagree with the pipeline's own verdict, that is either a live
     # threshold change mid-run (expected, rare) or a real bug (not expected,
     # worth knowing about either way).
-    rebanded_severity = worst_severity(counts)
+    rebanded_severity = worst_severity(counts) or SEVERITY_NONE
     if rebanded_severity != analysis.overall_severity:
         logger.warning(
             "Analysis %s: pipeline overall_severity=%r disagrees with the "

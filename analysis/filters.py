@@ -42,6 +42,7 @@ SEVERITY_FILTER_CHOICES = (
     ('low', 'Low'),
     ('moderate', 'Moderate'),
     ('high', 'High'),
+    ('none', 'None'),
 )
 
 VEHICLE_TYPE_FILTER_CHOICES = (
@@ -66,7 +67,7 @@ class AnalysisFilterSet(django_filters.FilterSet):
     severity = django_filters.ChoiceFilter(
         field_name='overall_severity',
         choices=SEVERITY_FILTER_CHOICES,
-        help_text="Overall verdict of the run: low | moderate | high.",
+        help_text="Overall verdict of the run: low | moderate | high | none.",
     )
     vehicle_type = django_filters.ChoiceFilter(
         choices=VEHICLE_TYPE_FILTER_CHOICES,
