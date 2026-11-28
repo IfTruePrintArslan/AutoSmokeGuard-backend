@@ -26,6 +26,8 @@ from datetime import datetime, time, timedelta, timezone as dt_timezone
 
 import django_filters
 from django import forms
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema_field
 
 from .models import STATUS_CHOICES, AnalysisResult, DetectedVehicle
 
@@ -127,6 +129,7 @@ class AnalysisFilterSet(django_filters.FilterSet):
         local = datetime.combine(day, time.min, tzinfo=dt_timezone.utc)
         return local - timedelta(minutes=offset)
 
+    @extend_schema_field(OpenApiTypes.INT)
     def filter_noop(self, queryset, name, value):
         """tz_offset only modifies date_from/date_to; it filters nothing."""
         return queryset
