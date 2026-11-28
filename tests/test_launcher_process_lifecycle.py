@@ -989,7 +989,7 @@ class TestDescribeExit:
         (0, 'exit code 0'),
         (3, 'exit code 3'),
         (-15, 'signal SIGTERM'),
-        (-9, 'signal SIGKILL'),
+        (-9, 'signal SIGKILL' if hasattr(signal, 'SIGKILL') else 'signal 9'),
         (-999, 'signal 999'),
     ])
     def test_wording(self, code, expected):
