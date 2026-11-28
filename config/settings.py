@@ -138,6 +138,11 @@ _PLACEHOLDER_SECRET_KEY_PREFIXES = (
 )
 
 
+def _is_placeholder_secret(value):
+    """True if ``value`` starts with a placeholder published in .env.example."""
+    return value.lower().startswith(_PLACEHOLDER_SECRET_KEY_PREFIXES)
+
+
 def _secret_key_problem(key):
     """Why ``key`` is unusable as a production key, or ``None`` if it is fine.
 
@@ -145,8 +150,7 @@ def _secret_key_problem(key):
     characters, at least 5 unique characters, not a ``django-insecure-``
     key) and adds the placeholders this repository publishes.
     """
-    lowered = key.lower()
-    if lowered.startswith(_PLACEHOLDER_SECRET_KEY_PREFIXES):
+    if _is_placeholder_secret(key):
         return 'it is a published placeholder value, not a real secret'
     if len(key) < 50:
         return 'it is shorter than 50 characters (%d)' % len(key)
@@ -361,6 +365,17 @@ if _DATABASE_URL.startswith('postgres'):
     _url = urlparse(_DATABASE_URL)
     # Anything after '?' (e.g. ?sslmode=require) is handed to psycopg verbatim.
     _options = dict(parse_qsl(_url.query))
+    # docker-compose builds DATABASE_URL from POSTGRES_PASSWORD, so an
+    # un-edited .env.example would otherwise boot production with a password
+    # that is published in the repository.  The message deliberately does not
+    # echo the password back.
+    if not DEBUG and _is_placeholder_secret(unquote(_url.password or '')):
+        raise ImproperlyConfigured(
+            'DATABASE_URL uses the placeholder database password from '
+            '.env.example; set POSTGRES_PASSWORD in .env to a real secret '
+            '(python -c "import secrets; print(secrets.token_urlsafe(32))") '
+            'and restart the stack.'
+        )
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
