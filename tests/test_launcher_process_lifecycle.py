@@ -43,6 +43,7 @@ independent of the code under test, so even a failing assertion cannot leave
 a ``sleep 300`` behind.
 """
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -297,20 +298,25 @@ def recording_profile(profile=None):
 def occupied_port(host='127.0.0.1'):
     """A bound, listening socket and the port it holds.
 
-    An ephemeral port is used rather than a guessed one so the port really is
-    occupied.  Ports near the top of the range are re-rolled: ``free_port``
-    scans upwards from its preferred port and gives up past 65535, which would
-    make an otherwise deterministic test fail a few times in a thousand.
+    The port is picked at random from 20000-60000 and bound explicitly rather
+    than asking the OS for an ephemeral port with ``bind((host, 0))``.  macOS
+    hands out sequential ephemeral ports near the top of the range (around
+    65393), and ``free_port`` scans upwards from its preferred port and gives
+    up past 65535, so OS-allocated ports made these tests fail deterministically
+    on macOS.  A candidate that is already in use raises ``OSError`` and is
+    re-rolled.
     """
-    for _ in range(20):
+    for _ in range(50):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind((host, 0))
+        candidate = random.randint(20000, 60000)
+        try:
+            sock.bind((host, candidate))
+        except OSError:
+            sock.close()
+            continue
         sock.listen(1)
-        port = sock.getsockname()[1]
-        if port <= 65000:
-            return sock, port
-        sock.close()
-    raise AssertionError('could not obtain an ephemeral port below 65000')
+        return sock, candidate
+    raise AssertionError('could not bind a port in 20000-60000')
 
 
 def free_port_number(host='127.0.0.1'):
@@ -323,15 +329,18 @@ def free_port_number(host='127.0.0.1'):
 def free_adjacent_ports(host='127.0.0.1'):
     """A port whose immediate neighbour is free too.
 
-    Re-rolled rather than skipped: a skipped test verifies nothing, and the
-    ephemeral range is large enough that a free pair is found on the first or
-    second try in practice.
+    Candidates are drawn at random from 20000-60000 instead of taken from the
+    OS ephemeral allocator, for the same reason as :func:`occupied_port`: on
+    macOS ``bind((host, 0))`` returns sequential ports near 65393, which leaves
+    no headroom for ``free_port`` to scan upwards.  Re-rolled rather than
+    skipped: a skipped test verifies nothing, and the range is large enough
+    that a free pair is found on the first or second try in practice.
     """
     for _ in range(50):
-        port = free_port_number(host)
-        if port <= 65000 and port_is_free(port) and port_is_free(port + 1):
+        port = random.randint(20000, 60000)
+        if port_is_free(port) and port_is_free(port + 1):
             return port
-    raise AssertionError('could not find two adjacent free ports')
+    raise AssertionError('could not find two adjacent free ports in 20000-60000')
 
 
 # ---------------------------------------------------------------------------
@@ -888,3 +897,45 @@ class TestPortProbe:
         assert launcher.web_port != launcher.api_port
         assert launcher.web_port > launcher.api_port
         assert port_is_free(launcher.web_port)
+
+
+class TestWebEnvAndShutdownMessage:
+    """The dev UI must follow the API port the launcher actually chose."""
+
+    @staticmethod
+    def _launcher(*argv):
+        args = dev_runner.build_parser().parse_args(list(argv) + ['--no-browser'])
+        return dev_runner.Launcher(args)
+
+    def test_web_env_points_the_spa_at_the_vite_proxy(self):
+        launcher = self._launcher('--api-port', '8012', '--web-port', '5182')
+        env = launcher.web_env()
+        assert env['VITE_API_PROXY'] == 'http://127.0.0.1:8012'
+        # empty (not absent) so it overrides frontend/.env.development
+        assert env['VITE_API_BASE_URL'] == ''
+        assert 'VITE_API_URL' not in env
+
+    def test_web_env_overrides_an_inherited_base_url(self, monkeypatch):
+        monkeypatch.setenv('VITE_API_BASE_URL', 'http://127.0.0.1:8000')
+        env = self._launcher('--api-port', '8012').web_env()
+        assert env['VITE_API_BASE_URL'] == ''
+
+    @pytest.mark.parametrize('flag,expected', [
+        (None, 'both servers stopped cleanly'),
+        ('--frontend-only', 'web server stopped cleanly'),
+        ('--backend-only', 'API server stopped cleanly'),
+    ])
+    def test_shutdown_message_matches_the_mode(self, flag, expected):
+        launcher = self._launcher(*([flag] if flag else []))
+        launcher.stop_requested.set()
+        summaries = []
+
+        class FakeStep:
+            def done(self, summary):
+                summaries.append(summary)
+
+            def problem(self, summary):
+                raise AssertionError(summary)
+
+        launcher.phase_supervise(FakeStep())
+        assert summaries == [expected]

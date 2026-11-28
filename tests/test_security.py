@@ -486,7 +486,8 @@ class TestA02Cryptography:
     def test_secret_key_from_env_is_accepted_when_debug_is_off(self,
                                                                monkeypatch):
         """The guard must not block a correctly configured deployment."""
-        monkeypatch.setenv('SECRET_KEY', 'x' * 64)
+        good_key = 'aB3$' * 4 + 'zQ9-' * 12  # 64 chars, 8 unique
+        monkeypatch.setenv('SECRET_KEY', good_key)
         monkeypatch.setenv('DEBUG', 'False')
         monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
 
@@ -497,9 +498,48 @@ class TestA02Cryptography:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
 
-        assert module.SECRET_KEY == 'x' * 64
-        assert module.SIMPLE_JWT['SIGNING_KEY'] == 'x' * 64
+        assert module.SECRET_KEY == good_key
+        assert module.SIMPLE_JWT['SIGNING_KEY'] == good_key
         assert module.DEBUG is False
+
+    @pytest.mark.parametrize('bad_key', [
+        'replace-me-with-a-real-secret-key',            # .env.example
+        'REPLACE-ME-with-a-real-secret-key-' + 'a1b2c3' * 10,
+        'django-insecure-dev-fallback-replace-in-production-do-not-use-as-is',
+        'short-but-varied-key',                         # < 50 chars
+        'x' * 64,                                       # < 5 unique chars
+        'ab' * 40,
+    ])
+    def test_placeholder_or_weak_secret_key_is_rejected_when_debug_is_off(
+            self, monkeypatch, bad_key):
+        """The key people copy from .env.example must not boot production."""
+        from django.core.exceptions import ImproperlyConfigured
+
+        monkeypatch.setenv('SECRET_KEY', bad_key)
+        monkeypatch.setenv('DEBUG', 'False')
+        monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
+
+        spec = importlib.util.spec_from_file_location(
+            '_settings_under_test_weak',
+            Path(__file__).resolve().parent.parent / 'config' / 'settings.py',
+        )
+        module = importlib.util.module_from_spec(spec)
+        with pytest.raises(ImproperlyConfigured, match='SECRET_KEY'):
+            spec.loader.exec_module(module)
+
+    def test_placeholder_secret_key_is_still_fine_with_debug_on(self,
+                                                                monkeypatch):
+        monkeypatch.setenv('SECRET_KEY', 'replace-me-with-a-real-secret-key')
+        monkeypatch.setenv('DEBUG', 'True')
+        monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
+
+        spec = importlib.util.spec_from_file_location(
+            '_settings_under_test_dbg',
+            Path(__file__).resolve().parent.parent / 'config' / 'settings.py',
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.SECRET_KEY == 'replace-me-with-a-real-secret-key'
 
     def test_jwt_signing_key_tracks_secret_key(self, settings):
         """A forged token is only impossible while these two agree."""
@@ -623,7 +663,8 @@ class TestA03Injection:
             f'{model_name!r} resolved to a weights path: '
             f'{snapshot.get("yolo_weights")!r}'
         )
-        assert 'model' not in snapshot
+        from analysis.services import default_model_name
+        assert snapshot['model'] == default_model_name()
 
     def test_resolve_model_weights_rejects_traversal_directly(self):
         """Unit-level check of the resolver itself."""
@@ -1527,6 +1568,305 @@ class TestA07PasswordChangeInvalidatesAccessTokens:
         response = api.get('/api/me')
         assert response.status_code == 401
         assert response.data['code'] == 'token_not_valid'
+
+
+# ---------------------------------------------------------------------------
+# A07 — Throttle client identity (X-Forwarded-For spoofing)
+#
+# Every per-IP limit in the API (login, register, password reset, and the
+# default anon throttle) is keyed on DRF's ``BaseThrottle.get_ident``.  With
+# ``REST_FRAMEWORK['NUM_PROXIES']`` unset that method uses the *raw*
+# ``X-Forwarded-For`` header as the key whenever one is present, so a client
+# that sent a different value per request got a fresh bucket every time and
+# was never throttled at all.  The audit log had the mirror-image problem: it
+# recorded the *first* X-Forwarded-For hop, which is whatever the client typed.
+#
+# Addresses below come from the RFC 5737 documentation ranges, which nothing
+# else in the suite uses, so these buckets cannot collide with the
+# ``10.x.y.z`` addresses ``conftest.authenticate`` hands out.
+# ---------------------------------------------------------------------------
+
+_SETTINGS_PATH = Path(__file__).resolve().parent.parent / 'config' / 'settings.py'
+
+#: Every environment variable the throttle/proxy block of settings reads.
+_THROTTLE_ENV_VARS = (
+    'ASG_TRUSTED_PROXIES',
+    'ASG_THROTTLE_ANON',
+    'ASG_THROTTLE_USER',
+    'ASG_THROTTLE_LOGIN',
+    'ASG_THROTTLE_REGISTER',
+    'ASG_THROTTLE_PASSWORD_RESET',
+)
+
+
+def _load_settings_module(monkeypatch, module_name, **env):
+    """
+    Execute a private copy of ``config/settings.py`` under ``env``.
+
+    The throttle variables are cleared first and ``backend/.env`` is
+    neutralised, so only what the test passes in is visible.
+    """
+    for name in _THROTTLE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv('DEBUG', 'True')
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
+
+    spec = importlib.util.spec_from_file_location(module_name, _SETTINGS_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _with_rest_framework(settings, **overrides):
+    """Override keys of ``REST_FRAMEWORK`` (DRF reloads ``api_settings``)."""
+    settings.REST_FRAMEWORK = {**settings.REST_FRAMEWORK, **overrides}
+
+
+def _with_throttle_rates(settings, **rates):
+    """Override individual ``DEFAULT_THROTTLE_RATES`` entries."""
+    _with_rest_framework(settings, DEFAULT_THROTTLE_RATES={
+        **settings.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'], **rates,
+    })
+
+
+class TestA07ThrottleClientIdentity:
+    """The per-IP limits key on an address the client cannot choose."""
+
+    def test_rotating_x_forwarded_for_does_not_escape_the_login_throttle(
+        self, api, user_factory,
+    ):
+        """
+        Out of the box nothing is trusted to set X-Forwarded-For, so the
+        throttle keys on the socket peer and a forged header buys nothing.
+        """
+        user_factory(email='xff-rotate@example.com')
+        responses = [
+            api.post('/api/login',
+                     {'email': 'xff-rotate@example.com', 'password': 'nope'},
+                     format='json', REMOTE_ADDR='198.51.100.10',
+                     HTTP_X_FORWARDED_FOR=f'203.0.113.{attempt}')
+            for attempt in range(11)
+        ]
+
+        assert [r.status_code for r in responses[:10]] == [401] * 10
+        assert responses[10].status_code == 429, (
+            'a fresh X-Forwarded-For per request bypassed the login throttle'
+        )
+        # The envelope the frontend keys off is unchanged.
+        assert responses[10].data['code'] == 'throttled'
+
+    @pytest.mark.parametrize('path, limit', [
+        ('/api/register', 20),
+        ('/api/password-reset', 5),
+    ])
+    def test_rotating_x_forwarded_for_does_not_escape_the_other_auth_throttles(
+        self, api, db, path, limit,
+    ):
+        """
+        The throttle runs before the handler and counts every request, so an
+        empty body (a cheap 400) is enough to exhaust the bucket.
+        """
+        source = '198.51.100.11' if 'register' in path else '198.51.100.12'
+        codes = [
+            api.post(path, {}, format='json', REMOTE_ADDR=source,
+                     HTTP_X_FORWARDED_FOR=f'203.0.113.{attempt}').status_code
+            for attempt in range(limit + 1)
+        ]
+
+        assert 429 not in codes[:limit]
+        assert codes[limit] == 429, f'{path} throttle bypassed via X-Forwarded-For'
+
+    def test_behind_one_proxy_the_throttle_keys_on_the_proxy_appended_hop(
+        self, api, user_factory, settings,
+    ):
+        """
+        nginx's ``$proxy_add_x_forwarded_for`` *appends* the real peer, so
+        with one trusted proxy the client is the last hop.  Rotating the
+        client-supplied part in front of it must not open a new bucket —
+        and two real clients behind the same proxy must not share one.
+        """
+        _with_rest_framework(settings, NUM_PROXIES=1)
+        user_factory(email='xff-proxied@example.com')
+        nginx = '198.51.100.250'
+
+        def attempt(xff):
+            return api.post(
+                '/api/login',
+                {'email': 'xff-proxied@example.com', 'password': 'nope'},
+                format='json', REMOTE_ADDR=nginx, HTTP_X_FORWARDED_FOR=xff,
+            )
+
+        codes = [attempt(f'203.0.113.{n}, 198.51.100.20').status_code
+                 for n in range(11)]
+        assert codes[:10] == [401] * 10
+        assert codes[10] == 429, 'the spoofed first hop opened a new bucket'
+
+        # A different real client behind the same nginx has its own bucket.
+        assert attempt('198.51.100.21').status_code == 401
+
+    def test_login_rate_is_read_from_settings(self, api, user_factory,
+                                              settings):
+        """Operators (and the E2E bench) can tune the limit without a patch."""
+        _with_throttle_rates(settings, login='2/min')
+        user_factory(email='tuned@example.com')
+        codes = [
+            api.post('/api/login',
+                     {'email': 'tuned@example.com', 'password': 'nope'},
+                     format='json', REMOTE_ADDR='198.51.100.30').status_code
+            for _ in range(3)
+        ]
+        assert codes == [401, 401, 429]
+
+    @pytest.mark.parametrize('scope, path, rate, limit', [
+        ('register', '/api/register', '1/hour', 1),
+        ('password_reset', '/api/password-reset', '2/hour', 2),
+    ])
+    def test_other_auth_rates_are_read_from_settings(self, api, db, settings,
+                                                     scope, path, rate, limit):
+        _with_throttle_rates(settings, **{scope: rate})
+        source = f'198.51.100.{31 + limit}'
+        codes = [api.post(path, {}, format='json',
+                          REMOTE_ADDR=source).status_code
+                 for _ in range(limit + 1)]
+        assert 429 not in codes[:limit]
+        assert codes[limit] == 429
+
+    def test_settings_defaults_trust_no_proxy_and_keep_the_documented_rates(
+        self, monkeypatch,
+    ):
+        """
+        ``NUM_PROXIES`` must be an int, never ``None``: ``None`` is the DRF
+        mode that keys on the raw, client-controlled header.
+        """
+        module = _load_settings_module(monkeypatch, '_settings_throttle_dflt')
+
+        assert module.REST_FRAMEWORK['NUM_PROXIES'] == 0
+        assert module.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'] == {
+            'anon': '60/min',
+            'user': '600/min',
+            'login': '10/min',
+            'register': '20/hour',
+            'password_reset': '5/hour',
+        }
+
+    def test_env_vars_override_proxy_count_and_every_rate(self, monkeypatch):
+        module = _load_settings_module(
+            monkeypatch, '_settings_throttle_env',
+            ASG_TRUSTED_PROXIES='1',
+            ASG_THROTTLE_ANON='120/min',
+            ASG_THROTTLE_USER='1200/min',
+            ASG_THROTTLE_LOGIN='2/min',
+            ASG_THROTTLE_REGISTER='3/hour',
+            ASG_THROTTLE_PASSWORD_RESET='4/day',
+        )
+
+        assert module.REST_FRAMEWORK['NUM_PROXIES'] == 1
+        assert module.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'] == {
+            'anon': '120/min',
+            'user': '1200/min',
+            'login': '2/min',
+            'register': '3/hour',
+            'password_reset': '4/day',
+        }
+
+    def test_blank_env_vars_fall_back_to_the_defaults(self, monkeypatch):
+        """``KEY=`` (e.g. an empty compose passthrough) means "unset"."""
+        module = _load_settings_module(
+            monkeypatch, '_settings_throttle_blank',
+            ASG_TRUSTED_PROXIES=' ', ASG_THROTTLE_LOGIN='',
+        )
+        assert module.REST_FRAMEWORK['NUM_PROXIES'] == 0
+        assert module.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']['login'] == '10/min'
+
+    @pytest.mark.parametrize('name, value', [
+        ('ASG_TRUSTED_PROXIES', 'one'),
+        ('ASG_TRUSTED_PROXIES', '-1'),
+        ('ASG_TRUSTED_PROXIES', '1.5'),
+        ('ASG_THROTTLE_LOGIN', 'ten/min'),
+        ('ASG_THROTTLE_LOGIN', '10'),
+        ('ASG_THROTTLE_LOGIN', '10/fortnight'),
+        # DRF alone would read this as ten per *minute*.
+        ('ASG_THROTTLE_LOGIN', '10/month'),
+        ('ASG_THROTTLE_REGISTER', '-5/hour'),
+    ])
+    def test_malformed_values_refuse_to_boot(self, monkeypatch, name, value):
+        """
+        A typo must not silently become "everyone shares nginx's bucket" or a
+        500 on every login — the process refuses to start instead.
+        """
+        from django.core.exceptions import ImproperlyConfigured
+
+        with pytest.raises(ImproperlyConfigured, match=name):
+            _load_settings_module(monkeypatch, '_settings_throttle_bad',
+                                  **{name: value})
+
+    def test_client_ip_ignores_a_spoofed_first_hop(self, settings):
+        """
+        The audit-log address must be the one the trusted proxy appended,
+        not the first hop — which is whatever the client sent.
+        """
+        from rest_framework.test import APIRequestFactory
+
+        from accounts.services import get_client_ip
+
+        request = APIRequestFactory().post(
+            '/api/login', REMOTE_ADDR='198.51.100.250',
+            HTTP_X_FORWARDED_FOR='6.6.6.6, 198.51.100.40',
+        )
+
+        _with_rest_framework(settings, NUM_PROXIES=1)
+        assert get_client_ip(request) == '198.51.100.40'
+
+        _with_rest_framework(settings, NUM_PROXIES=0)
+        assert get_client_ip(request) == '198.51.100.250'
+
+    @pytest.mark.parametrize('num_proxies', [0, 1, 2])
+    @pytest.mark.parametrize('xff', [
+        None, '6.6.6.6', '6.6.6.6, 198.51.100.41',
+        '6.6.6.6, 198.51.100.42, 198.51.100.43',
+    ])
+    def test_client_ip_is_the_throttle_identity(self, settings, num_proxies,
+                                                xff):
+        """One definition of "the caller's address", used by both."""
+        from rest_framework.test import APIRequestFactory
+
+        from accounts.services import get_client_ip
+        from accounts.views import LoginRateThrottle
+
+        _with_rest_framework(settings, NUM_PROXIES=num_proxies)
+        extra = {'REMOTE_ADDR': '198.51.100.250'}
+        if xff is not None:
+            extra['HTTP_X_FORWARDED_FOR'] = xff
+        request = APIRequestFactory().post('/api/login', **extra)
+
+        assert get_client_ip(request) == LoginRateThrottle().get_ident(request)
+
+    def test_failed_login_audit_line_records_the_trusted_address(
+        self, api, user_factory, settings, caplog,
+    ):
+        user_factory(email='xff-audit@example.com')
+
+        with caplog.at_level(logging.WARNING, logger='asg.accounts'):
+            api.post('/api/login',
+                     {'email': 'xff-audit@example.com', 'password': 'nope'},
+                     format='json', REMOTE_ADDR='198.51.100.50',
+                     HTTP_X_FORWARDED_FOR='6.6.6.6')
+        direct = '\n'.join(r.getMessage() for r in caplog.records)
+        assert '198.51.100.50' in direct
+        assert '6.6.6.6' not in direct
+
+        caplog.clear()
+        _with_rest_framework(settings, NUM_PROXIES=1)
+        with caplog.at_level(logging.WARNING, logger='asg.accounts'):
+            api.post('/api/login',
+                     {'email': 'xff-audit@example.com', 'password': 'nope'},
+                     format='json', REMOTE_ADDR='198.51.100.250',
+                     HTTP_X_FORWARDED_FOR='6.6.6.6, 198.51.100.51')
+        proxied = '\n'.join(r.getMessage() for r in caplog.records)
+        assert '198.51.100.51' in proxied
+        assert '6.6.6.6' not in proxied
 
 
 # ---------------------------------------------------------------------------

@@ -36,6 +36,7 @@ module scope would add seconds to ``manage.py`` startup, would break
 make the test suite impossible to monkeypatch.
 """
 import logging
+import math
 import random
 import time
 from datetime import timedelta
@@ -46,6 +47,7 @@ from django.db.models import Avg, Count, Q
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
+from system_config import rules
 from system_config.models import SystemSetting
 
 from .models import (
@@ -70,14 +72,16 @@ logger = logging.getLogger('asg.analysis')
 # useful thing for a user to ask for, so both are silently corrected.
 # ---------------------------------------------------------------------------
 
-CONFIDENCE_MIN = 0.05
-CONFIDENCE_MAX = 0.95
-FRAME_SAMPLE_RATE_MIN = 1
-FRAME_SAMPLE_RATE_MAX = 60
+# The confidence / mask / frame-rate bounds are shared with the settings
+# validators (system_config.rules) so a saved value is never silently clamped.
+CONFIDENCE_MIN = rules.CONFIDENCE_MIN
+CONFIDENCE_MAX = rules.CONFIDENCE_MAX
+FRAME_SAMPLE_RATE_MIN = rules.FRAME_SAMPLE_RATE_MIN
+FRAME_SAMPLE_RATE_MAX = rules.FRAME_SAMPLE_RATE_MAX
 SENSITIVITY_MIN = 0
 SENSITIVITY_MAX = 100
-MASK_THRESHOLD_MIN = 0.05
-MASK_THRESHOLD_MAX = 0.95
+MASK_THRESHOLD_MIN = rules.MASK_THRESHOLD_MIN
+MASK_THRESHOLD_MAX = rules.MASK_THRESHOLD_MAX
 
 #: How the 0-100 "Smoke sensitivity" slider maps onto the segmenter's mask
 #: threshold: ``0.25`` at sensitivity 0 ("Low"), rising to ``0.75`` at 100
@@ -202,9 +206,16 @@ def retry_on_lock(operation, description, attempts=DB_RETRY_ATTEMPTS):
 # ---------------------------------------------------------------------------
 
 def clamp_float(value, low, high, default=None):
-    """Coerce ``value`` to a float inside ``[low, high]``; ``default`` if junk."""
+    """
+    Coerce ``value`` to a float inside ``[low, high]``; ``default`` if junk.
+
+    An int too large for a float (``float(10**400)``) is out of range, not
+    junk: it clamps to the bound on its own side, like ``1e999`` does.
+    """
     try:
         number = float(value)
+    except OverflowError:
+        number = math.inf if value > 0 else -math.inf
     except (TypeError, ValueError):
         return default
     if number != number:            # NaN — the only value that fails self-equality.
@@ -213,11 +224,23 @@ def clamp_float(value, low, high, default=None):
 
 
 def clamp_int(value, low, high, default=None):
-    """Coerce ``value`` to an int inside ``[low, high]``; ``default`` if junk."""
+    """
+    Coerce ``value`` to an int inside ``[low, high]``; ``default`` if junk.
+
+    Ints are clamped exactly, without a round trip through ``float`` (which
+    overflows for ints beyond ~1e308). Infinities clamp to the bound on their
+    own side; NaN is junk and yields ``default``.
+    """
     try:
-        number = int(float(value))
+        number = int(value) if isinstance(value, int) else float(value)
     except (TypeError, ValueError):
         return default
+    if isinstance(number, float):
+        if number != number:        # NaN
+            return default
+        if math.isinf(number):
+            return high if number > 0 else low
+        number = int(number)
     return min(max(number, low), high)
 
 
@@ -239,16 +262,29 @@ def worst_severity(counts):
 # Configuration freezing
 # ---------------------------------------------------------------------------
 
+#: Detector checkpoints a client may select via ``settings.model``.  Anything
+#: else in ``ml_assets`` (the segmenter, training checkpoints) is not a YOLO
+#: detector and must never be loaded as one.
+SELECTABLE_DETECTOR_MODELS = frozenset({'yolo11n', 'yolov8n'})
+
+
+def default_model_name():
+    """Model id (file stem, never a path) of the configured default detector."""
+    from pathlib import Path
+
+    return Path(str(settings.ASG['YOLO_WEIGHTS'])).stem
+
+
 def _resolve_model_weights(name):
     """
     Turn a client-supplied ``model`` name into a weights path, or ``None``.
 
-    Security: the client picks a *file name*, never a path.  The candidate is
-    reduced to its basename, must end in ``.pt``, and must already exist
-    directly inside ``ASG['ML_ASSETS_DIR']``.  Anything else — an absolute
-    path, a traversal, a name we do not ship — is ignored and the run uses the
-    configured default.  This is the only place a user's input is allowed
-    anywhere near the filesystem in this app.
+    Security: the client picks a *model id*, never a path.  The candidate is
+    reduced to its basename, stripped of ``.pt`` and must be in
+    :data:`SELECTABLE_DETECTOR_MODELS` *and* exist directly inside
+    ``ASG['ML_ASSETS_DIR']``.  Anything else -- an absolute path, a traversal,
+    a non-detector checkpoint, a name we do not ship -- is silently ignored and
+    the run uses the configured default.
     """
     if not name:
         return None
@@ -256,18 +292,18 @@ def _resolve_model_weights(name):
     from pathlib import Path
 
     candidate = Path(str(name)).name
-    if not candidate.endswith('.pt'):
-        candidate = f'{candidate}.pt'
+    if candidate.endswith('.pt'):
+        candidate = candidate[:-3]
+    if candidate not in SELECTABLE_DETECTOR_MODELS:
+        logger.debug('Ignoring unknown model %r; using the configured '
+                     'default.', name)
+        return None
 
     assets_dir = Path(settings.ASG['ML_ASSETS_DIR'])
-    weights = assets_dir / candidate
-    try:
-        weights.relative_to(assets_dir)
-    except ValueError:                                   # pragma: no cover
-        return None
+    weights = assets_dir / f'{candidate}.pt'
     if not weights.is_file():
-        logger.info('Ignoring unknown model %r; using the configured default.',
-                    name)
+        logger.debug('Model %r is not installed; using the configured '
+                     'default.', name)
         return None
     return str(weights)
 
@@ -353,10 +389,11 @@ def build_settings_snapshot(setting=None, overrides=None):
     if 'auto_generate_pdf' in overrides:
         snapshot['auto_generate_pdf'] = bool(overrides['auto_generate_pdf'])
 
+    # The snapshot records the model id actually used -- never a path, never
+    # the raw request value.  ``build_ml_config`` re-resolves id -> file.
     weights = _resolve_model_weights(overrides.get('model'))
-    if weights:
-        snapshot['model'] = str(overrides['model'])
-        snapshot['yolo_weights'] = weights
+    from pathlib import Path
+    snapshot['model'] = Path(weights).stem if weights else default_model_name()
 
     # Belt and braces: clamp the server-side values too.  An admin can write
     # anything into SystemSetting through the Django admin, and a bad row must
@@ -365,10 +402,10 @@ def build_settings_snapshot(setting=None, overrides=None):
         snapshot.get('confidence_threshold'), CONFIDENCE_MIN, CONFIDENCE_MAX,
         default=0.35,
     )
-    snapshot['smoke_mask_threshold'] = clamp_float(
+    snapshot['smoke_mask_threshold'] = round(clamp_float(
         snapshot.get('smoke_mask_threshold'),
         MASK_THRESHOLD_MIN, MASK_THRESHOLD_MAX, default=0.5,
-    )
+    ), 4)
     snapshot['frame_sample_rate'] = clamp_int(
         snapshot.get('frame_sample_rate'),
         FRAME_SAMPLE_RATE_MIN, FRAME_SAMPLE_RATE_MAX, default=5,
@@ -388,9 +425,10 @@ def build_ml_config(snapshot):
     from mlcore import MLConfig
 
     snapshot = snapshot or {}
+    yolo_weights = (_resolve_model_weights(snapshot.get('model'))
+                    or str(settings.ASG['YOLO_WEIGHTS']))
     kwargs = {
-        'yolo_weights': snapshot.get('yolo_weights')
-                        or str(settings.ASG['YOLO_WEIGHTS']),
+        'yolo_weights': yolo_weights,
         'segmenter_weights': str(settings.ASG['SEGMENTER_WEIGHTS']),
         'conf_threshold': snapshot.get('confidence_threshold', 0.35),
         'mask_threshold': snapshot.get('smoke_mask_threshold', 0.5),
