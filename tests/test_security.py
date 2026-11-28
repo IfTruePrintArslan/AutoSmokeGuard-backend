@@ -623,7 +623,8 @@ class TestA03Injection:
             f'{model_name!r} resolved to a weights path: '
             f'{snapshot.get("yolo_weights")!r}'
         )
-        assert 'model' not in snapshot
+        from analysis.services import default_model_name
+        assert snapshot['model'] == default_model_name()
 
     def test_resolve_model_weights_rejects_traversal_directly(self):
         """Unit-level check of the resolver itself."""

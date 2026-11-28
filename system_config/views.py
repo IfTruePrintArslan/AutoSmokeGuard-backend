@@ -43,6 +43,7 @@ _EXAMPLE_SETTINGS = {
     'updated_by': 'admin@example.com',
     'runtime': {
         'device': 'mps',
+        'detector_model': 'yolo11n',
         'segmenter_mode': 'unet',
         'yolo_weights_present': True,
         'segmenter_weights_present': True,
