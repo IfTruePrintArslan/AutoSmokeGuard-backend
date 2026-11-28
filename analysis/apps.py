@@ -80,6 +80,7 @@ class AnalysisConfig(AppConfig):
 
         # Imported here, not at module scope: ``apps.py`` is imported during
         # app-registry population, before models are loadable.
+        from . import signals  # noqa: F401 - registers delete cleanup
         from . import worker
 
         try:
