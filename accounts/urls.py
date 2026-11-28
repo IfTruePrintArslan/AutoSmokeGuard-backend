@@ -20,4 +20,6 @@ urlpatterns = [
          name='accounts-password-reset'),
     path('password-reset/confirm', views.PasswordResetConfirmView.as_view(),
          name='accounts-password-reset-confirm'),
+    path('password-reset/validate', views.PasswordResetValidateView.as_view(),
+         name='accounts-password-reset-validate'),
 ]

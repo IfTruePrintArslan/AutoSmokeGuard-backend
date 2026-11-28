@@ -571,6 +571,132 @@ class TestPasswordReset:
         assert responses[5].status_code == 429
 
 
+class TestPasswordResetValidate:
+    """``POST /api/password-reset/validate``: a side-effect-free link check."""
+
+    URL = '/api/password-reset/validate'
+    CONFIRM = '/api/password-reset/confirm'
+
+    def test_valid_token_returns_200_and_is_not_consumed(
+            self, api, user_factory, settings):
+        settings.DEBUG = True
+        user_factory(email='precheck@example.com', password=DEFAULT_TEST_PASSWORD)
+        requested = api.post('/api/password-reset',
+                             {'email': 'precheck@example.com'}, format='json')
+        token = requested.data['debug_token']
+
+        first = api.post(self.URL, {'token': token}, format='json')
+        second = api.post(self.URL, {'token': token}, format='json')
+
+        assert first.status_code == second.status_code == 200
+        assert first.data == second.data == {'valid': True}
+        assert PasswordResetToken.objects.get(token=token).used is False
+
+        real = api.post(self.CONFIRM, {
+            'token': token, 'password': 'Precheck@Passw0rd1',
+        }, format='json')
+        assert real.status_code == 200
+        assert _login(api, 'precheck@example.com',
+                      'Precheck@Passw0rd1').status_code == 200
+
+    def test_validate_does_not_extend_the_expiry(self, api, user_factory):
+        user = user_factory(email='expiry@example.com',
+                            password=DEFAULT_TEST_PASSWORD)
+        reset = PasswordResetToken.objects.create(
+            user=user, expires_at=timezone.now() + timezone.timedelta(minutes=5),
+        )
+        before = PasswordResetToken.objects.get(token=reset.token).expires_at
+
+        response = api.post(self.URL, {'token': reset.token}, format='json')
+
+        assert response.status_code == 200
+        assert PasswordResetToken.objects.get(token=reset.token).expires_at == before
+
+    def test_expired_token_gets_the_confirm_envelope(self, api, user_factory):
+        user = user_factory(email='mia2@example.com', password=DEFAULT_TEST_PASSWORD)
+        expired = PasswordResetToken.objects.create(
+            user=user, expires_at=timezone.now() - timezone.timedelta(minutes=1),
+        )
+
+        validate = api.post(self.URL, {'token': expired.token}, format='json')
+        confirm = api.post(self.CONFIRM, {
+            'token': expired.token, 'password': 'Whatever@Passw0rd1',
+        }, format='json')
+
+        assert validate.status_code == 400
+        assert validate.data == confirm.data
+        assert validate.data['code'] == 'invalid_reset_token'
+
+    def test_used_token_gets_the_confirm_envelope(self, api, user_factory):
+        user = user_factory(email='used2@example.com', password=DEFAULT_TEST_PASSWORD)
+        spent = PasswordResetToken.objects.create(user=user, used=True)
+
+        validate = api.post(self.URL, {'token': spent.token}, format='json')
+        confirm = api.post(self.CONFIRM, {
+            'token': spent.token, 'password': 'Whatever@Passw0rd1',
+        }, format='json')
+
+        assert validate.status_code == 400
+        assert validate.data == confirm.data
+        assert validate.data['code'] == 'invalid_reset_token'
+
+    def test_garbage_token_gets_the_confirm_envelope(self, api, db):
+        validate = api.post(self.URL, {'token': 'x' * 64}, format='json')
+        confirm = api.post(self.CONFIRM, {
+            'token': 'x' * 64, 'password': 'Whatever@Passw0rd1',
+        }, format='json')
+
+        assert validate.status_code == 400
+        assert validate.data == confirm.data
+        assert validate.data['code'] == 'invalid_reset_token'
+
+    def test_missing_token_gets_the_validation_envelope(self, api):
+        response = api.post(self.URL, {}, format='json')
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'validation_error'
+        assert 'token' in response.data['errors']
+
+    def test_validate_never_sends_email(self, api, user_factory):
+        user = user_factory(email='quiet@example.com', password=DEFAULT_TEST_PASSWORD)
+        reset = PasswordResetToken.objects.create(user=user)
+        mail.outbox.clear()
+
+        response = api.post(self.URL, {'token': reset.token}, format='json')
+
+        assert response.status_code == 200
+        assert mail.outbox == []
+
+    def test_validate_uses_the_anon_scope_not_the_reset_request_budget(
+            self, api, user_factory, settings):
+        from accounts.views import PasswordResetValidateView, ResetTokenValidateRateThrottle
+
+        assert PasswordResetValidateView.throttle_classes == [ResetTokenValidateRateThrottle]
+        assert ResetTokenValidateRateThrottle.scope == 'anon'
+
+        user_factory(email='budget@example.com', password=DEFAULT_TEST_PASSWORD)
+        settings.REST_FRAMEWORK = {
+            **settings.REST_FRAMEWORK,
+            'DEFAULT_THROTTLE_RATES': {
+                **settings.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES'],
+                'anon': '2/min', 'password_reset': '1/hour',
+            },
+        }
+
+        checks = [api.post(self.URL, {'token': 'y' * 64}, format='json')
+                  for _ in range(3)]
+        assert [r.status_code for r in checks] == [400, 400, 429]
+
+        # The page-load checks above must not have touched the reset-e-mail
+        # budget: one real request is still allowed, the second is throttled.
+        first = api.post('/api/password-reset', {'email': 'budget@example.com'},
+                         format='json')
+        second = api.post('/api/password-reset', {'email': 'budget@example.com'},
+                          format='json')
+        assert first.status_code == 200
+        assert second.status_code == 429
+
+
 # ---------------------------------------------------------------------------
 # Profile
 # ---------------------------------------------------------------------------
