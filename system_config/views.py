@@ -19,6 +19,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from common.exceptions import error_response
+from common.permissions import is_app_admin
 
 from .models import SystemSetting
 from .serializers import SystemSettingSerializer
@@ -113,7 +114,7 @@ class SystemSettingsView(APIView):
         ],
     )
     def patch(self, request):
-        if getattr(request.user, 'role', None) != 'admin':
+        if not is_app_admin(request.user):
             logger.warning(
                 'Non-admin %s attempted to PATCH /api/settings.',
                 getattr(request.user, 'email', request.user),
