@@ -1091,8 +1091,17 @@ def test_requeue_adopts_a_queued_job_whose_owner_is_gone(
     assert submissions == [str(analysis.pk)]
 
     messages = [record.getMessage() for record in caplog.records]
-    assert (f'Recovery sweep re-queued analysis {analysis.pk}: its owning '
-            f'process (pid {dead_pid}) is gone') in messages
+    prefix = f'Recovery sweep re-queued analysis {analysis.pk}: '
+    requeued = [message for message in messages if message.startswith(prefix)]
+    assert len(requeued) == 1, messages
+    if ON_POSIX:
+        assert requeued[0] == (
+            f'{prefix}its owning process (pid {dead_pid}) is gone')
+    else:
+        # Liveness cannot be probed off POSIX (``process_is_alive`` must not
+        # call ``os.kill`` on Windows), so the verdict says that instead —
+        # but it is still this row, adopted for that pid.
+        assert f'pid {dead_pid}' in requeued[0]
     assert any(record.levelno == logging.WARNING
                and record.getMessage().startswith(
                    'Re-queued 1 interrupted analysis job(s)')
