@@ -393,6 +393,38 @@ def _delete_media_hard(media):
     media.delete()
 
 
+def _check_stored_duration(media, settings_row):
+    """
+    Re-apply the *current* video length ceiling to a de-duplicated row.
+
+    A dedup hit is not re-probed, so the length the original upload recorded
+    is the only measurement available.  If the admin has since lowered
+    ``max_video_seconds``, the same bytes must be refused exactly as a fresh
+    upload would be (B-L2-6).  A row with no recorded duration (no usable
+    frame rate, or OpenCV unavailable when it was stored) cannot be measured
+    without re-probing, so it is not re-checked here.
+    """
+    max_seconds = settings_row.max_video_seconds
+    if (
+        media.media_type != MEDIA_TYPE_VIDEO
+        or max_seconds is None
+        or media.duration_seconds is None
+    ):
+        return
+    if media.duration_seconds > max_seconds:
+        logger.warning(
+            'upload rejected by current limit (dedup) user=%s media_id=%s '
+            'duration=%s limit=%s',
+            media.user_id, media.media_id,
+            media.duration_seconds, max_seconds,
+        )
+        raise UploadError(
+            'video_too_long',
+            f'The video is {media.duration_seconds:.1f}s long; the limit is '
+            f'{max_seconds}s.',
+        )
+
+
 def _file_exists_on_disk(field_file):
     """True when ``field_file`` points at a real, still-present file."""
     if not field_file:
@@ -601,6 +633,10 @@ def store_upload(user, django_file, settings_row):
         .first()
     )
     if existing is not None and _file_exists_on_disk(existing.file):
+        # Format and size were already checked by validate_upload above, which
+        # runs for duplicates too.  Duration is only known from the stored row,
+        # so it is re-checked against the current ceiling here.
+        _check_stored_duration(existing, settings_row)
         logger.info(
             'upload deduplicated user=%s filename=%s size=%s format=%s '
             'media_id=%s',
