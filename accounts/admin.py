@@ -10,6 +10,7 @@ editable here — resets go through the API's password-reset flow or
 from django.contrib import admin
 
 from .models import PasswordResetToken, User
+from . import token_admin  # noqa: F401  (re-registers the JWT token admins)
 
 
 @admin.register(User)
