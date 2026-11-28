@@ -71,15 +71,20 @@ SEVERITIES = ('low', 'moderate', 'high')
 # ``base64``/``zlib``), literal strings on ``Tj``/``TJ`` operators, and two
 # kinds of font: the built-in Helvetica/Times faces (``/WinAnsiEncoding``,
 # decodable with the stdlib ``cp1252`` codec, which is a superset-compatible
-# match) and the embedded DejaVu TrueType faces (an explicit ``/ToUnicode``
+# match), the embedded DejaVu TrueType faces (an explicit ``/ToUnicode``
 # CMap, parsed directly off its ``beginbfchar``/``endbfchar`` pairs -- the
 # same mechanism a real PDF viewer's "copy text" or a tool like ``pdftotext``
-# ultimately relies on). It is not a general PDF parser and does not need to
-# be: it only has to read back what this one module writes.
+# ultimately relies on), and the built-in CJK CID faces (``/Type0`` fonts on
+# a predefined ``Uni*-UCS2-H`` CMap, whose string bytes are UTF-16BE code
+# units). It is not a general PDF parser and does not need to be: it only
+# has to read back what this one module writes.
 # ---------------------------------------------------------------------------
 
 _PDF_OBJECT_RE = re.compile(rb'(\d+)\s+0\s+obj(.*?)endobj', re.S)
 _FONT_NAME_RE = re.compile(rb'/Name\s*/([A-Za-z0-9+]+)')
+_UCS2_ENCODING_RE = re.compile(rb'/Encoding\s*/Uni[A-Za-z]+-UCS2-H')
+#: Marker in ``font_tables`` for a two-byte (UTF-16BE) CID font.
+_UCS2_FONT = object()
 _TOUNICODE_REF_RE = re.compile(rb'/ToUnicode\s+(\d+)\s+0\s+R')
 _BFCHAR_RE = re.compile(rb'<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>')
 _TEXT_TOKEN_RE = re.compile(
@@ -175,6 +180,8 @@ def extract_pdf_text(pdf_bytes):
                     if codepoint:
                         table[int(code_hex, 16)] = codepoint
             font_tables[name] = table
+        elif b'/Type0' in header and _UCS2_ENCODING_RE.search(header):
+            font_tables[name] = _UCS2_FONT
         elif b'WinAnsiEncoding' in header:
             font_tables[name] = {
                 code: ord(bytes([code]).decode('cp1252', errors='replace'))
@@ -196,6 +203,9 @@ def extract_pdf_text(pdf_bytes):
                 [m.group(0)[1:-1] for m in re.finditer(rb'\((?:[^()\\]|\\.)*\)', token.group('arr'))]
             )
             for lit in literals:
+                if table is _UCS2_FONT:
+                    chars.append(_pdf_decode_literal(lit).decode('utf-16-be', errors='replace'))
+                    continue
                 for byte in _pdf_decode_literal(lit):
                     codepoint = table.get(byte)
                     if codepoint:
@@ -897,25 +907,125 @@ class TestNonLatin1FreeText:
         assert 'محمد علی' in text
         assert '�' not in text  # nothing here was outside the embedded font
 
-    def test_characters_outside_the_embedded_font_become_a_visible_marker(
+    def test_characters_outside_every_report_font_become_a_visible_marker(
             self, auth_client, caplog):
         """
-        DejaVu Sans's own coverage stops short of CJK ideographs (confirmed
-        with a filename containing 日本語): each such character must become
-        a visible U+FFFD marker -- never a silent ``.notdef`` box -- and the
-        field it came from must be named in a logged warning.
+        Neither DejaVu Sans nor the CJK fallback faces have emoji, and the
+        CJK faces' UCS-2 encodings cannot address supplementary-plane
+        ideographs: each such character must become a visible U+FFFD marker
+        -- never a silent ``.notdef`` box -- and the field it came from must
+        be named in a logged warning.
         """
-        media = _make_media(auth_client.user, filename='日本語.mp4', kind='video')
+        media = _make_media(auth_client.user, filename='\U0001F984\U00020000.mp4', kind='video')
         analysis = _make_analysis(auth_client.user, media=media)
         _populate_vehicles(analysis, 1)
 
         report = generate_report_for_analysis(analysis)
         text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
 
-        assert '���.mp4' in text  # one marker per unsupported character
-        assert '日本語' not in text
+        assert '\ufffd\ufffd.mp4' in text  # one marker per unsupported character
         assert 'filename' in caplog.text
-        assert '日本語' in caplog.text  # the field's actual value is named, not hidden
+        assert '\U0001F984' in caplog.text  # the field's actual value is named, not hidden
+
+
+# ===========================================================================
+# CJK free text -- DejaVu has no CJK glyphs, so runs of Chinese, Japanese or
+# Korean characters must switch to reportlab's built-in CID faces rather
+# than degrade to the U+FFFD marker.
+# ===========================================================================
+
+def _pdf_font_names(pdf_bytes):
+    """Every ``/BaseFont`` a PDF references, e.g. ``{'STSong-Light', ...}``."""
+    return {m.decode('ascii') for m in re.findall(rb'/BaseFont\s*/([A-Za-z0-9+\-]+)', pdf_bytes)}
+
+
+@pytest.mark.django_db
+class TestCJKFreeText:
+
+    @pytest.mark.parametrize('filename, face', [
+        ('\u00dcNICODE-\u7159.jpg', 'STSong-Light'),
+        ('\u30c6\u30b9\u30c8.mp4', 'HeiseiKakuGo-W5'),
+        ('\ud55c\uad6d.jpg', 'HYSMyeongJo-Medium'),
+    ])
+    def test_cjk_analyst_name_and_filename_survive_into_the_pdf(
+            self, user_factory, caplog, filename, face):
+        user = user_factory(full_name='Zo\u00eb \u00c5ngstr\u00f6m \u7159\u6d4b\u8bd5')
+        kind = 'video' if filename.endswith('.mp4') else 'image'
+        media = _make_media(user, filename=filename, kind=kind)
+        analysis = _make_analysis(user, media=media)
+        _populate_vehicles(analysis, 2)
+
+        report = generate_report_for_analysis(analysis)
+        raw = from_media_relative(report.report_path).read_bytes()
+        text = extract_pdf_text(raw)
+
+        assert 'Zo\u00eb \u00c5ngstr\u00f6m \u7159\u6d4b\u8bd5' in text
+        assert filename in text
+        assert '\ufffd' not in text
+        assert 'unsupported' not in caplog.text
+        fonts = _pdf_font_names(raw)
+        assert 'STSong-Light' in fonts  # the Chinese analyst name
+        assert face in fonts
+        assert any(name.endswith('DejaVuSans') for name in fonts)  # Latin runs unchanged
+
+    def test_mixed_script_filename_from_the_bug_report_survives_intact(self, auth_client):
+        """
+        The filename the bug was found with mixes Latin, a kanji also used in
+        Chinese, simplified-Chinese-only ideographs and katakana. The Japanese
+        face is preferred for the ideographs (the value has kana) but has no
+        glyph for the simplified ones, which must fall back to the Chinese
+        face rather than become markers.
+        """
+        filename = 'uni_Zo\u00eb_\u7159\u6d4b\u8bd5_\u30d5\u30a1\u30a4\u30eb.jpg'
+        media = _make_media(auth_client.user, filename=filename, kind='image')
+        analysis = _make_analysis(auth_client.user, media=media)
+
+        report = generate_report_for_analysis(analysis)
+        raw = from_media_relative(report.report_path).read_bytes()
+        text = extract_pdf_text(raw)
+
+        assert filename in text
+        assert '\ufffd' not in text
+        assert {'HeiseiKakuGo-W5', 'STSong-Light'} <= _pdf_font_names(raw)
+
+    def test_markup_in_a_cjk_filename_is_drawn_literally(self, auth_client):
+        """
+        Filenames are user-controlled and the CJK fix builds ``<font>``
+        markup around them: the value must be escaped before any tag is
+        added, so a filename cannot close the tag or pick its own font.
+        """
+        filename = 'a<b>&amp;\u7159</font><font name="Courier">x.jpg'
+        media = _make_media(auth_client.user, filename=filename, kind='image')
+        analysis = _make_analysis(auth_client.user, media=media)
+
+        report = generate_report_for_analysis(analysis)
+        raw = from_media_relative(report.report_path).read_bytes()
+        text = extract_pdf_text(raw)
+
+        # Compared without whitespace: a narrow cell may wrap the value at
+        # its one space, and a space at a line break is not drawn.
+        assert ''.join(filename.split()) in ''.join(text.split())
+        assert '</font><font' in text
+        assert 'Courier' not in _pdf_font_names(raw)
+
+    def test_latin_and_urdu_reports_reference_no_cjk_font(self, user_factory):
+        """No-change guard: without CJK text the DejaVu path is untouched."""
+        user = user_factory(full_name='Zo\u00eb \u0645\u062d\u0645\u062f')
+        media = _make_media(user, filename='caf\u00e9-\u062f\u0631\u062e\u0648\u0627\u0633\u062a.mp4')
+        analysis = _make_analysis(user, media=media)
+        _populate_vehicles(analysis, 2)
+
+        report = generate_report_for_analysis(analysis)
+        fonts = _pdf_font_names(from_media_relative(report.report_path).read_bytes())
+
+        assert not fonts & {'STSong-Light', 'HeiseiKakuGo-W5', 'HYSMyeongJo-Medium'}
+
+    def test_unicode_markup_escapes_before_tagging(self):
+        from reports.pdf import _unicode_markup
+
+        assert _unicode_markup('a<b>&\u7159') == 'a&lt;b&gt;&amp;<font name="STSong-Light">\u7159</font>'
+        assert _unicode_markup('caf\u00e9.jpg') == 'caf\u00e9.jpg'
+        assert _unicode_markup('') == ''
 
 
 # ===========================================================================
