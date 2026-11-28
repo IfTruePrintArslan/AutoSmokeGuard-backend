@@ -362,8 +362,9 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # Upload limits
 # Keep the in-memory threshold small (5 MB) so multi-hundred-megabyte videos
 # are streamed to a temporary file on disk instead of being buffered in RAM.
-# The real per-file ceiling lives in ASG['MAX_UPLOAD_MB'] / the SystemSetting
-# row and is enforced by common.validators.validate_upload.
+# The real per-file ceiling lives only in the SystemSetting row
+# (``max_upload_mb``, edited in System Settings) and is enforced by
+# common.validators.validate_upload; there is no environment variable for it.
 # ---------------------------------------------------------------------------
 
 DATA_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
@@ -527,7 +528,6 @@ ASG = {
     'SEGMENTER_WEIGHTS': BASE_DIR / 'ml_assets' / 'smoke_unet.pt',
     'WORKER_THREADS': int(os.environ.get('ASG_WORKER_THREADS', '2')),
     'WORKER_ENABLED': os.environ.get('ASG_WORKER_ENABLED', 'True') == 'True',
-    'MAX_UPLOAD_MB': int(os.environ.get('ASG_MAX_UPLOAD_MB', '512')),
     'ALLOWED_IMAGE_FORMATS': ['jpg', 'jpeg', 'png'],
     'ALLOWED_VIDEO_FORMATS': ['mp4', 'avi', 'mov'],
 }
