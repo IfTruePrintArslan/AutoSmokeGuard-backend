@@ -242,6 +242,13 @@ reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 | `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets |
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely |
+| `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |
+| `EMAIL_HOST` | unset (→ console if `DEBUG`, else dummy + check warning `asg.W001`) | SMTP server; setting it selects the SMTP backend |
+| `EMAIL_PORT`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD` | `587`, empty, empty | SMTP port and credentials |
+| `EMAIL_USE_TLS`, `EMAIL_USE_SSL` | `True`, `False` | only the exact string `"True"` enables; SSL wins over TLS |
+| `EMAIL_TIMEOUT` | `10` | SMTP socket timeout, seconds |
+| `DEFAULT_FROM_EMAIL` | `AutoSmokeGuard <no-reply@autosmokeguard.local>` | sender of outgoing mail |
+| `EMAIL_BACKEND` | smtp if `EMAIL_HOST`, else console if `DEBUG`, else dummy | override the Django mail backend |
 | `SECURE_SSL_REDIRECT`, `SECURE_HSTS_SECONDS`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE` | production defaults | only read when `DEBUG=False` |
 
 The maximum upload size is not an environment variable: administrators set it in System Settings (`SystemSetting.max_upload_mb`, default 512 MB).
