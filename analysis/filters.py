@@ -23,7 +23,10 @@ than a silently ignored parameter, so a typo in the front end surfaces
 immediately instead of quietly serving the wrong order.
 """
 import django_filters
+from django.db import connection
+from django.db.models import CharField, F, Func
 
+from .apps import CASEFOLD_FUNCTION
 from .models import STATUS_CHOICES, AnalysisResult, DetectedVehicle
 
 #: Sort keys the client may ask for, ascending and descending.
@@ -85,8 +88,7 @@ class AnalysisFilterSet(django_filters.FilterSet):
         help_text='Inclusive upper bound on the run date (YYYY-MM-DD).',
     )
     search = django_filters.CharFilter(
-        field_name='media__filename',
-        lookup_expr='icontains',
+        method='filter_search',
         help_text='Case-insensitive substring match on the source filename.',
     )
     ordering = django_filters.OrderingFilter(
@@ -98,6 +100,24 @@ class AnalysisFilterSet(django_filters.FilterSet):
         model = AnalysisResult
         fields = ('status', 'severity', 'vehicle_type', 'date_from',
                   'date_to', 'search', 'ordering')
+
+    def filter_search(self, queryset, name, value):
+        """
+        Case-insensitive substring match on the source filename.
+
+        PostgreSQL keeps plain ``icontains``.  SQLite's ``LIKE`` only folds
+        ASCII, so there both sides are Unicode-casefolded instead (see
+        :func:`analysis.apps.register_sqlite_casefold`).
+        """
+        if not value:
+            return queryset
+        if connection.vendor != 'sqlite':
+            return queryset.filter(media__filename__icontains=value)
+        return queryset.annotate(
+            _filename_fold=Func(F('media__filename'),
+                                function=CASEFOLD_FUNCTION,
+                                output_field=CharField()),
+        ).filter(_filename_fold__contains=value.casefold())
 
     def filter_vehicle_type(self, queryset, name, value):
         """

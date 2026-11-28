@@ -43,7 +43,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import OperationalError, transaction
-from django.db.models import Avg, Count, Q
+from django.db.models import Avg, Count, Q, Sum
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
@@ -54,10 +54,12 @@ from .models import (
     SEVERITY_HIGH,
     SEVERITY_LOW,
     SEVERITY_MODERATE,
+    STATUS_DONE,
     STATUS_PENDING,
     STATUS_QUEUED,
     STATUS_RUNNING,
     AnalysisResult,
+    DetectedVehicle,
 )
 
 logger = logging.getLogger('asg.analysis')
@@ -640,15 +642,15 @@ def _pct_delta(current, previous):
     """
     Percentage change between two windows, rounded to one decimal.
 
-    A previous window of zero has no defined percentage change; reporting
-    ``+100%`` for "we went from nothing to something" is the convention every
-    dashboard in the world uses, and ``0.0`` for "still nothing" is the only
-    honest answer.
+    A previous window of zero has no defined percentage change, so there is
+    nothing to compare against: ``None`` (JSON ``null``) when something
+    appeared out of nothing, and ``0.0`` for "still nothing".  Reporting
+    ``+100%`` for a brand-new user would be a made-up number.
     """
     current = float(current or 0)
     previous = float(previous or 0)
     if previous == 0:
-        return 0.0 if current == 0 else 100.0
+        return 0.0 if current == 0 else None
     return round(((current - previous) / previous) * 100.0, 1)
 
 
@@ -736,6 +738,28 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
     for bucket in daily:
         per_day[bucket['day']] = bucket
 
+    # -- per-day vehicle detections (2 queries) ---------------------------
+    # ``detections`` is VEHICLES, not analyses: the sum of ``total_vehicles``
+    # over the user's DONE analyses created that day.  ``high`` is in the same
+    # unit: vehicles carrying at least one high-severity smoke region.
+    vehicles_per_day = {}
+    done_in_series = owned.filter(status=STATUS_DONE, created_at__gte=start,
+                                  created_at__lt=window_end)
+    for bucket in (done_in_series.annotate(day=TruncDate('created_at'))
+                   .values('day')
+                   .annotate(vehicles=Sum('total_vehicles'))):
+        vehicles_per_day[bucket['day']] = int(bucket['vehicles'] or 0)
+    high_vehicles_per_day = {}
+    for bucket in (
+        DetectedVehicle.objects.filter(
+            analysis__in=done_in_series,
+            smoke_regions__severity=SEVERITY_HIGH)
+        .annotate(day=TruncDate('analysis__created_at'))
+        .values('day')
+        .annotate(vehicles=Count('pk', distinct=True))
+    ):
+        high_vehicles_per_day[bucket['day']] = int(bucket['vehicles'] or 0)
+
     # -- per-day report buckets (1 query) --------------------------------
     per_day_reports = {}
     daily_reports = (
@@ -774,12 +798,11 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
     detections_over_time = []
     for offset in range(days):
         day = window_start_day + timedelta(days=offset)
-        bucket = per_day.get(day)
         detections_over_time.append({
             'date': day.isoformat(),
             'label': _day_label(day),
-            'detections': int(bucket['total']) if bucket else 0,
-            'high': int(bucket['high']) if bucket else 0,
+            'detections': vehicles_per_day.get(day, 0),
+            'high': high_vehicles_per_day.get(day, 0),
         })
 
     sparklines = {'analyses': [], 'high': [], 'reports': [], 'confidence': []}
@@ -807,6 +830,9 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
             severity_counts[level] = int(bucket['total'] or 0)
 
     graded_total = sum(severity_counts.values())
+    # Analyses in the window that are NOT in the donut (clean "none" runs,
+    # pending/running, failed).  ``analyses`` KPI == graded + ungraded.
+    ungraded_total = max(0, current['analyses'] - graded_total)
     percentages = _integer_percentages(severity_counts, graded_total)
     severity_distribution = [
         {
@@ -842,6 +868,8 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
         'sparklines': sparklines,
         'detections_over_time': detections_over_time,
         'severity_distribution': severity_distribution,
+        'severity_total': graded_total,
+        'severity_ungraded': ungraded_total,
         'recent_analyses': recent_analyses,
         'processing_queue': processing_queue,
     }

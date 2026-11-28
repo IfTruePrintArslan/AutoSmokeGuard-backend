@@ -128,7 +128,45 @@ _SECRET_KEY_FROM_ENV = os.environ.get('SECRET_KEY', '').strip()
 # publicly known key.  docker-compose.yml already enforces the same rule from
 # the outside (``${SECRET_KEY:?...}``); this covers every other way the app
 # can be started.
-if _SECRET_KEY_FROM_ENV:
+#: Published placeholders (.env.example) that people copy unchanged.  Matched
+#: case-insensitively as a prefix so ``replace-me-...`` variants are caught too.
+_PLACEHOLDER_SECRET_KEY_PREFIXES = (
+    'replace-me',
+    'changeme',
+    'change-me',
+    'django-insecure-',
+)
+
+
+def _secret_key_problem(key):
+    """Why ``key`` is unusable as a production key, or ``None`` if it is fine.
+
+    Mirrors Django's own ``check_secret_key`` heuristics (at least 50
+    characters, at least 5 unique characters, not a ``django-insecure-``
+    key) and adds the placeholders this repository publishes.
+    """
+    lowered = key.lower()
+    if lowered.startswith(_PLACEHOLDER_SECRET_KEY_PREFIXES):
+        return 'it is a published placeholder value, not a real secret'
+    if len(key) < 50:
+        return 'it is shorter than 50 characters (%d)' % len(key)
+    if len(set(key)) < 5:
+        return 'it has fewer than 5 unique characters'
+    return None
+
+
+if _SECRET_KEY_FROM_ENV and not DEBUG and _secret_key_problem(_SECRET_KEY_FROM_ENV):
+    from django.core.exceptions import ImproperlyConfigured
+
+    raise ImproperlyConfigured(
+        'SECRET_KEY is not acceptable when DEBUG=False: %s. It signs every '
+        'JWT this service issues, so a guessable or publicly known key lets '
+        'anyone forge a token for any account. Generate one with:\n'
+        '    python -c "import secrets; print(secrets.token_urlsafe(64))"\n'
+        'and supply it via the SECRET_KEY environment variable or backend/.env.'
+        % _secret_key_problem(_SECRET_KEY_FROM_ENV)
+    )
+elif _SECRET_KEY_FROM_ENV:
     SECRET_KEY = _SECRET_KEY_FROM_ENV
 elif DEBUG:
     SECRET_KEY = INSECURE_DEV_SECRET_KEY
@@ -423,8 +461,9 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 # Upload limits
 # Keep the in-memory threshold small (5 MB) so multi-hundred-megabyte videos
 # are streamed to a temporary file on disk instead of being buffered in RAM.
-# The real per-file ceiling lives in ASG['MAX_UPLOAD_MB'] / the SystemSetting
-# row and is enforced by common.validators.validate_upload.
+# The real per-file ceiling lives only in the SystemSetting row
+# (``max_upload_mb``, edited in System Settings) and is enforced by
+# common.validators.validate_upload; there is no environment variable for it.
 # ---------------------------------------------------------------------------
 
 DATA_UPLOAD_MAX_MEMORY_SIZE = 5 * 1024 * 1024
@@ -607,6 +646,40 @@ if not DEBUG:
 
 
 # ---------------------------------------------------------------------------
+# E-mail — used for the password-reset link.  Backend selection:
+#   EMAIL_BACKEND env, if set; else SMTP when EMAIL_HOST is set; else console
+#   under DEBUG (messages are printed — fine for development); else the dummy
+#   backend.  The console backend is deliberately NOT the production fallback:
+#   it would print live reset links (credentials) into the server logs.  An
+#   unconfigured production deployment sends nothing and accounts.checks
+#   raises warning asg.W001.
+# ---------------------------------------------------------------------------
+
+def _default_email_backend(debug, host):
+    """Pick the e-mail backend when EMAIL_BACKEND is not given explicitly."""
+    if host:
+        return 'django.core.mail.backends.smtp.EmailBackend'
+    if debug:
+        return 'django.core.mail.backends.console.EmailBackend'
+    return 'django.core.mail.backends.dummy.EmailBackend'
+
+
+EMAIL_HOST = os.environ.get('EMAIL_HOST', '')
+EMAIL_BACKEND = os.environ.get(
+    'EMAIL_BACKEND', _default_email_backend(DEBUG, EMAIL_HOST),
+)
+EMAIL_PORT = _env_int('EMAIL_PORT', 587)
+EMAIL_HOST_USER = os.environ.get('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
+EMAIL_USE_SSL = _env_bool('EMAIL_USE_SSL', 'False')
+# TLS and SSL are mutually exclusive in Django; SSL wins when both are asked for.
+EMAIL_USE_TLS = _env_bool('EMAIL_USE_TLS', 'True') and not EMAIL_USE_SSL
+EMAIL_TIMEOUT = _env_int('EMAIL_TIMEOUT', 10)
+DEFAULT_FROM_EMAIL = os.environ.get(
+    'DEFAULT_FROM_EMAIL', 'AutoSmokeGuard <no-reply@autosmokeguard.local>',
+)
+
+# ---------------------------------------------------------------------------
 # AutoSmokeGuard application settings
 # One namespaced dict rather than a dozen loose module-level names, so app code
 # can do `settings.ASG['YOLO_WEIGHTS']` and tests can override the whole block.
@@ -621,9 +694,10 @@ ASG = {
     'SEGMENTER_WEIGHTS': BASE_DIR / 'ml_assets' / 'smoke_unet.pt',
     'WORKER_THREADS': int(os.environ.get('ASG_WORKER_THREADS', '2')),
     'WORKER_ENABLED': os.environ.get('ASG_WORKER_ENABLED', 'True') == 'True',
-    'MAX_UPLOAD_MB': int(os.environ.get('ASG_MAX_UPLOAD_MB', '512')),
     'ALLOWED_IMAGE_FORMATS': ['jpg', 'jpeg', 'png'],
     'ALLOWED_VIDEO_FORMATS': ['mp4', 'avi', 'mov'],
+    # Base URL of the React front end, used to build links in e-mails.
+    'FRONTEND_URL': os.environ.get('ASG_FRONTEND_URL', 'http://127.0.0.1:5173'),
 }
 
 
