@@ -19,6 +19,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from common.exceptions import error_response
+from common.permissions import is_app_admin
 from common.pagination import StandardPagination
 from common.storage import from_media_relative
 
@@ -53,7 +54,7 @@ def _visible_reports(user):
     queryset = GeneratedReport.objects.select_related(
         'analysis', 'analysis__user', 'analysis__media',
     )
-    if getattr(user, 'role', None) == 'admin' or user.is_staff:
+    if is_app_admin(user):
         return queryset
     return queryset.filter(analysis__user=user)
 

@@ -301,3 +301,134 @@ class TestSingletonRoundTrip:
         assert second.status_code == 200
         assert SystemSetting.objects.count() == 1
         assert SystemSetting.objects.get().max_upload_mb == 222
+
+
+# ---------------------------------------------------------------------------
+# Shared validation rules: Django admin form + API bounds (B-L6-2, B-L6-7)
+# ---------------------------------------------------------------------------
+
+from django.contrib.auth import get_user_model  # noqa: E402
+from django.test import Client  # noqa: E402
+
+from analysis import services as analysis_services  # noqa: E402
+from system_config import rules  # noqa: E402
+
+ADMIN_URL = '/admin/sysconfig/systemsetting/1/change/'
+
+
+def _valid_admin_post(**overrides):
+    data = {
+        'allowed_image_formats': 'jpg,jpeg,png',
+        'allowed_video_formats': 'mp4,avi,mov',
+        'max_upload_mb': 512, 'max_video_seconds': 300,
+        'confidence_threshold': 0.35, 'smoke_mask_threshold': 0.5,
+        'severity_low_max': 0.33, 'severity_moderate_max': 0.66,
+        'frame_sample_rate': 5, 'auto_generate_pdf': 'on',
+    }
+    data.update(overrides)
+    return data
+
+
+@pytest.fixture
+def django_admin_client(settings_row):
+    user = get_user_model().objects.create_superuser(
+        email='dj-admin@example.com', password='Passw0rd!x', full_name='DJ')
+    client = Client()
+    client.force_login(user)
+    return client
+
+
+@pytest.mark.django_db
+class TestDjangoAdminValidation:
+
+    def test_valid_save_works_and_normalises_formats(
+            self, django_admin_client, settings_row):
+        response = django_admin_client.post(ADMIN_URL, _valid_admin_post(
+            max_upload_mb=100, allowed_image_formats='JPG, .png'))
+
+        assert response.status_code == 302
+        row = SystemSetting.objects.get(pk=1)
+        assert row.max_upload_mb == 100
+        assert row.allowed_image_formats == 'jpg,png'
+
+    @pytest.mark.parametrize('field,value', [
+        ('max_upload_mb', -5),
+        ('max_upload_mb', 99999),
+        ('max_video_seconds', 0),
+        ('frame_sample_rate', 0),
+        ('frame_sample_rate', 61),
+        ('confidence_threshold', 5),
+        ('confidence_threshold', 0),
+        ('confidence_threshold', 1),
+        ('smoke_mask_threshold', 1),
+        ('severity_low_max', 1.5),
+        ('allowed_image_formats', 'xyz'),
+        ('allowed_image_formats', 'j p g'),
+        ('allowed_video_formats', 'jpg'),
+        ('allowed_video_formats', ' , '),
+    ])
+    def test_invalid_value_is_refused_and_row_unchanged(
+            self, django_admin_client, settings_row, field, value):
+        before = SystemSetting.objects.values().get(pk=1)
+
+        response = django_admin_client.post(
+            ADMIN_URL, _valid_admin_post(**{field: value}))
+
+        assert response.status_code == 200  # form re-rendered with errors
+        assert field in response.context['adminform'].form.errors
+        assert SystemSetting.objects.values().get(pk=1) == before
+
+    def test_severity_order_is_refused(self, django_admin_client, settings_row):
+        before = SystemSetting.objects.values().get(pk=1)
+
+        response = django_admin_client.post(ADMIN_URL, _valid_admin_post(
+            severity_low_max=0.9, severity_moderate_max=0.1))
+
+        assert response.status_code == 200
+        assert 'severity_low_max' in response.context['adminform'].form.errors
+        assert SystemSetting.objects.values().get(pk=1) == before
+
+    def test_legacy_invalid_row_does_not_break_bare_save_or_api_read(
+            self, admin_client, settings_row):
+        SystemSetting.objects.filter(pk=1).update(
+            max_upload_mb=-5, confidence_threshold=5)
+
+        row = SystemSetting.get_solo()
+        row.save()  # validators run on clean(), never on save()
+
+        assert admin_client.get(SETTINGS_URL).status_code == 200
+
+
+@pytest.mark.django_db
+class TestBoundsMatchAnalysisClamp:
+
+    def test_clamp_constants_are_the_saved_bounds(self):
+        assert analysis_services.CONFIDENCE_MIN == rules.CONFIDENCE_MIN
+        assert analysis_services.CONFIDENCE_MAX == rules.CONFIDENCE_MAX
+        assert analysis_services.MASK_THRESHOLD_MIN == rules.MASK_THRESHOLD_MIN
+        assert analysis_services.MASK_THRESHOLD_MAX == rules.MASK_THRESHOLD_MAX
+
+    @pytest.mark.parametrize('field,value', [
+        ('confidence_threshold', 0), ('confidence_threshold', 1),
+        ('confidence_threshold', 0.04), ('confidence_threshold', 0.96),
+        ('smoke_mask_threshold', 0), ('smoke_mask_threshold', 1),
+    ])
+    def test_api_rejects_values_the_analysis_would_clamp(
+            self, admin_client, settings_row, field, value):
+        response = admin_client.patch(SETTINGS_URL, {field: value}, format='json')
+
+        assert response.status_code == 400
+        assert field in response.data['errors']
+
+    @pytest.mark.parametrize('field,value', [
+        ('confidence_threshold', rules.CONFIDENCE_MIN),
+        ('confidence_threshold', rules.CONFIDENCE_MAX),
+        ('smoke_mask_threshold', rules.MASK_THRESHOLD_MIN),
+        ('smoke_mask_threshold', rules.MASK_THRESHOLD_MAX),
+    ])
+    def test_api_accepts_the_boundary_values(
+            self, admin_client, settings_row, field, value):
+        response = admin_client.patch(SETTINGS_URL, {field: value}, format='json')
+
+        assert response.status_code == 200
+        assert response.data[field] == value
