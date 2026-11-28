@@ -44,6 +44,7 @@ a ``sleep 300`` behind.
 """
 import os
 import random
+import re
 import signal
 import socket
 import subprocess
@@ -939,3 +940,40 @@ class TestWebEnvAndShutdownMessage:
 
         launcher.phase_supervise(FakeStep())
         assert summaries == [expected]
+
+    @staticmethod
+    def _banner(capsys, launcher):
+        launcher.print_ready_banner()
+        return re.sub(r'\x1b\[[0-9;]*m', '', capsys.readouterr().out)
+
+    def test_both_mode_banner_advertises_everything_and_both_stops(self, capsys):
+        launcher = self._launcher('--api-port', '8012', '--web-port', '5182')
+        text = self._banner(capsys, launcher)
+        assert 'Web UI' in text and launcher.web_url in text
+        assert 'API docs' in text and 'Django admin' in text
+        assert 'Sign in with\n' in text
+        assert 'demo@autosmokeguard.local / Demo@12345' in text
+        assert 'Press Ctrl-C to stop both servers.' in text
+
+    def test_frontend_only_banner_does_not_claim_the_api_is_running(self, capsys):
+        launcher = self._launcher('--frontend-only', '--api-port', '8012',
+                                  '--web-port', '5182')
+        text = self._banner(capsys, launcher)
+        assert 'Web UI' in text and launcher.web_url in text
+        assert 'API docs' not in text and 'Django admin' not in text
+        assert '/api/ (not started by this run)' in text
+        assert 'Sign in with (once the API is running)' in text
+        assert 'Press Ctrl-C to stop the web server.' in text
+        assert 'both servers' not in text
+        assert 'stop the API server' not in text
+        assert 'launcher-api.log' not in text
+
+    def test_backend_only_banner_does_not_advertise_the_web_ui(self, capsys):
+        launcher = self._launcher('--backend-only', '--api-port', '8012')
+        text = self._banner(capsys, launcher)
+        assert 'Web UI' not in text and launcher.web_url not in text
+        assert 'API docs' in text and 'Django admin' in text
+        assert 'Sign in with\n' in text
+        assert 'Press Ctrl-C to stop the API server.' in text
+        assert 'both servers' not in text
+        assert 'launcher-web.log' not in text
