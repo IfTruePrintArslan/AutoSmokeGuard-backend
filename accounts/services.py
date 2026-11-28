@@ -213,10 +213,12 @@ def peek_reset_token_user(raw_token):
     """
     Return the user owning a live reset token, WITHOUT consuming it.
 
-    Used only so password validation can compare the new password against
-    the account's own attributes (``UserAttributeSimilarityValidator``).
-    Returns ``None`` for anything unknown, expired or used; the view still
-    answers those with ``invalid_reset_token`` via ``consume_reset_token``.
+    Used so password validation can compare the new password against the
+    account's own attributes (``UserAttributeSimilarityValidator``), and by
+    ``POST /api/password-reset/validate`` to tell the page up front whether
+    the link is still usable.  Has no side effects.
+    Returns ``None`` for anything unknown, expired or used; the confirm view
+    still answers those with ``invalid_reset_token`` via ``consume_reset_token``.
     """
     if not isinstance(raw_token, str) or not raw_token:
         return None

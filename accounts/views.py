@@ -38,6 +38,8 @@ from .serializers import (
     LogoutSerializer,
     PasswordResetConfirmSerializer,
     PasswordResetRequestSerializer,
+    PasswordResetValidateResponseSerializer,
+    PasswordResetValidateSerializer,
     RefreshSerializer,
     RegisterSerializer,
     UserSerializer,
@@ -48,6 +50,7 @@ from .services import (
     dispatch_password_reset_email,
     get_client_ip,
     issue_tokens,
+    peek_reset_token_user,
     revoke_all_refresh_tokens,
 )
 
@@ -119,6 +122,20 @@ class PasswordResetRateThrottle(_ConfiguredAnonRateThrottle):
     """
 
     scope = 'password_reset'
+
+
+class ResetTokenValidateRateThrottle(_ConfiguredAnonRateThrottle):
+    """
+    Reset-token pre-checks per client address.
+
+    Deliberately uses the ``anon`` scope (default 60/min), the same budget
+    ``PasswordResetConfirmView`` already falls under (it has no throttle of
+    its own, so DRF's default anon throttle applies). It must NOT use the
+    ``password_reset`` scope: a page load that checks the link should not
+    spend the 5/hour reset-e-mail budget.
+    """
+
+    scope = 'anon'
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +470,43 @@ class PasswordResetRequestView(APIView):
                         email, ip)
 
         return Response(body, status=status.HTTP_200_OK)
+
+
+class PasswordResetValidateView(APIView):
+    """
+    Tell the reset page up front whether its link is still usable.
+
+    Read-only: the token is neither consumed nor extended, and no e-mail is
+    sent. Valid means unexpired, unused and known; anything else gets the
+    same ``invalid_reset_token`` envelope the confirm endpoint returns, so
+    the response reveals nothing about the account behind the token.
+    """
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ResetTokenValidateRateThrottle]
+
+    @extend_schema(
+        summary='Check a password reset token without consuming it',
+        request=PasswordResetValidateSerializer,
+        responses={
+            200: PasswordResetValidateResponseSerializer,
+            400: OpenApiResponse(
+                description='Token is invalid, expired or already used '
+                            '(code invalid_reset_token).'),
+        },
+        tags=['Auth'],
+    )
+    def post(self, request):
+        serializer = PasswordResetValidateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        if peek_reset_token_user(serializer.validated_data['token']) is None:
+            return error_response(
+                'That reset link is invalid or has expired.',
+                'invalid_reset_token', status.HTTP_400_BAD_REQUEST,
+            )
+        return Response({'valid': True}, status=status.HTTP_200_OK)
 
 
 class PasswordResetConfirmView(APIView):

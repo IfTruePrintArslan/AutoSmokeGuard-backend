@@ -171,6 +171,18 @@ class PasswordResetRequestSerializer(serializers.Serializer):
         return value.strip().lower()
 
 
+class PasswordResetValidateSerializer(serializers.Serializer):
+    """``POST /api/password-reset/validate`` input."""
+
+    token = serializers.CharField()
+
+
+class PasswordResetValidateResponseSerializer(serializers.Serializer):
+    """``POST /api/password-reset/validate`` success body."""
+
+    valid = serializers.BooleanField()
+
+
 class PasswordResetConfirmSerializer(serializers.Serializer):
     """``POST /api/password-reset/confirm`` input."""
 
