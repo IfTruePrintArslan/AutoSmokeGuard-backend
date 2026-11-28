@@ -126,8 +126,9 @@ class TestSystemSettingSingleton:
         assert settings_row.max_upload_mb == 512
         assert settings_row.confidence_threshold == pytest.approx(0.35)
         assert settings_row.smoke_mask_threshold == pytest.approx(0.5)
-        assert settings_row.severity_low_max == pytest.approx(0.33)
-        assert settings_row.severity_moderate_max == pytest.approx(0.66)
+        # Band edges on the severity-score scale (system_config migration 0003).
+        assert settings_row.severity_low_max == pytest.approx(0.50)
+        assert settings_row.severity_moderate_max == pytest.approx(0.65)
         assert settings_row.frame_sample_rate == 5
         assert settings_row.auto_generate_pdf is True
         assert settings_row.max_video_seconds == 300
@@ -163,10 +164,11 @@ class TestSystemSettingSingleton:
         assert settings_row.max_upload_bytes == 512 * ONE_MB
 
     def test_severity_banding_uses_the_configured_cut_offs(self, settings_row):
+        # Inclusive edges at the defaults (0.50 / 0.65).
         assert settings_row.severity_for(0.10) == 'low'
-        assert settings_row.severity_for(0.33) == 'low'
-        assert settings_row.severity_for(0.50) == 'moderate'
-        assert settings_row.severity_for(0.66) == 'moderate'
+        assert settings_row.severity_for(0.50) == 'low'
+        assert settings_row.severity_for(0.58) == 'moderate'
+        assert settings_row.severity_for(0.65) == 'moderate'
         assert settings_row.severity_for(0.90) == 'high'
 
 

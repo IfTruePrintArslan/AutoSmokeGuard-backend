@@ -130,10 +130,11 @@ class MLConfig:
     max_frames: int = 300
     #: Hard cap on how much wall-clock video we will read.
     max_video_seconds: int = 300
-    #: Density strictly below this is ``"low"``.
-    severity_low_max: float = 0.33
-    #: Density strictly below this (and >= ``severity_low_max``) is ``"moderate"``.
-    severity_moderate_max: float = 0.66
+    #: Severity score (``intensity.severity_score``) at or below this is ``"low"``.
+    #: Mirrors ``intensity.DEFAULT_SEVERITY_LOW_MAX`` and the SystemSetting default.
+    severity_low_max: float = 0.50
+    #: Severity score at or below this (and above ``severity_low_max``) is ``"moderate"``.
+    severity_moderate_max: float = 0.65
     #: Square input resolution of the segmentation network.
     input_size: int = 256
     #: Apply CLAHE + bilateral denoise before detection.

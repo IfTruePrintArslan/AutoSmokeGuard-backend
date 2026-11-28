@@ -474,8 +474,8 @@ def build_ml_config(snapshot):
         'mask_threshold': snapshot.get('smoke_mask_threshold', 0.5),
         'frame_sample_rate': snapshot.get('frame_sample_rate', 5),
         'max_video_seconds': snapshot.get('max_video_seconds', 300),
-        'severity_low_max': snapshot.get('severity_low_max', 0.33),
-        'severity_moderate_max': snapshot.get('severity_moderate_max', 0.66),
+        'severity_low_max': snapshot.get('severity_low_max', 0.50),
+        'severity_moderate_max': snapshot.get('severity_moderate_max', 0.65),
     }
     return MLConfig.from_dict({k: v for k, v in kwargs.items() if v is not None})
 

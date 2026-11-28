@@ -40,7 +40,7 @@ from .config import (  # noqa: E402
     get_device,
 )
 from .detector import VehicleDetector  # noqa: E402
-from .intensity import aggregate, classify_severity, extract_features, smoke_density  # noqa: E402
+from .intensity import aggregate, classify_severity, extract_features, severity_score, smoke_density  # noqa: E402
 from .model import SmokeUNet  # noqa: E402
 from .pipeline import MLPipelineError, analyze_media, warmup  # noqa: E402
 from .segmenter import SmokeSegmenter  # noqa: E402
@@ -62,6 +62,7 @@ __all__ = [
     "device_string",
     "extract_features",
     "get_device",
+    "severity_score",
     "smoke_density",
     "warmup",
 ]

@@ -40,6 +40,24 @@ MASK_THRESHOLD_MAX = 0.95
 SEVERITY_MIN = 0.0
 SEVERITY_MAX = 1.0
 
+#: Default severity band edges, on the scale of ``mlcore.intensity.severity_score``
+#: (detector confidence x (0.6 x plume size + 0.4 x plume darkness), 0-1).
+#: Both edges are inclusive: a score at or below ``severity_low_max`` is low,
+#: at or below ``severity_moderate_max`` moderate, above it high.  Until
+#: system_config migration 0003 the bands applied to a different score (the
+#: detection density) with defaults 0.33 / 0.66; that migration moves stored
+#: values onto this scale.
+SEVERITY_LOW_MAX_DEFAULT = 0.50
+SEVERITY_MODERATE_MAX_DEFAULT = 0.65
+
+SEVERITY_LOW_MAX_HELP = (
+    'Severity score (0-1) at or below this is "low". The score is detector '
+    'confidence x (0.6 x plume size + 0.4 x plume darkness).'
+)
+SEVERITY_MODERATE_MAX_HELP = (
+    'Severity score (0-1) at or below this is "moderate"; above it is "high".'
+)
+
 # -- format tokens ----------------------------------------------------------
 
 #: Lower-case letters/digits only, 2-5 characters.

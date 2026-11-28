@@ -95,14 +95,14 @@ class SystemSetting(models.Model):
 
     # -- severity banding ---------------------------------------------------
     severity_low_max = models.FloatField(
-        default=0.33,
+        default=rules.SEVERITY_LOW_MAX_DEFAULT,
         validators=[MinValueValidator(rules.SEVERITY_MIN), MaxValueValidator(rules.SEVERITY_MAX)],
-        help_text='Intensity at or below this is "low".',
+        help_text=rules.SEVERITY_LOW_MAX_HELP,
     )
     severity_moderate_max = models.FloatField(
-        default=0.66,
+        default=rules.SEVERITY_MODERATE_MAX_DEFAULT,
         validators=[MinValueValidator(rules.SEVERITY_MIN), MaxValueValidator(rules.SEVERITY_MAX)],
-        help_text='Intensity at or below this is "moderate"; above is "high".',
+        help_text=rules.SEVERITY_MODERATE_MAX_HELP,
     )
 
     # -- pipeline behaviour -------------------------------------------------
@@ -226,8 +226,12 @@ class SystemSetting(models.Model):
 
     def severity_for(self, intensity):
         """
-        Band a smoke intensity (0-1) into ``low`` / ``moderate`` / ``high``
-        using the currently configured cut-offs.
+        Band a region's severity score (its stored ``intensity``, 0-1) into
+        ``low`` / ``moderate`` / ``high`` using the currently configured
+        cut-offs.  Edges are inclusive, the same rule as
+        ``mlcore.intensity.classify_severity``, so the per-region bands the
+        worker stores and the pipeline's overall verdict cannot disagree on
+        a score that sits exactly on an edge.
         """
         value = float(intensity or 0.0)
         if value <= self.severity_low_max:
