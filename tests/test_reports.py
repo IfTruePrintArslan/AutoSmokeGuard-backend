@@ -391,6 +391,25 @@ class TestTC12Download:
         body = b''.join(response.streaming_content)
         assert body[:4] == b'%PDF'
 
+    def test_download_exposes_content_disposition_to_cross_origin_spa(self, auth_client):
+        """The SPA runs on another origin in dev; the browser hides any
+        response header not listed in Access-Control-Expose-Headers."""
+        analysis = _make_analysis(auth_client.user)
+        _populate_vehicles(analysis, 1)
+        report = generate_report_for_analysis(analysis)
+
+        response = auth_client.get(
+            DOWNLOAD_URL.format(report.report_id),
+            HTTP_ORIGIN='http://127.0.0.1:5173',
+        )
+
+        assert response.status_code == 200
+        exposed = [
+            h.strip().lower()
+            for h in response['Access-Control-Expose-Headers'].split(',')
+        ]
+        assert 'content-disposition' in exposed
+
 
 # ===========================================================================
 # TC-13 — unknown report id

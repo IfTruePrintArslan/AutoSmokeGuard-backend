@@ -31,6 +31,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.urls import reverse
 from django.utils import timezone
@@ -51,6 +52,7 @@ from analysis.models import (
     SmokeRegion,
 )
 from common.storage import analysis_artifact_dir
+from system_config.models import SystemSetting
 from uploads.models import UploadedMedia
 
 # ---------------------------------------------------------------------------
@@ -454,6 +456,75 @@ def test_client_settings_are_clamped_not_rejected(auth_client, media,
             <= services.MASK_THRESHOLD_MAX)
 
 
+def _analyze_raw(client, media, settings_json):
+    """POST /api/analyze with a hand-written JSON body (for literals json.dumps won't emit)."""
+    body = ('{"media_id": "%s", "settings": {"auto_generate_pdf": false, %s}}'
+            % (media.media_id, settings_json))
+    return client.post(reverse('analysis-analyze'), data=body,
+                       content_type='application/json')
+
+
+_HOSTILE_NUMBERS = [
+    '1' + '0' * 400,                                     # 10**400, bare JSON int
+    '-' + '1' + '0' * 400,                               # -10**400
+    '1e999', '-1e999',                                   # JSON floats -> inf
+    'NaN', 'Infinity', '-Infinity',                      # Python json extensions
+    '"NaN"', '"Infinity"', '"-Infinity"', '"1e999"',    # strings that coerce
+    '"' + '9' * 400 + '"',                               # 400-digit numeric string
+]
+
+_NUMERIC_SETTINGS = ['confidence_threshold', 'frame_sample_rate', 'sensitivity']
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('field', _NUMERIC_SETTINGS)
+@pytest.mark.parametrize('literal', _HOSTILE_NUMBERS)
+def test_hostile_numeric_settings_are_clamped_or_rejected_never_500(
+        auth_client, media, fake_mlcore, field, literal):
+    """
+    Huge ints, infinities and NaN in any numeric setting must yield either a
+    202 whose frozen snapshot is inside the survivable band, or a 400 JSON
+    validation error. An unhandled OverflowError (a 500) is never acceptable.
+    """
+    response = _analyze_raw(auth_client, media, f'"{field}": {literal}')
+
+    assert response.status_code in (202, 400), response.content[:300]
+    body = response.json()
+    if response.status_code == 400:
+        assert body, 'a 400 must carry a JSON error body'
+        return
+
+    snapshot = AnalysisResult.objects.get(
+        pk=body['analysis_id']).settings_snapshot
+    low, high = {
+        'confidence_threshold': (services.CONFIDENCE_MIN, services.CONFIDENCE_MAX),
+        'frame_sample_rate': (services.FRAME_SAMPLE_RATE_MIN,
+                              services.FRAME_SAMPLE_RATE_MAX),
+        'sensitivity': (services.SENSITIVITY_MIN, services.SENSITIVITY_MAX),
+    }[field]
+    assert low <= snapshot[field] <= high
+    if field == 'sensitivity':
+        assert (services.MASK_THRESHOLD_MIN
+                <= snapshot['smoke_mask_threshold']
+                <= services.MASK_THRESHOLD_MAX)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('literal, expected', [
+    ('1' + '0' * 400, 'max'),                   # 10**400
+    ('-1' + '0' * 400, 'min'),                  # -10**400
+])
+def test_huge_integer_sensitivity_clamps_to_the_slider_ends(
+        auth_client, media, fake_mlcore, literal, expected):
+    """Out-of-range integers clamp to the bound on the matching side."""
+    response = _analyze_raw(auth_client, media, f'"sensitivity": {literal}')
+    assert response.status_code == 202
+    snapshot = AnalysisResult.objects.get(
+        pk=response.json()['analysis_id']).settings_snapshot
+    want = services.SENSITIVITY_MAX if expected == 'max' else services.SENSITIVITY_MIN
+    assert snapshot['sensitivity'] == want
+
+
 @pytest.mark.django_db
 def test_unknown_model_name_cannot_escape_the_assets_directory(
         auth_client, media, fake_mlcore):
@@ -464,7 +535,68 @@ def test_unknown_model_name_cannot_escape_the_assets_directory(
     snapshot = AnalysisResult.objects.get(
         pk=response.json()['analysis_id']).settings_snapshot
     assert 'yolo_weights' not in snapshot
-    assert 'model' not in snapshot
+    assert snapshot['model'] == services.default_model_name()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('name', ['smoke_unet', 'smoke_unet.pt',
+                                  'yolov8-2.3', 'nonexistent'])
+def test_non_detector_or_bogus_model_falls_back_to_default(
+        auth_client, media, fake_mlcore, name, caplog):
+    caplog.set_level('INFO')
+    response = analyze(auth_client, media, model=name)
+    assert response.status_code == 202
+    analysis_id = response.json()['analysis_id']
+
+    body = auth_client.get(
+        reverse('analysis-detail', args=[analysis_id])).content.decode()
+    snapshot = AnalysisResult.objects.get(pk=analysis_id).settings_snapshot
+    assert snapshot['model'] == services.default_model_name()
+    assert 'yolo_weights' not in snapshot
+    assert 'ml_assets' not in body
+    assert '.pt' not in body
+    assert not [r for r in caplog.records if r.levelname == 'ERROR']
+
+
+@pytest.mark.django_db
+def test_yolov8n_override_recorded_by_id_only(auth_client, media, fake_mlcore):
+    if not (Path(settings.ASG['ML_ASSETS_DIR']) / 'yolov8n.pt').is_file():
+        pytest.skip('yolov8n.pt not present')
+    response = analyze(auth_client, media, model='yolov8n')
+    analysis_id = response.json()['analysis_id']
+    snapshot = AnalysisResult.objects.get(pk=analysis_id).settings_snapshot
+    assert snapshot['model'] == 'yolov8n'
+    assert 'yolo_weights' not in snapshot
+    config = services.build_ml_config(snapshot)
+    assert config.yolo_weights.endswith('yolov8n.pt')
+
+
+@pytest.mark.django_db
+def test_detector_load_failure_fails_the_analysis(
+        auth_client, media, fake_mlcore):
+    if not (Path(settings.ASG['ML_ASSETS_DIR']) / 'yolov8n.pt').is_file():
+        pytest.skip('yolov8n.pt not present')
+
+    class BrokenDetector:
+        def __init__(self, config=None):
+            pass
+        available = False
+
+    fake_mlcore.VehicleDetector = BrokenDetector
+    response = analyze(auth_client, media, model='yolov8n')
+    analysis = AnalysisResult.objects.get(pk=response.json()['analysis_id'])
+    assert analysis.status == 'failed'
+    assert analysis.error_message
+    assert '/' not in analysis.error_message
+
+
+@pytest.mark.django_db
+def test_derived_mask_threshold_is_rounded(auth_client, media, fake_mlcore):
+    for sens in range(0, 101):
+        snap = services.build_settings_snapshot(
+            SystemSetting.get_solo(), {'sensitivity': sens})
+        value = snap['smoke_mask_threshold']
+        assert value == round(value, 4)
 
 
 # ---------------------------------------------------------------------------
