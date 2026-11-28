@@ -17,6 +17,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from common.permissions import is_app_admin as _is_admin
 from common.exceptions import error_response
 from system_config.models import SystemSetting
 
@@ -32,11 +33,6 @@ logger = logging.getLogger('asg.uploads')
 _ANALYSIS_BLOCKING_STATUSES = ('queued', 'running')
 
 _VALID_MEDIA_TYPES = {choice for choice, _label in MEDIA_TYPE_CHOICES}
-
-
-def _is_admin(user):
-    """True for an authenticated administrator (role or Django staff flag)."""
-    return bool(user and user.is_authenticated and getattr(user, 'is_admin', False))
 
 
 def _owned_queryset(user):

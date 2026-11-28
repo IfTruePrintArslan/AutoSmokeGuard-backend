@@ -131,6 +131,46 @@ class TestRegister:
         assert response.data['errors']['password']
         assert not get_user_model().objects.filter(email='weak@example.com').exists()
 
+    def test_register_rejects_password_similar_to_email(self, api):
+        response = _register(api, 'janedoe.signup@x.test',
+                             password='janedoe.signup1')
+
+        assert response.status_code == 400
+        assert any('too similar' in msg
+                   for msg in response.data['errors']['password'])
+        assert not get_user_model().objects.filter(
+            email='janedoe.signup@x.test').exists()
+
+    def test_register_rejects_password_similar_to_name(self, api):
+        response = _register(api, 'nameclash@example.com',
+                             password='Adalovelace1', full_name='Ada Lovelace')
+
+        assert response.status_code == 400
+        assert any('too similar' in msg
+                   for msg in response.data['errors']['password'])
+
+    @pytest.mark.parametrize('password', ['abcdefgh', '12345678'])
+    def test_register_requires_a_letter_and_a_digit(self, api, password):
+        response = _register(api, 'letterdigit@example.com', password=password)
+
+        assert response.status_code == 400
+        assert ('Password must contain at least one letter and one number.'
+                in response.data['errors']['password'])
+
+    @pytest.mark.parametrize('full_name', ['', '   ', 'A', 123])
+    def test_register_rejects_blank_short_or_non_string_name(self, api, full_name):
+        response = _register(api, 'badname@example.com', full_name=full_name)
+
+        assert response.status_code == 400
+        assert 'full_name' in response.data['errors']
+        assert not get_user_model().objects.filter(email='badname@example.com').exists()
+
+    def test_register_trims_the_full_name(self, api):
+        response = _register(api, 'trimmed@example.com', full_name='  Jane Doe  ')
+
+        assert response.status_code == 201
+        assert response.data['user']['full_name'] == 'Jane Doe'
+
 
 # ---------------------------------------------------------------------------
 # Login
@@ -388,6 +428,59 @@ class TestPasswordReset:
         assert old_refresh_attempt.status_code == 401
         assert old_refresh_attempt.data['code'] == 'token_not_valid'
 
+    def test_confirm_rejects_password_similar_to_the_users_email(
+            self, api, user_factory, settings):
+        settings.DEBUG = True
+        user_factory(email='resetjane.doe@example.com',
+                     password=DEFAULT_TEST_PASSWORD)
+        requested = api.post('/api/password-reset',
+                             {'email': 'resetjane.doe@example.com'},
+                             format='json')
+
+        response = api.post('/api/password-reset/confirm', {
+            'token': requested.data['debug_token'],
+            'password': 'resetjane.doe1',
+        }, format='json')
+
+        assert response.status_code == 400
+        assert any('too similar' in msg
+                   for msg in response.data['errors']['password'])
+
+    def test_confirm_rejects_password_without_a_letter_and_digit(
+            self, api, user_factory, settings):
+        settings.DEBUG = True
+        user_factory(email='letterconfirm@example.com',
+                     password=DEFAULT_TEST_PASSWORD)
+        requested = api.post('/api/password-reset',
+                             {'email': 'letterconfirm@example.com'},
+                             format='json')
+
+        response = api.post('/api/password-reset/confirm', {
+            'token': requested.data['debug_token'], 'password': 'abcdefgh',
+        }, format='json')
+
+        assert response.status_code == 400
+        assert ('Password must contain at least one letter and one number.'
+                in response.data['errors']['password'])
+
+    def test_rejected_similar_password_does_not_burn_the_token(
+            self, api, user_factory, settings):
+        settings.DEBUG = True
+        user_factory(email='keeptoken@example.com', password=DEFAULT_TEST_PASSWORD)
+        requested = api.post('/api/password-reset',
+                             {'email': 'keeptoken@example.com'}, format='json')
+        token = requested.data['debug_token']
+
+        rejected = api.post('/api/password-reset/confirm', {
+            'token': token, 'password': 'keeptoken1',
+        }, format='json')
+        assert rejected.status_code == 400
+
+        accepted = api.post('/api/password-reset/confirm', {
+            'token': token, 'password': 'Fresh@Passw0rd',
+        }, format='json')
+        assert accepted.status_code == 200
+
     def test_reused_token_fails(self, api, user_factory, settings):
         settings.DEBUG = True
         user_factory(email='liam@example.com', password=DEFAULT_TEST_PASSWORD)
@@ -622,6 +715,28 @@ class TestMeProfile:
         assert auth_client.user.full_name == 'New Name'
         assert auth_client.user.role == 'user'
         assert auth_client.user.email == original_email
+
+    @pytest.mark.parametrize('full_name', ['', '   ', 'A', 123])
+    def test_patch_rejects_blank_short_or_non_string_full_name(self, auth_client,
+                                                               full_name):
+        before = auth_client.user.full_name
+
+        response = auth_client.patch('/api/me', {'full_name': full_name},
+                                     format='json')
+
+        assert response.status_code == 400
+        assert 'full_name' in response.data['errors']
+        auth_client.user.refresh_from_db()
+        assert auth_client.user.full_name == before
+
+    def test_patch_trims_full_name(self, auth_client):
+        response = auth_client.patch('/api/me', {'full_name': ' Jane Doe '},
+                                     format='json')
+
+        assert response.status_code == 200
+        assert response.data['full_name'] == 'Jane Doe'
+        auth_client.user.refresh_from_db()
+        assert auth_client.user.full_name == 'Jane Doe'
 
 
 # ---------------------------------------------------------------------------

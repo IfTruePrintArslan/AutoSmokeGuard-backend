@@ -234,8 +234,13 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     @property
     def is_admin(self):
-        """True for administrators, by either the role column or staff flag."""
-        return self.role == ROLE_ADMIN or self.is_staff
+        """
+        The single app-level administrator rule: ``role == 'admin'``.
+
+        ``is_staff`` only grants access to the Django ``/admin/`` site and
+        deliberately confers no API privileges.
+        """
+        return self.role == ROLE_ADMIN
 
     def get_full_name(self):
         """Django admin hook — fall back to the e-mail when no name is set."""
