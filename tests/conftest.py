@@ -160,12 +160,22 @@ def settings_row(db):
 # Sample media
 # ---------------------------------------------------------------------------
 
-def make_jpeg_bytes(width=32, height=24, colour=(120, 120, 120)):
-    """A genuine, decodable JPEG — encoded by Pillow, not hand-faked."""
+def make_jpeg_bytes(width=32, height=24, colour=(120, 120, 120), orientation=None):
+    """
+    A genuine, decodable JPEG — encoded by Pillow, not hand-faked.
+
+    ``orientation`` (EXIF tag 0x0112, 1-8) is embedded when given; ``None``
+    writes no EXIF block at all.
+    """
     from PIL import Image
 
     buffer = io.BytesIO()
-    Image.new('RGB', (width, height), colour).save(buffer, format='JPEG')
+    save_kwargs = {}
+    if orientation is not None:
+        exif = Image.Exif()
+        exif[0x0112] = orientation
+        save_kwargs['exif'] = exif
+    Image.new('RGB', (width, height), colour).save(buffer, format='JPEG', **save_kwargs)
     return buffer.getvalue()
 
 

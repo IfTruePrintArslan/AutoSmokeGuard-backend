@@ -128,9 +128,40 @@ def _map_validation_error(err_code, err_message, meta, settings_row):
 # ---------------------------------------------------------------------------
 
 
+#: EXIF Orientation values (tag 0x0112) whose displayed frame is the stored
+#: frame turned on its side: 5-8 transpose the axes, 1-4 do not.
+_AXIS_SWAPPING_ORIENTATIONS = frozenset({5, 6, 7, 8})
+_EXIF_ORIENTATION_TAG = 0x0112
+
+
+def _displayed_size(img):
+    """
+    Return the ``(width, height)`` a viewer shows for ``img``.
+
+    A camera that stores a sideways frame records the rotation in EXIF
+    Orientation rather than rotating the pixels.  The ML pipeline decodes with
+    OpenCV ``IMREAD_COLOR``, which applies that rotation, so detections and
+    previews are in the displayed frame; the reported size has to match it.
+    Only the EXIF block is read here, never the pixels, so this stays a
+    header-cost operation.
+    """
+    width, height = img.size
+    try:
+        orientation = img.getexif().get(_EXIF_ORIENTATION_TAG, 1)
+    except Exception:  # noqa: BLE001 - a malformed EXIF block must not reject the file
+        orientation = 1
+    if orientation in _AXIS_SWAPPING_ORIENTATIONS:
+        return height, width
+    return width, height
+
+
 def probe_image(path):
     """
     Decode the image at ``path`` and return ``(width, height)``.
+
+    The returned size is the *displayed* size: an EXIF Orientation that turns
+    the frame sideways swaps the two dimensions (see :func:`_displayed_size`).
+    The geometry guards run on that same size.
 
     Three gates, cheapest first:
 
@@ -165,7 +196,7 @@ def probe_image(path):
     # -- 1. Header only: reject an oversized canvas before decoding it -------
     try:
         with Image.open(path) as header:
-            width, height = header.size
+            width, height = _displayed_size(header)
     except Image.DecompressionBombError as exc:
         # Pillow refused the geometry outright (declared pixels > 2x limit).
         raise UploadError(
@@ -199,7 +230,7 @@ def probe_image(path):
     # -- 3. Geometry from a fresh handle -------------------------------------
     try:
         with Image.open(path) as reopened:
-            width, height = reopened.size
+            width, height = _displayed_size(reopened)
     except decode_errors as exc:
         raise UploadError(
             'corrupt_file',
@@ -360,6 +391,38 @@ def _delete_media_hard(media):
     except Exception:  # pragma: no cover - best-effort cleanup
         logger.warning('Could not remove file for rejected upload %s', media.media_id)
     media.delete()
+
+
+def _check_stored_duration(media, settings_row):
+    """
+    Re-apply the *current* video length ceiling to a de-duplicated row.
+
+    A dedup hit is not re-probed, so the length the original upload recorded
+    is the only measurement available.  If the admin has since lowered
+    ``max_video_seconds``, the same bytes must be refused exactly as a fresh
+    upload would be (B-L2-6).  A row with no recorded duration (no usable
+    frame rate, or OpenCV unavailable when it was stored) cannot be measured
+    without re-probing, so it is not re-checked here.
+    """
+    max_seconds = settings_row.max_video_seconds
+    if (
+        media.media_type != MEDIA_TYPE_VIDEO
+        or max_seconds is None
+        or media.duration_seconds is None
+    ):
+        return
+    if media.duration_seconds > max_seconds:
+        logger.warning(
+            'upload rejected by current limit (dedup) user=%s media_id=%s '
+            'duration=%s limit=%s',
+            media.user_id, media.media_id,
+            media.duration_seconds, max_seconds,
+        )
+        raise UploadError(
+            'video_too_long',
+            f'The video is {media.duration_seconds:.1f}s long; the limit is '
+            f'{max_seconds}s.',
+        )
 
 
 def _file_exists_on_disk(field_file):
@@ -570,6 +633,10 @@ def store_upload(user, django_file, settings_row):
         .first()
     )
     if existing is not None and _file_exists_on_disk(existing.file):
+        # Format and size were already checked by validate_upload above, which
+        # runs for duplicates too.  Duration is only known from the stored row,
+        # so it is re-checked against the current ceiling here.
+        _check_stored_duration(existing, settings_row)
         logger.info(
             'upload deduplicated user=%s filename=%s size=%s format=%s '
             'media_id=%s',
