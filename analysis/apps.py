@@ -47,6 +47,7 @@ class AnalysisConfig(AppConfig):
         """Start the worker's boot thread when this process serves traffic."""
         # Imported here, not at module scope: ``apps.py`` is imported during
         # app-registry population, before models are loadable.
+        from . import signals  # noqa: F401 - registers delete cleanup
         from . import worker
 
         try:
