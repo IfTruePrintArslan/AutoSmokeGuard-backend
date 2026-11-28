@@ -15,16 +15,19 @@ Test prefix  Defect                                                   Report §
 ``defect4``  malformed ``<uuid:...>`` -> HTML 404, not the envelope   §B
 ``defect5``  ``fps <= 0`` skips the ``max_video_seconds`` cap         §C
 ``defect6``  gunicorn boot sweep destroys a sibling's live analysis   review
+``requeue``  restart fails ``queued`` jobs that had never started     live bench
 ===========  =======================================================  ===========
 """
 import errno
 import json
+import logging
 import math
 import os
 import socket
 import stat
 import subprocess
 import sys
+import types
 import uuid
 from datetime import timedelta
 
@@ -39,6 +42,7 @@ from django.utils import timezone
 
 from analysis import worker
 from analysis.models import (
+    REPORT_SKIPPED,
     STATUS_DONE,
     STATUS_FAILED,
     STATUS_QUEUED,
@@ -768,7 +772,8 @@ def test_defect6_boot_sweep_leaves_a_live_sibling_workers_job_alone(
         settings_snapshot=snapshot_owned_by(owner_stamp(pid=os.getpid())),
     )
 
-    assert worker.recover_interrupted_jobs() == 0
+    assert worker.recover_interrupted_jobs() == worker.RecoverySweep(
+        failed=0, adopted=(), left_alone=1)
 
     live_sibling.refresh_from_db()
     assert live_sibling.status == STATUS_RUNNING
@@ -786,31 +791,39 @@ def test_defect6_boot_sweep_fails_a_job_whose_owner_is_gone(auth_client,
         settings_snapshot=snapshot_owned_by(owner_stamp(pid=a_dead_pid())),
     )
 
-    assert worker.recover_interrupted_jobs() == 1
+    sweep = worker.recover_interrupted_jobs()
 
+    # A *running* row is failed, never resumed: it was cut off part-way.
+    assert sweep.failed == 1
+    assert sweep.adopted == ()
     dead.refresh_from_db()
     assert dead.status == STATUS_FAILED
     assert dead.error_message == worker.INTERRUPTED_MESSAGE
     assert dead.end_time is not None
+    assert dead.report_status == REPORT_SKIPPED
 
 
 @pytest.mark.django_db
-def test_defect6_boot_sweep_fails_an_unowned_job(auth_client, sample_files):
+def test_defect6_boot_sweep_fails_an_unowned_running_job(auth_client,
+                                                        sample_files):
     """
     No stamp means no process ever took responsibility.
 
     Both transitions into a non-terminal status write the owner in the *same*
-    statement as the status, so a live row can never look like this.
+    statement as the status, so a live row can never look like this.  (An
+    unowned *queued* row is resumed instead — see the ``requeue`` tests.)
     """
     user = auth_client.user
     media = make_media(user, sample_files)
-    orphan = make_analysis(user, media, status=STATUS_QUEUED,
+    orphan = make_analysis(user, media, status=STATUS_RUNNING,
                            settings_snapshot=snapshot_owned_by(None))
 
-    assert worker.recover_interrupted_jobs() == 1
+    sweep = worker.recover_interrupted_jobs()
 
+    assert (sweep.failed, sweep.adopted) == (1, ())
     orphan.refresh_from_db()
     assert orphan.status == STATUS_FAILED
+    assert orphan.error_message == worker.INTERRUPTED_MESSAGE
 
 
 @pytest.mark.django_db
@@ -831,13 +844,13 @@ def test_defect6_boot_sweep_leaves_another_hosts_job_alone_until_it_is_stale(
         start_time=timezone.now(),
         settings_snapshot=snapshot_owned_by(owner_stamp(host='other-box')),
     )
-    assert worker.recover_interrupted_jobs() == 0
+    assert worker.recover_interrupted_jobs().left_alone == 1
     fresh.refresh_from_db()
     assert fresh.status == STATUS_RUNNING
 
     AnalysisResult.objects.filter(pk=fresh.pk).update(
         start_time=timezone.now() - timedelta(hours=2))
-    assert worker.recover_interrupted_jobs() == 1
+    assert worker.recover_interrupted_jobs().failed == 1
     fresh.refresh_from_db()
     assert fresh.status == STATUS_FAILED
 
@@ -991,6 +1004,358 @@ def test_defect6_process_identity_is_stable_and_scoped():
         snapshot_owned_by(owner_stamp())) is False
     assert worker.is_owned_by_this_process({}) is False
     assert worker.owner_of(worker.snapshot_without_owner(snapshot)) is None
+
+
+# ===========================================================================
+# REQUEUE — a job that never started is resumed after a restart, not failed
+# ===========================================================================
+#
+# Observed live (SIGTERM and SIGKILL against a bench backend): every
+# ``queued`` row whose owner had died was failed with "interrupted by server
+# restart", although it had never started.  These pin the replacement: such a
+# row is adopted by the booting process with a compare-and-swap and put back
+# on that process's queue, while ``running`` rows are still failed.
+
+@pytest.fixture
+def submissions(monkeypatch):
+    """
+    Record what reaches this process's pool instead of running it.
+
+    Replaces :meth:`worker.JobQueue._submit` — the tail ``enqueue`` and the
+    re-queue path share — so a test can assert *what* was submitted, how
+    often and in what order, with no pipeline and no thread.
+    """
+    submitted = []
+
+    def record(analysis_id):
+        submitted.append(str(analysis_id))
+        return True
+
+    monkeypatch.setattr(worker.job_queue, '_submit', record)
+    return submitted
+
+
+def queued_row(user, media, owner, **overrides):
+    """A ``queued`` row as ``enqueue`` leaves it, stamped by ``owner``."""
+    fields = {
+        'status': STATUS_QUEUED,
+        'progress': 0,
+        'stage': 'queued',
+        'start_time': None,
+        'settings_snapshot': snapshot_owned_by(owner),
+    }
+    fields.update(overrides)
+    return make_analysis(user, media, **fields)
+
+
+def swept_row(analysis):
+    """``analysis`` as the recovery sweep's ``SELECT`` sees it."""
+    return AnalysisResult.objects.filter(pk=analysis.pk).values(
+        'analysis_id', 'status', 'settings_snapshot', 'start_time',
+        'created_at',
+    ).get()
+
+
+@pytest.mark.django_db
+def test_requeue_adopts_a_queued_job_whose_owner_is_gone(
+        auth_client, sample_files, submissions, caplog):
+    """The reported bug: a job that never started must not be failed."""
+    user = auth_client.user
+    dead_pid = a_dead_pid()
+    analysis = queued_row(user, make_media(user, sample_files),
+                          owner_stamp(pid=dead_pid))
+
+    with caplog.at_level(logging.INFO, logger='asg.worker'):
+        sweep = worker.recover_interrupted_jobs()
+
+    assert sweep == worker.RecoverySweep(
+        failed=0, adopted=(str(analysis.pk),), left_alone=0)
+
+    analysis.refresh_from_db()
+    assert analysis.status == STATUS_QUEUED
+    assert (analysis.progress, analysis.stage) == (0, 'queued')
+    assert analysis.error_message == ''
+    assert analysis.end_time is None
+    owner = worker.owner_of(analysis.settings_snapshot)
+    assert owner['host'] == socket.gethostname()
+    assert owner['pid'] == os.getpid()
+    assert owner['boot'] == worker._boot_id()
+    # The configuration the run was frozen with survives the re-stamp.
+    assert analysis.settings_snapshot['confidence_threshold'] == 0.35
+
+    # The sweep only adopts; going back on the queue is a separate step
+    # (after warm-up, in _bootstrap) ...
+    assert submissions == []
+    # ... which submits each adopted job exactly once.
+    assert worker.requeue_adopted_jobs(sweep.adopted) == 1
+    assert submissions == [str(analysis.pk)]
+
+    messages = [record.getMessage() for record in caplog.records]
+    prefix = f'Recovery sweep re-queued analysis {analysis.pk}: '
+    requeued = [message for message in messages if message.startswith(prefix)]
+    assert len(requeued) == 1, messages
+    if ON_POSIX:
+        assert requeued[0] == (
+            f'{prefix}its owning process (pid {dead_pid}) is gone')
+    else:
+        # Liveness cannot be probed off POSIX (``process_is_alive`` must not
+        # call ``os.kill`` on Windows), so the verdict says that instead —
+        # but it is still this row, adopted for that pid.
+        assert f'pid {dead_pid}' in requeued[0]
+    assert any(record.levelno == logging.WARNING
+               and record.getMessage().startswith(
+                   'Re-queued 1 interrupted analysis job(s)')
+               for record in caplog.records)
+    assert not any('as failed' in message for message in messages)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('snapshot', [
+    {'confidence_threshold': 0.35},
+    {'confidence_threshold': 0.35, RUNTIME_KEY: {}},
+    {'confidence_threshold': 0.35, RUNTIME_KEY: {'owner': None}},
+], ids=['no-runtime', 'empty-runtime', 'null-owner'])
+def test_requeue_adopts_an_unowned_queued_job(auth_client, sample_files,
+                                              submissions, snapshot):
+    """
+    "No process ever claimed it" is still a job that never started.
+
+    Rows from before ownership stamps existed, or created outside
+    ``enqueue``, carry no stamp.  The compare-and-swap for them is "still
+    queued and *still* unstamped", in every shape :func:`worker.owner_of`
+    reads as unowned.
+    """
+    user = auth_client.user
+    # make_analysis's defaults are a half-filled row (progress 10, stage
+    # 'detecting'); adoption normalises it to exactly what enqueue writes.
+    orphan = make_analysis(user, make_media(user, sample_files),
+                           status=STATUS_QUEUED, settings_snapshot=snapshot)
+
+    sweep = worker.recover_interrupted_jobs()
+
+    assert sweep == worker.RecoverySweep(
+        failed=0, adopted=(str(orphan.pk),), left_alone=0)
+    orphan.refresh_from_db()
+    assert orphan.status == STATUS_QUEUED
+    assert (orphan.progress, orphan.stage, orphan.error_message) == (
+        0, 'queued', '')
+    assert worker.is_owned_by_this_process(orphan.settings_snapshot)
+
+    assert worker.requeue_adopted_jobs(sweep.adopted) == 1
+    assert submissions == [str(orphan.pk)]
+
+
+@pytest.mark.django_db
+def test_requeue_leaves_a_live_siblings_queued_job_alone(
+        auth_client, sample_files, submissions):
+    """A queued row in a live sibling's pool is that sibling's to run."""
+    user = auth_client.user
+    sibling = owner_stamp(pid=os.getpid())      # alive, different boot id
+    analysis = queued_row(user, make_media(user, sample_files), sibling)
+
+    sweep = worker.recover_interrupted_jobs()
+
+    assert sweep == worker.RecoverySweep(failed=0, adopted=(), left_alone=1)
+    analysis.refresh_from_db()
+    assert analysis.status == STATUS_QUEUED
+    assert worker.owner_of(analysis.settings_snapshot) == sibling
+    assert worker.requeue_adopted_jobs(sweep.adopted) == 0
+    assert submissions == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('stamped', [True, False],
+                         ids=['dead-owner', 'unowned'])
+def test_requeue_two_booting_processes_cannot_both_adopt_one_job(
+        auth_client, sample_files, monkeypatch, stamped):
+    """
+    Two gunicorn workers booting together both select the same orphan;
+    exactly one of them may take it.
+
+    Simulated deterministically: both "processes" hold the row as their
+    sweep saw it — dead (or missing) stamp included — and run the
+    compare-and-swap one after the other, the second under a different boot
+    id, as a sibling process would.
+    """
+    user = auth_client.user
+    owner = owner_stamp(pid=a_dead_pid()) if stamped else None
+    analysis = queued_row(user, make_media(user, sample_files), owner)
+    seen_by_both = swept_row(analysis)
+
+    assert worker._adopt_orphaned_job(seen_by_both) is True
+    winner = worker.owner_of(
+        AnalysisResult.objects.get(pk=analysis.pk).settings_snapshot)
+    assert winner['boot'] == worker._boot_id()
+
+    monkeypatch.setattr(worker, '_boot_id', lambda: 'b' * 32)
+    assert worker._adopt_orphaned_job(seen_by_both) is False
+
+    analysis.refresh_from_db()
+    assert analysis.status == STATUS_QUEUED
+    # The loser wrote nothing: the winner's stamp is intact.
+    assert worker.owner_of(analysis.settings_snapshot) == winner
+
+
+@pytest.mark.django_db
+def test_requeue_adoption_refuses_a_row_claimed_since_the_sweep_looked(
+        auth_client, sample_files):
+    """
+    The other-host rule can presume a live owner dead.  If that owner claims
+    the job between the sweep's SELECT and its swap, the swap must miss.
+    """
+    user = auth_client.user
+    analysis = queued_row(user, make_media(user, sample_files),
+                          owner_stamp(host='other-box'))
+    seen = swept_row(analysis)
+    AnalysisResult.objects.filter(pk=analysis.pk).update(
+        status=STATUS_RUNNING, stage='starting', start_time=timezone.now())
+
+    assert worker._adopt_orphaned_job(seen) is False
+
+    analysis.refresh_from_db()
+    assert analysis.status == STATUS_RUNNING
+    assert worker.owner_of(analysis.settings_snapshot)['host'] == 'other-box'
+
+
+@pytest.mark.django_db
+def test_requeue_preserves_the_original_submission_order(
+        auth_client, sample_files, submissions):
+    """Adopted jobs go back on the queue oldest first."""
+    user = auth_client.user
+    dead = owner_stamp(pid=a_dead_pid())
+    rows = [queued_row(user, make_media(user, sample_files), dead)
+            for _ in range(3)]
+    # Insertion order deliberately disagrees with submission order.
+    now = timezone.now()
+    for row, minutes_ago in zip(rows, (1, 3, 2)):
+        AnalysisResult.objects.filter(pk=row.pk).update(
+            created_at=now - timedelta(minutes=minutes_ago))
+    oldest_first = [str(rows[1].pk), str(rows[2].pk), str(rows[0].pk)]
+
+    sweep = worker.recover_interrupted_jobs()
+
+    assert list(sweep.adopted) == oldest_first
+    assert worker.requeue_adopted_jobs(sweep.adopted) == 3
+    assert submissions == oldest_first
+
+
+@pytest.mark.django_db
+def test_requeue_sweep_fails_running_resumes_queued_and_spares_the_living(
+        auth_client, sample_files, submissions, caplog):
+    """One sweep, all three outcomes, and both summary lines."""
+    user = auth_client.user
+    dead = owner_stamp(pid=a_dead_pid())
+    running = make_analysis(user, make_media(user, sample_files),
+                            status=STATUS_RUNNING,
+                            settings_snapshot=snapshot_owned_by(dead))
+    queued = queued_row(user, make_media(user, sample_files), dead)
+    live = queued_row(user, make_media(user, sample_files),
+                      owner_stamp(pid=os.getpid()))
+
+    with caplog.at_level(logging.INFO, logger='asg.worker'):
+        sweep = worker.recover_interrupted_jobs()
+
+    assert sweep == worker.RecoverySweep(
+        failed=1, adopted=(str(queued.pk),), left_alone=1)
+    for row in (running, queued, live):
+        row.refresh_from_db()
+    assert running.status == STATUS_FAILED
+    assert running.error_message == worker.INTERRUPTED_MESSAGE
+    assert queued.status == STATUS_QUEUED
+    assert worker.is_owned_by_this_process(queued.settings_snapshot)
+    assert live.status == STATUS_QUEUED
+    assert not worker.is_owned_by_this_process(live.settings_snapshot)
+
+    warnings = [record.getMessage() for record in caplog.records
+                if record.levelno == logging.WARNING]
+    assert 'Marked 1 interrupted analysis job(s) as failed' in warnings
+    assert any(message.startswith('Re-queued 1 interrupted analysis job(s)')
+               for message in warnings)
+
+
+@pytest.mark.django_db
+def test_requeue_another_hosts_queued_job_is_adopted_only_once_stale(
+        auth_client, sample_files, settings):
+    """Same age rule as for running rows — but the outcome is a resume."""
+    settings.ASG = {**settings.ASG, 'STALE_JOB_SECONDS': 3600}
+    user = auth_client.user
+    analysis = queued_row(user, make_media(user, sample_files),
+                          owner_stamp(host='other-box'))
+
+    assert worker.recover_interrupted_jobs().left_alone == 1
+    analysis.refresh_from_db()
+    assert worker.owner_of(analysis.settings_snapshot)['host'] == 'other-box'
+
+    AnalysisResult.objects.filter(pk=analysis.pk).update(
+        created_at=timezone.now() - timedelta(hours=2))
+    sweep = worker.recover_interrupted_jobs()
+
+    assert (sweep.failed, sweep.adopted) == (0, (str(analysis.pk),))
+    analysis.refresh_from_db()
+    assert analysis.status == STATUS_QUEUED
+    assert worker.is_owned_by_this_process(analysis.settings_snapshot)
+
+
+@pytest.mark.django_db
+def test_requeue_a_job_a_closing_queue_refuses_stays_queued_and_owned(
+        auth_client, sample_files, settings, monkeypatch):
+    """
+    Through the real ``_submit``: a pool that is shutting down declines the
+    job, and the row is left for the next boot to adopt again.
+    """
+    settings.ASG = {**settings.ASG, 'WORKER_ENABLED': True}
+    closing = worker.JobQueue()
+    closing.shutdown()              # closed; never built an executor
+    monkeypatch.setattr(worker, 'job_queue', closing)
+    user = auth_client.user
+    analysis = queued_row(user, make_media(user, sample_files),
+                          owner_stamp(pid=a_dead_pid()))
+
+    sweep = worker.recover_interrupted_jobs()
+
+    assert worker.requeue_adopted_jobs(sweep.adopted) == 0
+    analysis.refresh_from_db()
+    assert analysis.status == STATUS_QUEUED
+    assert worker.is_owned_by_this_process(analysis.settings_snapshot)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('warmup_fails', [False, True],
+                         ids=['warm', 'warmup-failed'])
+def test_requeue_bootstrap_adopts_then_warms_up_then_submits(
+        auth_client, sample_files, monkeypatch, warmup_fails):
+    """
+    Boot order is sweep -> warm-up -> resubmit, and the resubmit happens
+    even when warm-up fails (the job then fails cleanly, like a fresh one).
+    """
+    user = auth_client.user
+    analysis = queued_row(user, make_media(user, sample_files),
+                          owner_stamp(pid=a_dead_pid()))
+    events = []
+
+    def warmup():
+        # The sweep has already run: the row is stamped as ours ...
+        row = AnalysisResult.objects.get(pk=analysis.pk)
+        events.append(('warmup', row.status,
+                       worker.is_owned_by_this_process(row.settings_snapshot)))
+        if warmup_fails:
+            raise RuntimeError('no ML extras on this machine')
+        return {'device': 'cpu'}
+
+    def submit(analysis_id):
+        events.append(('submit', str(analysis_id)))
+        return True
+
+    fake_mlcore = types.ModuleType('mlcore')
+    fake_mlcore.warmup = warmup
+    monkeypatch.setitem(sys.modules, 'mlcore', fake_mlcore)
+    monkeypatch.setattr(worker.job_queue, '_submit', submit)
+
+    worker._bootstrap()
+
+    # ... but nothing reached the pool until warm-up had finished.
+    assert events == [('warmup', STATUS_QUEUED, True),
+                      ('submit', str(analysis.pk))]
 
 
 # ===========================================================================

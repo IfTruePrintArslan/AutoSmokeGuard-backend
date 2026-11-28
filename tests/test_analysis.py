@@ -1210,8 +1210,13 @@ def test_progress_cannot_resurrect_a_failed_run(auth_client, media):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.django_db
-def test_restart_recovery_fails_orphaned_jobs(auth_client, media_factory):
-    """Rows with no thread behind them are resolved, not left spinning."""
+def test_restart_recovery_fails_running_and_resumes_queued_jobs(
+        auth_client, media_factory, fake_mlcore):
+    """
+    Rows with no thread behind them are resolved, not left spinning — a
+    ``running`` one by failing it, a ``queued`` one (which never started) by
+    running it after all.
+    """
     user = auth_client.user
     running = make_analysis(user, media_factory(user), status=STATUS_RUNNING,
                             end_time=None)
@@ -1219,22 +1224,34 @@ def test_restart_recovery_fails_orphaned_jobs(auth_client, media_factory):
                            end_time=None)
     finished = make_analysis(user, media_factory(user), status=STATUS_DONE)
 
-    assert worker.recover_interrupted_jobs() == 2
+    sweep = worker.recover_interrupted_jobs()
 
+    assert sweep.failed == 1
+    assert sweep.adopted == (str(queued.analysis_id),)
     running.refresh_from_db()
     queued.refresh_from_db()
     finished.refresh_from_db()
     assert running.status == STATUS_FAILED
     assert running.error_message == worker.INTERRUPTED_MESSAGE
     assert running.end_time is not None
-    assert queued.status == STATUS_FAILED
+    assert queued.status == STATUS_QUEUED
+    assert worker.is_owned_by_this_process(queued.settings_snapshot)
     assert finished.status == STATUS_DONE
+    assert fake_mlcore.pipeline.calls == []
 
     # A run that was interrupted is never getting a PDF: the report endpoint
     # refuses anything that is not 'done'. Leaving report_status on its
     # 'pending' default would have the row promising one forever.
     assert running.report_status == REPORT_SKIPPED
-    assert queued.report_status == REPORT_SKIPPED
+
+    # Back on the queue (inline here), through the ordinary claim/run path.
+    assert worker.requeue_adopted_jobs(sweep.adopted) == 1
+    queued.refresh_from_db()
+    assert queued.status == STATUS_DONE, queued.error_message
+    assert queued.total_vehicles == 2
+    assert queued.report_status == REPORT_SKIPPED     # no auto-PDF asked for
+    assert worker.owner_of(queued.settings_snapshot) is None
+    assert len(fake_mlcore.pipeline.calls) == 1
 
 
 def test_bootstrap_is_suppressed_under_pytest():

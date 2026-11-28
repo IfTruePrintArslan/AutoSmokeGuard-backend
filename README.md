@@ -209,13 +209,19 @@ with another job's inference.
 **Restart recovery.** An in-process queue cannot survive a process restart —
 anything left `running` has no thread behind it, anything left `queued` has
 no submission behind it. `recover_interrupted_jobs()` runs on a daemon thread
-at boot (`start_bootstrap` → `_bootstrap`) and fails both categories
-immediately with `error_message = "interrupted by server restart"` rather
-than leaving a progress bar spinning forever. This assumes a single serving
-process; a multi-process deployment would need the sweep scoped by a
-process/heartbeat column, which is again the point at which the Celery seam
-is the right answer. Bootstrap is skipped under pytest, for non-serving
-management commands (migrate, spectacular, etc. — see
+at boot (`start_bootstrap` → `_bootstrap`) and resolves the two differently.
+A `running` job was cut off part-way, so it is failed with
+`error_message = "interrupted by server restart"` and the UI offers "Run
+again". A `queued` job never started (progress 0, nothing written), so it is
+*resumed*: the booting process adopts it, re-stamps it as its own, and puts it
+back on its queue after the ML warm-up, oldest first. Every non-terminal row
+carries a `(host, pid, boot)` ownership stamp written in the same statement
+as its status, and the sweep only touches rows whose owner is provably gone,
+so under `gunicorn --workers 2` one worker's restart never disturbs the
+other's jobs. Adoption is a compare-and-swap (`UPDATE ... WHERE status =
+'queued' AND <owner is still the dead one I saw>`), so two workers booting
+together can never both take the same job. Bootstrap is skipped under
+pytest, for non-serving management commands (migrate, spectacular, etc. — see
 `NON_SERVING_COMMANDS`), and in the `runserver` autoreloader's parent
 process, so torch is never loaded twice or raced against a cold migration.
 
