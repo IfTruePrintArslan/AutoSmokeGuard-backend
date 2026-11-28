@@ -260,8 +260,17 @@ def _finite(value):
 
 def probe_video(path, max_seconds):
     """
+    ``(width, height, duration_seconds)`` of the video at ``path``.
+
+    Thin wrapper over :func:`probe_video_details`, kept for its 3-tuple shape.
+    """
+    return probe_video_details(path, max_seconds)[:3]
+
+
+def probe_video_details(path, max_seconds):
+    """
     Decode the video at ``path`` with OpenCV and return
-    ``(width, height, duration_seconds)``.
+    ``(width, height, duration_seconds, fps, frame_count)``.
 
     ``cv2`` is imported lazily so the app still imports — and images still
     upload — on a deployment that somehow lacks OpenCV; in that case metadata
@@ -308,7 +317,7 @@ def probe_video(path, max_seconds):
             'OpenCV is not available; skipping video probe for %s '
             '(metadata will be unknown).', path,
         )
-        return None, None, None
+        return None, None, None, None, None
 
     capture = cv2.VideoCapture(str(path))
     try:
@@ -364,7 +373,11 @@ def probe_video(path, max_seconds):
                     f'{FALLBACK_VIDEO_FPS:.0f} fps.',
                 )
 
-    return width, height, duration
+    return (
+        width, height, duration,
+        round(fps, 4) if fps > 0 else None,
+        int(frame_count),
+    )
 
 
 def _probe_and_apply(media, settings_row):
@@ -376,11 +389,17 @@ def _probe_and_apply(media, settings_row):
         media.save(update_fields=['width', 'height'])
         return
 
-    width, height, duration = probe_video(media.file.path, settings_row.max_video_seconds)
+    width, height, duration, fps, frame_count = probe_video_details(
+        media.file.path, settings_row.max_video_seconds,
+    )
     media.width = width
     media.height = height
     media.duration_seconds = duration
-    media.save(update_fields=['width', 'height', 'duration_seconds'])
+    media.fps = fps
+    media.frame_count = frame_count
+    media.save(update_fields=[
+        'width', 'height', 'duration_seconds', 'fps', 'frame_count',
+    ])
 
 
 def _delete_media_hard(media):

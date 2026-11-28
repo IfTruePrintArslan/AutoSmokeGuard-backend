@@ -56,6 +56,7 @@ class UploadedMediaSerializer(serializers.ModelSerializer):
         fields = (
             'media_id', 'filename', 'format', 'media_type', 'size_bytes',
             'upload_timestamp', 'width', 'height', 'duration_seconds',
+            'fps', 'frame_count',
             'url', 'latest_analysis',
         )
         read_only_fields = fields

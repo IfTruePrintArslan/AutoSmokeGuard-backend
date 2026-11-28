@@ -506,6 +506,7 @@ def analyze_media(
                     "confidence": smoke["confidence"],
                     "area_ratio": smoke["area_ratio"],
                     "opacity": smoke["opacity"],
+                    "mask_box": None,
                 }
                 smoke_regions.append(record["smoke"])
             _write_vehicle_artifacts(record, vehicle, working, out_root, len(all_vehicles), budget)
@@ -796,9 +797,33 @@ def _write_vehicle_artifacts(
             target = out_root / "masks" / f"m{index:05d}_f{frame_index:06d}.png"
             save_frame(mask_u8, target)
             smoke["mask_path"] = _relative(target, out_root)
+            smoke["mask_box"] = _mask_box(detection, mask_u8, frame)
             budget.masks += 1
         except (OSError, cv2.error) as exc:
             logger.warning("Could not write smoke mask for frame %s: %s", frame_index, exc)
+
+
+def _mask_box(detection: Mapping[str, Any], mask_u8: np.ndarray, frame: np.ndarray) -> dict[str, int] | None:
+    """Where the saved mask PNG sits on the frame it was segmented from.
+
+    The mask is a crop of the exhaust ROI, so on its own it cannot be placed.
+    Returns ``{x, y, width, height, frame_width, frame_height}`` in source-frame
+    pixels (width/height are the PNG's own size), or ``None`` if the ROI is unknown.
+    """
+    roi = (detection.get("smoke") or {}).get("roi")
+    if not roi:
+        return None
+    try:
+        return {
+            "x": int(roi["x"]),
+            "y": int(roi["y"]),
+            "width": int(mask_u8.shape[1]),
+            "height": int(mask_u8.shape[0]),
+            "frame_width": int(frame.shape[1]),
+            "frame_height": int(frame.shape[0]),
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def warmup(config: MLConfig | None = None) -> dict[str, Any]:

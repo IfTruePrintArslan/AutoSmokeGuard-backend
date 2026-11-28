@@ -73,6 +73,8 @@ FAKE_VEHICLES = [
         'crop_path': 'crops/v00000_f000140.jpg',
         'smoke': {
             'mask_path': 'masks/m00000_f000140.png',
+            'mask_box': {'x': 400, 'y': 360, 'width': 220, 'height': 60,
+                         'frame_width': 1280, 'frame_height': 720},
             'intensity': 0.74,
             'severity': 'high',
             'confidence': 0.88,
@@ -1300,7 +1302,10 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
     # possible answer here — and the payload has to say so rather than leave
     # the client to work it out from `report: null` plus a stopwatch.
     assert body['report_status'] == REPORT_SKIPPED
-    assert set(body['media']) == {'media_id', 'filename', 'media_type', 'url'}
+    assert set(body['media']) == {
+        'media_id', 'filename', 'media_type', 'url', 'width', 'height',
+        'duration_seconds', 'fps', 'frame_count',
+    }
     # Every media URL is signed and live (security review ASG-04); the path
     # inside it is what the contract fixes.
     assert signed_media_path(body['media']['url']).startswith('uploads/')
@@ -1327,9 +1332,9 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
     assert truck['bounding_box'] == {'x': 412, 'y': 233, 'w': 180, 'h': 140}
     assert signed_media_path(truck['crop_path']).startswith(
         f'analyses/{job_id}/crops/')
-    assert set(truck['smoke']) == {'smoke_id', 'mask_path', 'intensity',
-                                   'severity', 'confidence', 'area_ratio',
-                                   'opacity'}
+    assert set(truck['smoke']) == {'smoke_id', 'mask_path', 'mask_box',
+                                   'intensity', 'severity', 'confidence',
+                                   'area_ratio', 'opacity'}
     assert signed_media_path(truck['smoke']['mask_path']).startswith(
         f'analyses/{job_id}/masks/')
     assert truck['smoke']['severity'] == 'high'
@@ -1603,7 +1608,10 @@ def test_history_row_matches_the_contract_shape(auth_client, history_rows):
         'total_smoke', 'avg_confidence', 'overall_severity',
         'severity_counts', 'preview_url', 'report',
     }
-    assert set(row['media']) == {'media_id', 'filename', 'media_type', 'url'}
+    assert set(row['media']) == {
+        'media_id', 'filename', 'media_type', 'url', 'width', 'height',
+        'duration_seconds', 'fps', 'frame_count',
+    }
     assert row['report'] is None
 
 

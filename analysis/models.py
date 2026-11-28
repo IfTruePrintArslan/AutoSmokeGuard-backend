@@ -404,6 +404,14 @@ class SmokeRegion(models.Model):
         blank=True,
         help_text='Binary segmentation mask, relative to MEDIA_ROOT.',
     )
+    mask_box = models.JSONField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text='Placement of the mask PNG on its source frame: '
+                  '{"x","y","width","height","frame_width","frame_height"} '
+                  'in pixels. Null for rows saved before this was recorded.',
+    )
     intensity = models.FloatField(help_text='Normalised smoke intensity, 0-1.')
     severity = models.CharField(max_length=10, choices=SEVERITY_CHOICES)
     confidence = models.FloatField(help_text='Segmenter confidence, 0-1.')
