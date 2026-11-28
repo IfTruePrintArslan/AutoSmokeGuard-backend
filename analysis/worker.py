@@ -32,8 +32,10 @@ stamp — ``(host, pid, boot)`` written into
 ``settings_snapshot['_runtime']['owner']`` atomically with the status
 transition that creates the obligation.  See the "Job ownership" block below;
 it is what stops one worker's restart from failing another worker's live
-analysis, and what stops that analysis from later resurrecting the row it was
-told it had lost.
+analysis, what stops that analysis from later resurrecting the row it was
+told it had lost, and what lets a restarted process resume a dead process's
+never-started (``queued``) jobs without two booting processes both adopting
+the same one (:func:`recover_interrupted_jobs`).
 
 Four things this module is careful about
 ----------------------------------------
@@ -73,9 +75,11 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_for_futures
 from datetime import timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from django.conf import settings
 from django.db import OperationalError, connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from common.storage import analysis_artifact_dir, to_media_relative
@@ -357,6 +361,56 @@ def is_owned_by_this_process(snapshot):
     return bool(owner) and owner.get('boot') == _boot_id()
 
 
+#: ORM path to the owner's ``boot`` id inside ``settings_snapshot``.  Compiles
+#: to ``$."_runtime"."owner"."boot"`` on SQLite and ``#> '{_runtime,owner,
+#: boot}'`` on PostgreSQL.
+_OWNER_BOOT_PATH = f'settings_snapshot__{RUNTIME_KEY}__{OWNER_KEY}__boot'
+
+
+def still_stamped_by(owner):
+    """
+    A ``Q`` that matches a row only while it still carries ``owner``'s stamp.
+
+    The compare half of the recovery sweep's compare-and-swap (see
+    :func:`_adopt_orphaned_job`).  It keys on ``boot`` alone because ``boot``
+    is a per-process UUID and therefore already implies the host and pid, and
+    because every transition that takes ownership (``enqueue``, ``_claim``,
+    an adoption) writes a fresh one, so "is the boot id still the one I saw?"
+    is exactly "has nobody taken this row since I looked?".
+
+    ``owner`` may be ``None`` (or carry no ``boot``): the row was never
+    stamped.  The predicate is then "still has no boot id", which a stamp
+    from any live process falsifies just as reliably.  Both "key absent" and
+    "key is JSON null" count as no boot id, because :func:`owner_of` does
+    not distinguish them either.
+    """
+    boot = owner.get('boot') if owner else None
+    if boot is None:
+        key_absent = Q(**{f'{_OWNER_BOOT_PATH}__isnull': True})
+        json_null = Q(**{_OWNER_BOOT_PATH: None})
+        return key_absent | json_null
+    return Q(**{_OWNER_BOOT_PATH: boot})
+
+
+def _queued_row_values(snapshot):
+    """
+    The column values every transition *into* ``queued`` writes.
+
+    Shared by :meth:`JobQueue.enqueue` (``pending`` -> ``queued``) and the
+    recovery sweep's adoption (dead owner's ``queued`` -> this process's
+    ``queued``) so that a re-queued job is indistinguishable from a freshly
+    queued one: same progress, same stage text, cleared error, and an
+    ownership stamp naming this process in the same statement as the status.
+    """
+    return {
+        'status': STATUS_QUEUED,
+        'progress': 0,
+        'stage': 'queued',
+        'error_message': '',
+        'settings_snapshot': snapshot_with_owner(snapshot),
+    }
+
+
 def process_is_alive(pid):
     """
     ``True`` / ``False`` / ``None`` (unknowable) for "is ``pid`` running?".
@@ -505,6 +559,16 @@ def _claim(analysis_id):
     non-terminal row is exactly what :func:`recover_interrupted_jobs` treats
     as an orphan.  Reading the snapshot first costs one extra ``SELECT`` per
     job, which is nothing next to the run it precedes.
+
+    This must stay the *first* thing a job does.  The recovery sweep re-queues
+    an orphaned ``queued`` row without any retry budget, on the strength of
+    one invariant: nothing job-specific — no media decoding, no model load,
+    no artefact written — happens while a row is still ``queued``.  So a job
+    cannot be what killed the process while it sat in the queue, and the one
+    that *was* executing is already ``running`` and is failed instead of
+    resumed.  Doing real work before this claim would break that, and the
+    sweep would then need a poison-job counter (see
+    :func:`recover_interrupted_jobs`).
     """
     row = retry_on_lock(
         lambda: AnalysisResult.objects.filter(pk=analysis_id)
@@ -995,13 +1059,12 @@ class JobQueue:
             logger.info('Analysis %s does not exist; not enqueued.',
                         analysis_id)
             return False
-        owned_snapshot = snapshot_with_owner(row['settings_snapshot'])
+        queued_values = _queued_row_values(row['settings_snapshot'])
 
         accepted = retry_on_lock(
             lambda: AnalysisResult.objects.filter(
                 pk=analysis_id, status__in=(STATUS_PENDING, STATUS_QUEUED),
-            ).update(status=STATUS_QUEUED, progress=0, stage='queued',
-                     error_message='', settings_snapshot=owned_snapshot),
+            ).update(**queued_values),
             f'queueing analysis {analysis_id}',
         )
         if not accepted:
@@ -1009,6 +1072,21 @@ class JobQueue:
                         analysis_id)
             return False
 
+        return self._submit(analysis_id)
+
+    def _submit(self, analysis_id):
+        """
+        Hand a row that is already ``queued`` *and owned by this process* to
+        the pool (or run it inline when the worker is disabled).
+
+        The tail of :meth:`enqueue`, split out so the recovery sweep's
+        adoption path (:func:`requeue_adopted_jobs`) shares it instead of
+        growing a second submission path.  Callers must have stamped the row
+        first; the double-run guard is :func:`_claim`'s compare-and-set, so a
+        stray second submission of the same id is a logged no-op, never a
+        second execution.
+        """
+        analysis_id = str(analysis_id)
         if not worker_enabled():
             logger.debug('Worker disabled — running analysis %s inline.',
                          analysis_id)
@@ -1071,7 +1149,9 @@ class JobQueue:
         Stop accepting work and let in-flight jobs finish.
 
         Queued-but-not-started jobs are cancelled rather than run: their rows
-        stay ``queued`` and the next boot's recovery sweep resolves them.
+        stay ``queued``, still stamped with this process, and the next boot's
+        recovery sweep re-queues them on the new process once this one is
+        gone (:func:`recover_interrupted_jobs`).
         """
         with self._lock:
             if self._closed and self._executor is None:
@@ -1194,7 +1274,11 @@ def should_bootstrap():
 
 def _recovery_verdict(row, stale_cutoff):
     """
-    Decide whether the boot sweep may fail ``row``.  ``(bool, reason)``.
+    Decide whether the boot sweep may resolve ``row``.  ``(bool, reason)``.
+
+    "Resolve" means fail it when it is ``running`` and adopt it onto this
+    process when it is ``queued`` (see :func:`recover_interrupted_jobs`); this
+    function only answers "is anything still behind it?".
 
     The default is **no**: a live analysis that is wrongly failed is a
     user-visible data-integrity bug, while a dead one that survives a sweep
@@ -1217,8 +1301,9 @@ def _recovery_verdict(row, stale_cutoff):
     pid = owner.get('pid')
 
     if owner.get('boot') == _boot_id():
-        # This very process owns it.  Cannot happen during the boot sweep
-        # (we have not claimed anything yet); if it ever does, the job is
+        # This very process owns it.  The sweep runs on a background thread
+        # while the server is already taking requests, so an upload enqueued
+        # here before the sweep's SELECT lands in this branch: the job is
         # live and ours.
         return False, 'this process owns it'
 
@@ -1247,6 +1332,53 @@ def _recovery_verdict(row, stale_cutoff):
                   f'probed on {os.name!r}')
 
 
+class RecoverySweep(NamedTuple):
+    """What one :func:`recover_interrupted_jobs` pass did."""
+
+    #: ``running`` rows failed with :data:`INTERRUPTED_MESSAGE`.
+    failed: int
+    #: Ids (as strings) of ``queued`` rows this process adopted, oldest
+    #: first.  They are stamped with this process but are *not yet on its
+    #: queue*: hand them to :func:`requeue_adopted_jobs`.
+    adopted: tuple
+    #: Rows a live process is still responsible for, including any whose
+    #: adoption another booting process won.
+    left_alone: int
+
+
+def _adopt_orphaned_job(row):
+    """
+    Take over an orphaned ``queued`` row for this process.  ``True`` if won.
+
+    A compare-and-swap, because every gunicorn worker runs its own boot sweep
+    against the same database, and two workers booting together will both
+    select the same orphan.  The ``UPDATE`` matches only while the row is
+    still ``queued`` *and* still carries the stamp this sweep saw — the dead
+    owner's ``boot``, or no stamp at all (:func:`still_stamped_by`).  The first
+    process to run it re-stamps the row with itself, which falsifies the
+    predicate for every other process: exactly one adopter, chosen by the
+    database, with no ``SELECT FOR UPDATE`` (which SQLite does not have).
+
+    The values written are :func:`_queued_row_values`, the same ones
+    :meth:`JobQueue.enqueue` writes, so an adopted row cannot be told apart
+    from one this process queued a moment ago.
+
+    Adopting a row whose owner was wrongly presumed dead (the other-host
+    staleness rule) cannot cause a double run either: whichever process's
+    :func:`_claim` moves it to ``running`` first runs it, and the other's
+    claim matches nothing.
+    """
+    pk = row['analysis_id']
+    seen_owner = owner_of(row['settings_snapshot'])
+    values = _queued_row_values(row['settings_snapshot'])
+    return bool(retry_on_lock(
+        lambda: AnalysisResult.objects.filter(
+            still_stamped_by(seen_owner), pk=pk, status=STATUS_QUEUED,
+        ).update(**values),
+        f'adopting orphaned analysis {pk}',
+    ))
+
+
 def recover_interrupted_jobs():
     """
     Resolve jobs that were in flight when *their own* process died.
@@ -1254,7 +1386,20 @@ def recover_interrupted_jobs():
     An in-process queue does not survive a restart: a row left ``running``
     has no thread behind it and a row left ``queued`` has no submission
     behind it, so both would otherwise spin a progress bar forever.  They are
-    failed with an honest message instead.
+    resolved differently, because only one of them has lost anything:
+
+    * **running -> failed**, with :data:`INTERRUPTED_MESSAGE`.  The run was
+      cut off part-way, its artefacts are partial, and it may well be what
+      took the process down.  The UI offers "Run again".
+    * **queued -> adopted.**  A queued job never started: progress 0, nothing
+      decoded, nothing written.  Failing it would throw a user's request away
+      purely for bad timing, so it is re-stamped to this process
+      (:func:`_adopt_orphaned_job`) and returned in
+      :attr:`RecoverySweep.adopted`, oldest first, for
+      :func:`requeue_adopted_jobs` to put back on this process's queue.  A
+      ``queued`` row with no stamp at all ("no process ever claimed it" — a
+      row from before ownership existed, or one made outside ``enqueue``) is
+      adopted the same way; an unstamped ``running`` row is still failed.
 
     Scoped by ownership, not blanket (review finding ASG-R06)
     ---------------------------------------------------------
@@ -1273,7 +1418,24 @@ def recover_interrupted_jobs():
     left strictly alone.  :func:`_recovery_verdict` holds the rules and the
     reasoning for each.
 
-    Returns the number of rows failed.
+    Why re-queued jobs have no retry budget
+    ---------------------------------------
+    The usual worry with resuming jobs after a crash is a poison job that
+    kills its process on every attempt and loops forever.  That cannot
+    happen through this path.  :func:`run_analysis` does nothing
+    job-specific before :func:`_claim` flips the row to ``running``, so the
+    job that was *executing* when a process died is ``running`` and is
+    failed, and every job still ``queued`` had done nothing that could have
+    caused the death.  A job can be adopted repeatedly only if processes keep
+    dying before picking it up, for reasons that are not the job's; each
+    adoption costs one ``UPDATE`` and leaves the row honestly ``queued``.  A
+    counter would instead add a failure mode: graceful worker recycling (a
+    gunicorn ``HUP``, a redeploy) cancels queued futures every time, so a
+    backlog that outlives a few recycles would have legitimate jobs failed for
+    having waited.  If work is ever moved in front of the claim, this
+    reasoning stops holding and a counter becomes necessary.
+
+    Returns a :class:`RecoverySweep`.
     """
     now = timezone.now()
     stale_cutoff = now - timedelta(seconds=stale_job_seconds())
@@ -1281,67 +1443,154 @@ def recover_interrupted_jobs():
     candidates = list(
         AnalysisResult.objects
         .filter(status__in=(STATUS_RUNNING, STATUS_QUEUED))
+        # Oldest first, explicitly (Meta.ordering is newest first): adoption
+        # order becomes resubmission order, and the executor is FIFO, so the
+        # re-queued jobs run in the order they were originally submitted.
+        .order_by('created_at', 'analysis_id')
         .values('analysis_id', 'status', 'settings_snapshot', 'start_time',
                 'created_at')
     )
 
     failed = 0
+    adopted = []
     left_alone = 0
     for row in candidates:
+        pk = row['analysis_id']
         resolve, reason = _recovery_verdict(row, stale_cutoff)
         if not resolve:
             left_alone += 1
             logger.info('Recovery sweep left analysis %s (%s) alone: %s',
-                        row['analysis_id'], row['status'], reason)
+                        pk, row['status'], reason)
             continue
 
-        # Re-assert the status predicate: between the SELECT above and this
-        # UPDATE the owning process may have finished the job itself.
-        failed += retry_on_lock(
-            lambda pk=row['analysis_id']: AnalysisResult.objects.filter(
-                pk=pk, status__in=(STATUS_RUNNING, STATUS_QUEUED),
-            ).update(
-                status=STATUS_FAILED,
-                stage='failed',
-                error_message=INTERRUPTED_MESSAGE,
-                end_time=now,
-                # Same reasoning as _mark_failed: an interrupted run is never
-                # getting a PDF, so the column must not be left promising one.
-                report_status=REPORT_SKIPPED,
-            ),
-            f'failing interrupted analysis {row["analysis_id"]}',
-        )
-        logger.info('Recovery sweep failed analysis %s (%s): %s',
-                    row['analysis_id'], row['status'], reason)
+        # One bad row must not strand the rest — in particular, rows this
+        # loop has already adopted must still reach the caller, or they would
+        # sit stamped to this live process with nothing behind them.
+        try:
+            if row['status'] == STATUS_QUEUED:
+                if _adopt_orphaned_job(row):
+                    adopted.append(str(pk))
+                    logger.info('Recovery sweep re-queued analysis %s: %s',
+                                pk, reason)
+                else:
+                    left_alone += 1
+                    logger.info('Recovery sweep did not re-queue analysis %s: '
+                                'another process adopted it first, or it is '
+                                'no longer queued', pk)
+                continue
+
+            # A running row cannot go back to queued, so this predicate can
+            # never hit a row a sibling has just adopted; it only re-asserts
+            # that the owner did not finish the job since the SELECT above.
+            failed += retry_on_lock(
+                lambda pk=pk: AnalysisResult.objects.filter(
+                    pk=pk, status=STATUS_RUNNING,
+                ).update(
+                    status=STATUS_FAILED,
+                    stage='failed',
+                    error_message=INTERRUPTED_MESSAGE,
+                    end_time=now,
+                    # Same reasoning as _mark_failed: an interrupted run is
+                    # never getting a PDF, so the column must not be left
+                    # promising one.
+                    report_status=REPORT_SKIPPED,
+                ),
+                f'failing interrupted analysis {pk}',
+            )
+            logger.info('Recovery sweep failed analysis %s (%s): %s',
+                        pk, row['status'], reason)
+        except Exception:                             # noqa: BLE001
+            logger.exception('Recovery sweep could not resolve analysis %s',
+                             pk)
 
     if failed:
         logger.warning('Marked %d interrupted analysis job(s) as failed',
                        failed)
+    if adopted:
+        logger.warning('Re-queued %d interrupted analysis job(s) that had not '
+                       'started; this process (pid %s) will run them',
+                       len(adopted), os.getpid())
     if left_alone:
         logger.info('Recovery sweep left %d in-flight analysis job(s) owned '
                     'by other live processes untouched', left_alone)
-    return failed
+    return RecoverySweep(failed=failed, adopted=tuple(adopted),
+                         left_alone=left_alone)
+
+
+def requeue_adopted_jobs(analysis_ids):
+    """
+    Put rows adopted by :func:`recover_interrupted_jobs` on this process's
+    queue, in the order given.  Returns how many were accepted.
+
+    Goes through :meth:`JobQueue._submit`, the same tail
+    :meth:`JobQueue.enqueue` ends in, so an adopted job runs exactly the way
+    a fresh one does — same pool, same connection hygiene, same inline path
+    when the worker is disabled, same :func:`_claim` guard against a double
+    run.  A job that is not accepted (the queue is shutting down) stays
+    ``queued`` and stamped with this process, so the sweep at the next boot
+    adopts it again once this process has gone.
+    """
+    accepted = 0
+    for analysis_id in analysis_ids:
+        try:
+            if job_queue._submit(analysis_id):
+                accepted += 1
+        except Exception:                             # noqa: BLE001
+            logger.exception('Could not resubmit re-queued analysis %s',
+                             analysis_id)
+    return accepted
 
 
 def _bootstrap():
-    """Recovery sweep then model warm-up; runs on a daemon thread at boot."""
-    try:
-        recover_interrupted_jobs()
-    except Exception:                                 # noqa: BLE001
-        logger.exception('Could not sweep interrupted analysis jobs')
+    """
+    Sweep, warm up, then resume adopted jobs; runs on a daemon thread at boot.
 
+    The order is deliberate:
+
+    1. **Sweep first.**  Orphaned ``queued`` rows are stamped with this live
+       process straight away, so a sibling that sweeps a moment later sees a
+       live owner and leaves them alone, and one sweeping at the same moment
+       loses the compare-and-swap (:func:`_adopt_orphaned_job`).
+    2. **Warm up second.**  A pool thread does not wait for warm-up as such:
+       it only contends with it for :data:`_INFERENCE_LOCK`, and the model
+       caches are locked for loading, so a job that got there first would be
+       correct, just slower.  But :func:`_claim` flips a job to ``running``
+       the moment a pool thread picks it up.  Submitting before warm-up would
+       mean a warm-up that takes the process down (an OOM loading the
+       weights, a native abort) turns the adopted jobs into ``running`` rows
+       that the next boot fails instead of resuming; it would also have two
+       threads importing torch for the first time at once.
+    3. **Resubmit last, whether or not warm-up worked.**  Without the ML
+       extras the jobs fail with the same clean message a fresh upload gets,
+       which beats leaving them ``queued`` behind a live process that will
+       never run them.
+
+    The cost: an upload that arrives *during* warm-up is queued ahead of the
+    adopted backlog.  Adopted jobs keep their original order among themselves.
+    """
+    adopted = ()
     try:
-        from mlcore import warmup
-        # Warm-up populates the same shared model caches and runs a real
-        # forward pass, so it takes the same lock a job would.
-        with _INFERENCE_LOCK:
-            info = warmup()
-        logger.info('ML runtime warm: %s', info)
-    except Exception:                                 # noqa: BLE001
-        # A machine without the ML extras must still serve auth, history and
-        # report downloads; only new analyses would fail, and they fail with a
-        # clean message via user_safe_error().
-        logger.exception('ML warm-up failed; analyses will fail until fixed')
+        try:
+            adopted = recover_interrupted_jobs().adopted
+        except Exception:                             # noqa: BLE001
+            logger.exception('Could not sweep interrupted analysis jobs')
+
+        try:
+            from mlcore import warmup
+            # Warm-up populates the same shared model caches and runs a real
+            # forward pass, so it takes the same lock a job would.
+            with _INFERENCE_LOCK:
+                info = warmup()
+            logger.info('ML runtime warm: %s', info)
+        except Exception:                             # noqa: BLE001
+            # A machine without the ML extras must still serve auth, history
+            # and report downloads; only new analyses would fail, and they
+            # fail with a clean message via user_safe_error().
+            logger.exception('ML warm-up failed; analyses will fail until '
+                             'fixed')
+
+        if adopted:
+            requeue_adopted_jobs(adopted)
     finally:
         _close_connections()
 

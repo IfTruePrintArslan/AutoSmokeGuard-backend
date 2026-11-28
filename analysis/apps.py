@@ -6,7 +6,10 @@ in-process job worker gets its two boot-time chores:
 
 1. **Recovery.**  An in-process queue does not survive a restart.  Rows left
    ``running`` or ``queued`` by a crashed process have nothing behind them and
-   would otherwise show a progress bar that never moves.
+   would otherwise show a progress bar that never moves.  A ``running`` row
+   is failed ("interrupted by server restart"); a ``queued`` row never
+   started, so it is adopted by this process and run once the models are
+   warm, rather than failed.
 
    The sweep resolves only the rows it can *prove* are abandoned: it is
    scoped by the ``(host, pid, boot)`` stamp every non-terminal row carries.
