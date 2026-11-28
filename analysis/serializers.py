@@ -52,11 +52,18 @@ from .services import RUNTIME_KEY
 
 
 class MediaBriefSerializer(serializers.Serializer):
-    """The four media fields an analysis row needs to render a list item."""
+    """The media fields an analysis row needs to render a list item."""
 
     media_id = serializers.UUIDField(read_only=True)
     filename = serializers.CharField(read_only=True)
     media_type = serializers.CharField(read_only=True)
+    # The media's OWN properties (not processing time -- that is the
+    # analysis's ``duration_seconds``).  Null when unknown / not a video.
+    width = serializers.IntegerField(read_only=True, allow_null=True)
+    height = serializers.IntegerField(read_only=True, allow_null=True)
+    duration_seconds = serializers.FloatField(read_only=True, allow_null=True)
+    fps = serializers.FloatField(read_only=True, allow_null=True)
+    frame_count = serializers.IntegerField(read_only=True, allow_null=True)
     url = serializers.SerializerMethodField()
 
     def get_url(self, media) -> str | None:
@@ -99,16 +106,55 @@ class SeverityCountsSerializer(serializers.Serializer):
 # ---------------------------------------------------------------------------
 
 
+class MaskBoxSerializer(serializers.Serializer):
+    """Where ``mask_path``'s PNG sits on the frame it was segmented from."""
+
+    x = serializers.IntegerField()
+    y = serializers.IntegerField()
+    width = serializers.IntegerField()
+    height = serializers.IntegerField()
+    frame_width = serializers.IntegerField()
+    frame_height = serializers.IntegerField()
+    frame_index = serializers.IntegerField(allow_null=True)
+    timestamp_seconds = serializers.FloatField(allow_null=True)
+
+
 class SmokeRegionSerializer(serializers.ModelSerializer):
     """One segmented smoke plume hanging off a detected vehicle."""
 
     mask_path = serializers.SerializerMethodField()
+    mask_box = serializers.SerializerMethodField()
 
     class Meta:
         model = SmokeRegion
-        fields = ('smoke_id', 'mask_path', 'intensity', 'severity',
-                  'confidence', 'area_ratio', 'opacity')
+        fields = ('smoke_id', 'mask_path', 'mask_box', 'intensity',
+                  'severity', 'confidence', 'area_ratio', 'opacity')
         read_only_fields = fields
+
+    @extend_schema_field(MaskBoxSerializer(allow_null=True))
+    def get_mask_box(self, region):
+        """
+        Placement of the mask PNG in source-frame pixels, or ``null``.
+
+        ``frame_index`` / ``timestamp_seconds`` are the owning vehicle's (a
+        region is always detected on its vehicle's frame).  ``null`` for rows
+        saved before placement was recorded, or when no mask was written.
+        """
+        box = region.mask_box
+        if not region.mask_path or not isinstance(box, dict):
+            return None
+        try:
+            vehicle = region.vehicle
+            return {
+                'x': int(box['x']), 'y': int(box['y']),
+                'width': int(box['width']), 'height': int(box['height']),
+                'frame_width': int(box['frame_width']),
+                'frame_height': int(box['frame_height']),
+                'frame_index': vehicle.frame_number,
+                'timestamp_seconds': vehicle.timestamp_seconds,
+            }
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def get_mask_path(self, region) -> str | None:
         """URL of the binary mask PNG, or ``null`` when none was written."""

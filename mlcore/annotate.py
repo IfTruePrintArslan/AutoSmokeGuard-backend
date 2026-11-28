@@ -179,6 +179,29 @@ def overlay_mask(
     return frame
 
 
+def _legend_geometry(frame: np.ndarray, s: float) -> tuple[int, int, int, int] | None:
+    """Pixel rectangle ``(x0, y0, x1, y1)`` the legend occupies, or ``None``."""
+    font_scale = 0.42 * s
+    thickness = max(1, int(round(s)))
+    pad = int(8 * s)
+    swatch = int(12 * s)
+    line_h = int(18 * s)
+
+    entries = ["LOW", "MODERATE", "HIGH"]
+    widths = [cv2.getTextSize(label, _FONT, font_scale, thickness)[0][0] for label in entries]
+    title_w = cv2.getTextSize("SMOKE SEVERITY", _FONT, font_scale, thickness)[0][0]
+
+    box_w = max(max(widths) + swatch + 3 * pad, title_w + 2 * pad)
+    box_h = line_h * (len(entries) + 1) + pad
+
+    h, w = frame.shape[:2]
+    x1, y1 = w - pad, h - pad
+    x0, y0 = max(0, x1 - box_w), max(0, y1 - box_h)
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return None
+    return x0, y0, x1, y1
+
+
 def draw_legend(frame: np.ndarray, scale: float | None = None) -> np.ndarray:
     """Draw the severity colour key in the bottom-right corner."""
     s = scale if scale is not None else _scale_for(frame)
@@ -189,18 +212,11 @@ def draw_legend(frame: np.ndarray, scale: float | None = None) -> np.ndarray:
     line_h = int(18 * s)
 
     entries = [("LOW", "low"), ("MODERATE", "moderate"), ("HIGH", "high")]
-    widths = [cv2.getTextSize(label, _FONT, font_scale, thickness)[0][0] for label, _ in entries]
     title = "SMOKE SEVERITY"
-    title_w = cv2.getTextSize(title, _FONT, font_scale, thickness)[0][0]
-
-    box_w = max(max(widths) + swatch + 3 * pad, title_w + 2 * pad)
-    box_h = line_h * (len(entries) + 1) + pad
-
-    h, w = frame.shape[:2]
-    x1, y1 = w - pad, h - pad
-    x0, y0 = max(0, x1 - box_w), max(0, y1 - box_h)
-    if x1 - x0 < 20 or y1 - y0 < 20:
+    geometry = _legend_geometry(frame, s)
+    if geometry is None:
         return frame
+    x0, y0, x1, y1 = geometry
 
     region = frame[y0:y1, x0:x1]
     panel = np.full_like(region, PANEL_COLOR_BGR, dtype=np.uint8)
@@ -219,6 +235,61 @@ def draw_legend(frame: np.ndarray, scale: float | None = None) -> np.ndarray:
         )
         cv2.putText(frame, label, (x0 + pad + swatch + int(6 * s), cy + int(1 * s)), _FONT, font_scale, TEXT_LIGHT_BGR, thickness, cv2.LINE_AA)
     return frame
+
+
+def _label_rect(
+    frame: np.ndarray, text: str, x: int, y: int, scale: float, thickness: int, pad: int,
+) -> tuple[int, int, int, int]:
+    """Where :func:`draw_text_with_backing` (top-left anchor) would put a label."""
+    (tw, th), baseline = cv2.getTextSize(text, _FONT, scale, thickness)
+    box_w, box_h = tw + 2 * pad, th + baseline + 2 * pad
+    h, w = frame.shape[:2]
+    x0 = max(0, min(x, w - box_w)) if box_w <= w else 0
+    y0 = max(0, min(y, h - box_h)) if box_h <= h else 0
+    return x0, y0, min(w, x0 + box_w), min(h, y0 + box_h)
+
+
+def _overlaps(a: tuple[int, int, int, int], b: tuple[int, int, int, int], gap: int = 2) -> bool:
+    return not (a[2] + gap <= b[0] or b[2] + gap <= a[0] or a[3] + gap <= b[1] or b[3] + gap <= a[1])
+
+
+def _place_label(
+    frame: np.ndarray,
+    text: str,
+    box: Mapping[str, int],
+    roi: Mapping[str, int] | None,
+    taken: Sequence[tuple[int, int, int, int]],
+    scale: float,
+    thickness: int,
+    pad: int,
+) -> tuple[int, int, int, int] | None:
+    """Greedy label placement: first free candidate spot, else ``None`` (skip).
+
+    Candidates, in order: just above the vehicle box, just below the smoke ROI,
+    just below the vehicle box, inside the box top, then the same spots nudged
+    sideways.  A spot is free when it overlaps no label already placed and no
+    reserved rectangle (stamp, legend).
+    """
+    x, y, w, h = box["x"], box["y"], box["w"], box["h"]
+    (_tw, th), baseline = cv2.getTextSize(text, _FONT, scale, thickness)
+    label_h = th + baseline + 2 * pad
+    gap = max(2, int(2 * scale))
+
+    anchors: list[tuple[int, int]] = [(x, y - label_h - gap)]
+    if roi:
+        anchors.append((int(roi.get("x", x)), int(roi.get("y", y)) + int(roi.get("h", h)) + gap))
+    anchors += [(x, y + h + gap), (x, y + gap)]
+    # Sideways nudges: slide along the box, then step a further label height up/down.
+    extra: list[tuple[int, int]] = []
+    for ax, ay in list(anchors):
+        extra += [(ax + w // 2, ay), (ax - w // 2, ay)]
+    for ax, ay in list(anchors[:3]):
+        extra += [(ax, ay - label_h - gap), (ax, ay + label_h + gap)]
+    for ax, ay in anchors + extra:
+        rect = _label_rect(frame, text, ax, ay, scale, thickness, pad)
+        if not any(_overlaps(rect, t) for t in taken):
+            return rect
+    return None
 
 
 def draw(
@@ -258,7 +329,7 @@ def draw(
     canvas = frame.copy() if copy else frame
     s = _scale_for(canvas)
     box_thickness = max(1, int(round(2 * s)))
-    font_scale = 0.46 * s
+    font_scale = 0.5 * s
     text_thickness = max(1, int(round(s)))
 
     # 1) Smoke overlays first, so boxes and text sit on top of them.
@@ -273,56 +344,32 @@ def draw(
         color = SEVERITY_COLORS_BGR.get(str(smoke.get("severity", "low")), SEVERITY_COLORS_BGR["low"])
         overlay_mask(canvas, mask, roi, color, alpha=MASK_ALPHA, threshold=mask_threshold)
 
-    # 2) Vehicle boxes, labels and severity chips.
+    # 2) Boxes for every vehicle; labels only for vehicles with smoke.
+    #    Clean vehicles get a thin neutral box and no text -- in a dense scene
+    #    a "car 53%" chip on every box buries the picture.  Smoking vehicles
+    #    get a severity-coloured box and one chip (severity + intensity).
+    clean_thickness = max(1, int(round(s)))
+    smoking: list[tuple[dict[str, int], Mapping[str, Any], str, tuple[int, int, int]]] = []
     for vehicle in vehicles or []:
         box = _bbox_of(vehicle)
         if box is None:
             continue
-        x, y, w, h = box["x"], box["y"], box["w"], box["h"]
-        cv2.rectangle(canvas, (x, y), (x + w, y + h), VEHICLE_COLOR_BGR, box_thickness, cv2.LINE_AA)
-
-        label = str(vehicle.get("vehicle_type", "vehicle"))
-        conf = vehicle.get("confidence")
-        text = f"{label} {float(conf) * 100:.0f}%" if conf is not None else label
-        draw_text_with_backing(
-            canvas,
-            text,
-            (x, max(0, y - int(2 * s))),
-            scale=font_scale,
-            thickness=text_thickness,
-            fg=TEXT_DARK_BGR,
-            bg=VEHICLE_COLOR_BGR,
-            pad=int(4 * s),
-            anchor="bottom-left",
-        )
-
         smoke = vehicle.get("smoke")
         if isinstance(smoke, Mapping):
             severity = str(smoke.get("severity", "low"))
-            color = SEVERITY_COLORS_BGR.get(severity, SEVERITY_COLORS_BGR["low"])
-            intensity = smoke.get("intensity")
-            chip = f"SMOKE {severity.upper()}"
-            if intensity is not None:
-                chip += f"  {float(intensity):.2f}"
-            # Anchor the chip to the smoke ROI, not the vehicle box: on a wide
-            # vehicle the plume can sit metres away from the box origin and a
-            # chip stranded at the far corner is unreadable as a label.
-            roi = smoke.get("roi") or box
-            chip_x = int(roi.get("x", x))
-            chip_y = min(canvas.shape[0] - 1, int(roi.get("y", y)) + int(roi.get("h", h)) + int(20 * s))
-            draw_text_with_backing(
-                canvas,
-                chip,
-                (chip_x, chip_y),
-                scale=font_scale,
-                thickness=text_thickness,
-                fg=TEXT_DARK_BGR,
-                bg=color,
-                pad=int(4 * s),
-                anchor="bottom-left",
+            smoking.append((box, smoke, severity, SEVERITY_COLORS_BGR.get(severity, SEVERITY_COLORS_BGR["low"])))
+        else:
+            cv2.rectangle(
+                canvas, (box["x"], box["y"]), (box["x"] + box["w"], box["y"] + box["h"]),
+                VEHICLE_COLOR_BGR, clean_thickness, cv2.LINE_AA,
             )
+    for box, _smoke, _severity, color in smoking:
+        cv2.rectangle(
+            canvas, (box["x"], box["y"]), (box["x"] + box["w"], box["y"] + box["h"]),
+            color, box_thickness, cv2.LINE_AA,
+        )
 
-    # 3) Frame / timestamp stamp, top-left.
+    # Reserve the stamp and legend so no label lands on them.
     if stamp is None and (frame_number is not None or timestamp is not None):
         parts: list[str] = []
         if frame_number is not None:
@@ -330,6 +377,39 @@ def draw(
         if timestamp is not None:
             parts.append(f"t={float(timestamp):.2f}s")
         stamp = "  |  ".join(parts)
+    taken: list[tuple[int, int, int, int]] = []
+    stamp_pad = int(5 * s)
+    if stamp:
+        taken.append(_label_rect(canvas, stamp, int(8 * s), int(8 * s), font_scale, text_thickness, stamp_pad))
+    if legend:
+        legend_rect = _legend_geometry(canvas, s)
+        if legend_rect is not None:
+            taken.append(legend_rect)
+
+    # Worst / most intense first, so the labels that matter win contested space.
+    severity_rank = {"high": 2, "moderate": 1, "low": 0}
+    smoking.sort(
+        key=lambda t: (severity_rank.get(t[2], 0), float(t[1].get("intensity") or 0.0)),
+        reverse=True,
+    )
+    label_pad = max(2, int(3 * s))
+    for box, smoke, severity, color in smoking:
+        chip = severity.upper()
+        intensity = smoke.get("intensity")
+        if intensity is not None:
+            chip += f" {float(intensity):.2f}"
+        roi = smoke.get("roi") if isinstance(smoke.get("roi"), Mapping) else None
+        rect = _place_label(canvas, chip, box, roi, taken, font_scale, text_thickness, label_pad)
+        if rect is None:
+            continue  # no free spot: the coloured box still carries the severity
+        taken.append(rect)
+        draw_text_with_backing(
+            canvas, chip, (rect[0], rect[1]),
+            scale=font_scale, thickness=text_thickness,
+            fg=TEXT_DARK_BGR, bg=color, pad=label_pad, anchor="top-left",
+        )
+
+    # 3) Frame / timestamp stamp, top-left.
     if stamp:
         draw_text_with_backing(
             canvas,

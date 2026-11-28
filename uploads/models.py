@@ -93,6 +93,17 @@ class UploadedMedia(models.Model):
         help_text='Videos only; null for stills.',
     )
 
+    fps = models.FloatField(
+        null=True,
+        blank=True,
+        help_text='Videos only; null for stills or an unusable frame rate.',
+    )
+    frame_count = models.IntegerField(
+        null=True,
+        blank=True,
+        help_text='Videos only; null for stills.',
+    )
+
     checksum = models.CharField(
         max_length=64,
         blank=True,

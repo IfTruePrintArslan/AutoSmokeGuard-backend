@@ -745,6 +745,7 @@ def _persist(analysis, result, output_dir):
         smoke_regions.append(SmokeRegion(
             vehicle=vehicle,
             mask_path=rebase(smoke.get('mask_path')),
+            mask_box=smoke.get('mask_box') or None,
             intensity=intensity,
             severity=severity,
             confidence=float(smoke.get('confidence') or 0.0),
