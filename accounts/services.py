@@ -9,7 +9,12 @@ one of these, shape the response.
 """
 import hashlib
 import logging
+import threading
 
+from django.conf import settings
+from django.core.mail import send_mail
+from django.db import transaction
+from django.utils import timezone
 from rest_framework_simplejwt.token_blacklist.models import (
     BlacklistedToken,
     OutstandingToken,
@@ -147,6 +152,61 @@ def token_reference(raw_token):
     if not raw_token:
         return 'none'
     return hashlib.sha256(str(raw_token).encode('utf-8')).hexdigest()[:12]
+
+
+def send_password_reset_email(user, reset_token):
+    """
+    E-mail ``user`` the link that lets them choose a new password.
+
+    Never raises: a mail outage must not turn the (deliberately uniform)
+    reset response into a 500, and must not reveal whether the address
+    exists.  Failures are logged and swallowed; returns True on success.
+    """
+    base = str(settings.ASG.get('FRONTEND_URL', '')).rstrip('/')
+    link = f'{base}/reset-password?token={reset_token.token}'
+    minutes = max(1, int((reset_token.expires_at - timezone.now()).total_seconds() // 60))
+    if minutes >= 60:
+        expiry = f'{round(minutes / 60)} hour(s)'
+    else:
+        expiry = f'{minutes} minute(s)'
+    body = (
+        'Hello,\n\n'
+        'We received a request to reset your AutoSmokeGuard password. '
+        'Open the link below to choose a new one:\n\n'
+        f'{link}\n\n'
+        f'This link expires in {expiry} and can be used once. '
+        'If you did not request this, you can ignore this e-mail.\n'
+    )
+    try:
+        send_mail(
+            'Reset your AutoSmokeGuard password', body,
+            settings.DEFAULT_FROM_EMAIL, [user.email], fail_silently=False,
+        )
+    except Exception:
+        logger.exception('Failed to send password reset e-mail to %s', user.email)
+        return False
+    return True
+
+
+def dispatch_password_reset_email(user, reset_token):
+    """
+    Send the reset e-mail off the request path.
+
+    Sending inline would make the response for a known address measurably
+    slower than for an unknown one (account enumeration by timing) and let an
+    SMTP stall block the request thread.  The send runs in a daemon thread
+    once the surrounding transaction commits; ``send_password_reset_email``
+    never raises and logs its own failures.
+    """
+    def _start():
+        threading.Thread(
+            target=send_password_reset_email,
+            args=(user, reset_token),
+            name='asg-reset-email',
+            daemon=True,
+        ).start()
+
+    transaction.on_commit(_start)
 
 
 def peek_reset_token_user(raw_token):

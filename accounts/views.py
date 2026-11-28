@@ -45,6 +45,7 @@ from .serializers import (
 from .services import (
     consume_reset_token,
     create_reset_token,
+    dispatch_password_reset_email,
     get_client_ip,
     issue_tokens,
     revoke_all_refresh_tokens,
@@ -414,9 +415,11 @@ class PasswordResetRequestView(APIView):
 
     Always returns 200 with the exact same body whether or not the address
     belongs to an account. When it does, a token is minted and — because
-    this deployment has no mail server — logged; in ``DEBUG`` the token is
-    also handed back in the body so the UI can offer a working link without
-    a real inbox.
+    the account is active — the reset link is e-mailed (see
+    ``accounts.services.dispatch_password_reset_email``, off the request
+    path so response timing does not reveal whether the address exists);
+    in ``DEBUG`` the token is also handed back in the body so the UI can
+    offer a working link without a real inbox.
     """
 
     permission_classes = [AllowAny]
@@ -440,6 +443,8 @@ class PasswordResetRequestView(APIView):
 
         if user is not None:
             token = create_reset_token(user)
+            if user.is_active:
+                dispatch_password_reset_email(user, token)
             if settings.DEBUG:
                 body['debug_token'] = token.token
             logger.info('Password reset requested for %s from %s', email, ip)
