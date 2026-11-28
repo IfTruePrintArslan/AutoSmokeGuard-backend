@@ -31,6 +31,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.urls import reverse
 from django.utils import timezone
@@ -51,6 +52,7 @@ from analysis.models import (
     SmokeRegion,
 )
 from common.storage import analysis_artifact_dir
+from system_config.models import SystemSetting
 from uploads.models import UploadedMedia
 
 # ---------------------------------------------------------------------------
@@ -464,7 +466,68 @@ def test_unknown_model_name_cannot_escape_the_assets_directory(
     snapshot = AnalysisResult.objects.get(
         pk=response.json()['analysis_id']).settings_snapshot
     assert 'yolo_weights' not in snapshot
-    assert 'model' not in snapshot
+    assert snapshot['model'] == services.default_model_name()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('name', ['smoke_unet', 'smoke_unet.pt',
+                                  'yolov8-2.3', 'nonexistent'])
+def test_non_detector_or_bogus_model_falls_back_to_default(
+        auth_client, media, fake_mlcore, name, caplog):
+    caplog.set_level('INFO')
+    response = analyze(auth_client, media, model=name)
+    assert response.status_code == 202
+    analysis_id = response.json()['analysis_id']
+
+    body = auth_client.get(
+        reverse('analysis-detail', args=[analysis_id])).content.decode()
+    snapshot = AnalysisResult.objects.get(pk=analysis_id).settings_snapshot
+    assert snapshot['model'] == services.default_model_name()
+    assert 'yolo_weights' not in snapshot
+    assert 'ml_assets' not in body
+    assert '.pt' not in body
+    assert not [r for r in caplog.records if r.levelname == 'ERROR']
+
+
+@pytest.mark.django_db
+def test_yolov8n_override_recorded_by_id_only(auth_client, media, fake_mlcore):
+    if not (Path(settings.ASG['ML_ASSETS_DIR']) / 'yolov8n.pt').is_file():
+        pytest.skip('yolov8n.pt not present')
+    response = analyze(auth_client, media, model='yolov8n')
+    analysis_id = response.json()['analysis_id']
+    snapshot = AnalysisResult.objects.get(pk=analysis_id).settings_snapshot
+    assert snapshot['model'] == 'yolov8n'
+    assert 'yolo_weights' not in snapshot
+    config = services.build_ml_config(snapshot)
+    assert config.yolo_weights.endswith('yolov8n.pt')
+
+
+@pytest.mark.django_db
+def test_detector_load_failure_fails_the_analysis(
+        auth_client, media, fake_mlcore):
+    if not (Path(settings.ASG['ML_ASSETS_DIR']) / 'yolov8n.pt').is_file():
+        pytest.skip('yolov8n.pt not present')
+
+    class BrokenDetector:
+        def __init__(self, config=None):
+            pass
+        available = False
+
+    fake_mlcore.VehicleDetector = BrokenDetector
+    response = analyze(auth_client, media, model='yolov8n')
+    analysis = AnalysisResult.objects.get(pk=response.json()['analysis_id'])
+    assert analysis.status == 'failed'
+    assert analysis.error_message
+    assert '/' not in analysis.error_message
+
+
+@pytest.mark.django_db
+def test_derived_mask_threshold_is_rounded(auth_client, media, fake_mlcore):
+    for sens in range(0, 101):
+        snap = services.build_settings_snapshot(
+            SystemSetting.get_solo(), {'sensitivity': sens})
+        value = snap['smoke_mask_threshold']
+        assert value == round(value, 4)
 
 
 # ---------------------------------------------------------------------------
