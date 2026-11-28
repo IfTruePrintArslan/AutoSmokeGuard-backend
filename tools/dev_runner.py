@@ -305,6 +305,19 @@ def warn(text):
     emit(style('    ! ' + str(text), 'yellow'))
 
 
+def describe_exit(code):
+    """Human wording for a Popen return code (negative = killed by that signal on POSIX)."""
+    if code is None:
+        return 'still running'
+    if code >= 0:
+        return 'exit code %d' % code
+    number = -code
+    try:
+        return 'signal %s' % signal.Signals(number).name
+    except ValueError:
+        return 'signal %d' % number
+
+
 def format_cmd(cmd):
     """Render an argv list the way a human would have typed it."""
     if isinstance(cmd, str):
@@ -1778,8 +1791,8 @@ class Launcher:
         for proc in self.processes:
             if not proc.is_running():
                 raise LauncherError(
-                    'the %s server exited immediately (code %s)'
-                    % (proc.label, proc.returncode()),
+                    'the %s server exited immediately (%s)'
+                    % (proc.label, describe_exit(proc.returncode())),
                     cmd=proc.cmd, output='\n'.join(proc.tail(30)),
                     hint='Read the output above. Common causes: a syntax error '
                          'in the app code, a missing dependency (--reinstall), '
@@ -1936,8 +1949,8 @@ class Launcher:
 
         if crashed is not None:
             emit('')
-            emit(style('  the %s server exited unexpectedly (code %s)'
-                       % (crashed.label, crashed.returncode()), 'bold', 'red'))
+            emit(style('  the %s server exited unexpectedly (%s)'
+                       % (crashed.label, describe_exit(crashed.returncode())), 'bold', 'red'))
             emit(style('  last %d lines of %s:'
                        % (min(30, len(crashed.ring)), rel(crashed.log_path)), 'grey'))
             for line in crashed.tail(30):
@@ -1969,7 +1982,7 @@ class Launcher:
             note('stopping %s (pid %s)...' % (proc.label, proc.pid))
             proc.stop()
         for proc in alive:
-            note('%s stopped (code %s)' % (proc.label, proc.returncode()))
+            note('%s stopped (%s)' % (proc.label, describe_exit(proc.returncode())))
 
     # ------------------------------------------------------------------
     # --simulate-os: describe what this launcher WOULD do on another OS

@@ -977,3 +977,20 @@ class TestWebEnvAndShutdownMessage:
         assert 'Press Ctrl-C to stop the API server.' in text
         assert 'both servers' not in text
         assert 'launcher-web.log' not in text
+
+
+# ===========================================================================
+# 7. describe_exit: Popen return codes as human wording
+# ===========================================================================
+
+class TestDescribeExit:
+    @pytest.mark.parametrize('code,expected', [
+        (None, 'still running'),
+        (0, 'exit code 0'),
+        (3, 'exit code 3'),
+        (-15, 'signal SIGTERM'),
+        (-9, 'signal SIGKILL'),
+        (-999, 'signal 999'),
+    ])
+    def test_wording(self, code, expected):
+        assert dev_runner.describe_exit(code) == expected
