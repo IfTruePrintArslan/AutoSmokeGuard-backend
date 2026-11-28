@@ -149,6 +149,25 @@ def token_reference(raw_token):
     return hashlib.sha256(str(raw_token).encode('utf-8')).hexdigest()[:12]
 
 
+def peek_reset_token_user(raw_token):
+    """
+    Return the user owning a live reset token, WITHOUT consuming it.
+
+    Used only so password validation can compare the new password against
+    the account's own attributes (``UserAttributeSimilarityValidator``).
+    Returns ``None`` for anything unknown, expired or used; the view still
+    answers those with ``invalid_reset_token`` via ``consume_reset_token``.
+    """
+    if not isinstance(raw_token, str) or not raw_token:
+        return None
+    reset_token = PasswordResetToken.objects.select_related('user').filter(
+        token=raw_token,
+    ).first()
+    if reset_token is None or not reset_token.is_valid():
+        return None
+    return reset_token.user
+
+
 def consume_reset_token(raw_token):
     """
     Validate ``raw_token`` and mark it used, returning the owning user.
