@@ -391,3 +391,59 @@ class TestUploadPerformance:
 
         assert response.status_code == 201
         assert elapsed < 3.0, f'upload took {elapsed:.2f}s, over the 3s NFR budget'
+
+
+# ===========================================================================
+# EXIF orientation — reported size is the displayed size
+# ===========================================================================
+
+#: EXIF Orientation -> whether the displayed frame is the stored frame turned
+#: on its side.  Values 5-8 transpose the axes; 1-4 do not.
+EXIF_SWAPS_AXES = {1: False, 2: False, 3: False, 4: False, 5: True, 6: True, 7: True, 8: True}
+
+
+@pytest.mark.django_db
+class TestExifOrientation:
+    """
+    The width/height reported for an upload are the oriented frame, the one
+    the ML pipeline (OpenCV ``IMREAD_COLOR``) decodes and the detections refer
+    to.  A sideways JPEG stored 40x20 with orientation 6 displays as 20x40.
+    """
+
+    @pytest.mark.parametrize('orientation', sorted(EXIF_SWAPS_AXES))
+    def test_reported_size_matches_displayed_orientation(self, auth_client, orientation):
+        data = make_jpeg_bytes(width=40, height=20, orientation=orientation)
+
+        response = upload_file(auth_client, 'rotated.jpg', data, 'image/jpeg')
+
+        assert response.status_code == 201
+        expected = (20, 40) if EXIF_SWAPS_AXES[orientation] else (40, 20)
+        assert (response.data['width'], response.data['height']) == expected
+
+        media = UploadedMedia.objects.get(media_id=response.data['media_id'])
+        assert (media.width, media.height) == expected
+
+    def test_orientation_six_sideways_jpeg_reports_portrait_size(self, auth_client):
+        data = make_jpeg_bytes(width=40, height=20, orientation=6)
+
+        response = upload_file(auth_client, 'phone.jpg', data, 'image/jpeg')
+
+        assert response.status_code == 201
+        assert response.data['width'] == 20
+        assert response.data['height'] == 40
+
+    def test_jpeg_without_exif_is_unchanged(self, auth_client):
+        data = make_jpeg_bytes(width=40, height=20)
+
+        response = upload_file(auth_client, 'plain.jpg', data, 'image/jpeg')
+
+        assert response.status_code == 201
+        assert (response.data['width'], response.data['height']) == (40, 20)
+
+    def test_png_is_unchanged(self, auth_client):
+        data = make_png_bytes(width=40, height=20)
+
+        response = upload_file(auth_client, 'plain.png', data, 'image/png')
+
+        assert response.status_code == 201
+        assert (response.data['width'], response.data['height']) == (40, 20)
