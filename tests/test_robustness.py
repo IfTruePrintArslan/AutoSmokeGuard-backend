@@ -6,17 +6,18 @@ Every test here maps onto one numbered defect, and every one of them was
 confirmed **red against the pre-fix code** before the fix was restored — a
 regression test that passes without the fix protects nothing.  The mapping:
 
-===========  =======================================================  ===========
-Test prefix  Defect                                                   Report §
-===========  =======================================================  ===========
-``defect1``  >5 MB JSON body -> unhandled 500                         §A
-``defect2``  bootstrap never runs under ``runserver --noreload``      §D
-``defect3``  read-only ``MEDIA_ROOT`` -> unhandled 500 on upload      §E
-``defect4``  malformed ``<uuid:...>`` -> HTML 404, not the envelope   §B
-``defect5``  ``fps <= 0`` skips the ``max_video_seconds`` cap         §C
-``defect6``  gunicorn boot sweep destroys a sibling's live analysis   review
-``requeue``  restart fails ``queued`` jobs that had never started     live bench
-===========  =======================================================  ===========
+============  =======================================================  ===========
+Test prefix   Defect                                                   Report §
+============  =======================================================  ===========
+``defect1``   >5 MB JSON body -> unhandled 500                         §A
+``defect2``   bootstrap never runs under ``runserver --noreload``      §D
+``defect3``   read-only ``MEDIA_ROOT`` -> unhandled 500 on upload      §E
+``defect4``   malformed ``<uuid:...>`` -> HTML 404, not the envelope   §B
+``defect5``   ``fps <= 0`` skips the ``max_video_seconds`` cap         §C
+``defect6``   gunicorn boot sweep destroys a sibling's live analysis   review
+``requeue``   restart fails ``queued`` jobs that had never started     live bench
+``pidreuse``  restarted container's reused pids pass for live owners  live compose
+============  =======================================================  ===========
 """
 import errno
 import json
@@ -40,7 +41,7 @@ from django.test import RequestFactory
 from django.urls import get_resolver, reverse
 from django.utils import timezone
 
-from analysis import worker
+from analysis import process_identity, worker
 from analysis.models import (
     REPORT_SKIPPED,
     STATUS_DONE,
@@ -120,14 +121,25 @@ def make_analysis(user, media, **overrides):
     return AnalysisResult.objects.create(**fields)
 
 
-def owner_stamp(host=None, pid=None, boot=None):
-    """An ownership stamp shaped exactly like :func:`worker.process_owner`."""
-    return {
+def owner_stamp(host=None, pid=None, boot=None, proc_start=None, pid_ns=None):
+    """
+    An ownership stamp shaped exactly like :func:`worker.process_owner`.
+
+    ``proc_start`` and ``pid_ns`` are only written when given, as
+    ``process_owner`` only writes them where the platform can report them;
+    leaving them out gives a stamp shaped like one from before they existed.
+    """
+    stamp = {
         'host': socket.gethostname() if host is None else host,
         'pid': os.getpid() if pid is None else pid,
         'boot': uuid.uuid4().hex if boot is None else boot,
         'at': timezone.now().isoformat(),
     }
+    if proc_start is not None:
+        stamp[worker.OWNER_PROC_START_KEY] = proc_start
+    if pid_ns is not None:
+        stamp[worker.OWNER_PID_NS_KEY] = pid_ns
+    return stamp
 
 
 def snapshot_owned_by(owner):
@@ -166,6 +178,74 @@ def a_dead_pid():
     )
     child.wait()
     return child.pid
+
+
+#: What a sibling worker's ``process_owner`` would record about itself, minus
+#: Django: :mod:`analysis.process_identity` is stdlib-only, so a bare child
+#: interpreter can import it and report its own identity, then idle until
+#: its stdin closes.
+_SIBLING_SCRIPT = '''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from analysis.process_identity import (
+    pid_namespace_identity, process_start_identity)
+print(json.dumps({
+    "pid": os.getpid(),
+    "proc_start": process_start_identity(os.getpid()),
+    "pid_ns": pid_namespace_identity(),
+}), flush=True)
+sys.stdin.read()
+'''
+BACKEND_ROOT = os.path.dirname(
+    os.path.dirname(os.path.abspath(worker.__file__)))
+
+
+@pytest.fixture
+def live_sibling():
+    """
+    A real, running process that is not this one — what a sibling gunicorn
+    worker is to the sweep — as the identity it records for *itself*.
+
+    Returns ``{'pid', 'proc_start', 'pid_ns'}``; either identity field is
+    ``None`` where the platform cannot report it, exactly as in a real stamp.
+    It stays alive for the whole test and exits when its stdin is closed, so
+    tearing it down needs no signal.
+
+    POSIX only.  Off POSIX the liveness of another pid cannot be probed
+    (``os.kill`` would terminate it), so the sweep resolves every pid that is
+    not its own there *by design* — a live sibling cannot be recognised and
+    there is nothing to test.  These tests used to fake a sibling with this
+    process's own pid under another boot id; that is exactly the shape of a
+    reused pid after a container restart, which is now, correctly, dead.
+    """
+    if not ON_POSIX:
+        pytest.skip('off POSIX another pid is never probed, so no live '
+                    'sibling can be recognised there (by design)')
+    child = subprocess.Popen(
+        [sys.executable, '-I', '-c', _SIBLING_SCRIPT, BACKEND_ROOT],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+    )
+    try:
+        identity = json.loads(child.stdout.readline())
+        assert identity['pid'] == child.pid
+        yield identity
+    finally:
+        child.stdin.close()
+        try:
+            child.wait(timeout=30)
+        except subprocess.TimeoutExpired:            # pragma: no cover
+            child.kill()          # our own child, never a worker under test
+            child.wait()
+        child.stdout.close()
+
+
+def sibling_stamp(sibling, **overrides):
+    """The stamp ``sibling``'s own ``process_owner`` would have written."""
+    fields = {'pid': sibling['pid'], 'proc_start': sibling['proc_start'],
+              'pid_ns': sibling['pid_ns']}
+    fields.update(overrides)
+    return owner_stamp(**fields)
 
 
 class FakeCapture:
@@ -753,7 +833,7 @@ def test_defect5_a_real_clip_still_uploads_with_a_measured_duration(
 
 @pytest.mark.django_db
 def test_defect6_boot_sweep_leaves_a_live_sibling_workers_job_alone(
-        auth_client, sample_files):
+        auth_client, sample_files, live_sibling):
     """
     The reported bug, exactly.
 
@@ -765,19 +845,19 @@ def test_defect6_boot_sweep_leaves_a_live_sibling_workers_job_alone(
     """
     user = auth_client.user
     media = make_media(user, sample_files)
-    # Owned by a different process that is demonstrably alive: this test
-    # process, under a boot id that is not ours.
-    live_sibling = make_analysis(
+    # Owned by a different process that is demonstrably alive: a real
+    # child process, stamped with the identity it reports for itself.
+    analysis = make_analysis(
         user, media, status=STATUS_RUNNING,
-        settings_snapshot=snapshot_owned_by(owner_stamp(pid=os.getpid())),
+        settings_snapshot=snapshot_owned_by(sibling_stamp(live_sibling)),
     )
 
     assert worker.recover_interrupted_jobs() == worker.RecoverySweep(
         failed=0, adopted=(), left_alone=1)
 
-    live_sibling.refresh_from_db()
-    assert live_sibling.status == STATUS_RUNNING
-    assert live_sibling.error_message == ''
+    analysis.refresh_from_db()
+    assert analysis.status == STATUS_RUNNING
+    assert analysis.error_message == ''
 
 
 @pytest.mark.django_db
@@ -1147,10 +1227,10 @@ def test_requeue_adopts_an_unowned_queued_job(auth_client, sample_files,
 
 @pytest.mark.django_db
 def test_requeue_leaves_a_live_siblings_queued_job_alone(
-        auth_client, sample_files, submissions):
+        auth_client, sample_files, submissions, live_sibling):
     """A queued row in a live sibling's pool is that sibling's to run."""
     user = auth_client.user
-    sibling = owner_stamp(pid=os.getpid())      # alive, different boot id
+    sibling = sibling_stamp(live_sibling)
     analysis = queued_row(user, make_media(user, sample_files), sibling)
 
     sweep = worker.recover_interrupted_jobs()
@@ -1241,7 +1321,7 @@ def test_requeue_preserves_the_original_submission_order(
 
 @pytest.mark.django_db
 def test_requeue_sweep_fails_running_resumes_queued_and_spares_the_living(
-        auth_client, sample_files, submissions, caplog):
+        auth_client, sample_files, submissions, caplog, live_sibling):
     """One sweep, all three outcomes, and both summary lines."""
     user = auth_client.user
     dead = owner_stamp(pid=a_dead_pid())
@@ -1250,7 +1330,7 @@ def test_requeue_sweep_fails_running_resumes_queued_and_spares_the_living(
                             settings_snapshot=snapshot_owned_by(dead))
     queued = queued_row(user, make_media(user, sample_files), dead)
     live = queued_row(user, make_media(user, sample_files),
-                      owner_stamp(pid=os.getpid()))
+                      sibling_stamp(live_sibling))
 
     with caplog.at_level(logging.INFO, logger='asg.worker'):
         sweep = worker.recover_interrupted_jobs()
@@ -1356,6 +1436,349 @@ def test_requeue_bootstrap_adopts_then_warms_up_then_submits(
     # ... but nothing reached the pool until warm-up had finished.
     assert events == [('warmup', STATUS_QUEUED, True),
                       ('submit', str(analysis.pk))]
+
+
+# ===========================================================================
+# PIDREUSE — a pid that answers is not necessarily the owner
+# ===========================================================================
+#
+# Observed live (Docker Compose, PostgreSQL + gunicorn backend): after
+# ``docker compose kill -s SIGKILL backend`` and ``docker compose up -d
+# backend`` the container kept its hostname but got a fresh PID namespace, so
+# the new processes came up on the killed ones' pids.  The sweep probed pid
+# 24, found the *new* worker there, logged "its owner (pid 24) is still
+# running on this host", and left the interrupted ``running`` row at 46%
+# "segmenting" until the next restart.  These pin the identity checks layered
+# on top of the pid probe (``_recovery_verdict`` rules 1-3).
+
+ON_LINUX = ON_POSIX and sys.platform.startswith('linux')
+#: Whether this platform can report a process's start (Linux, macOS).
+START_IDENTITY_READABLE = (
+    process_identity.process_start_identity(os.getpid()) is not None)
+
+#: A PID-namespace identity as Linux reports it, for tests of the *rule*
+#: that must run everywhere.  Real readings are exercised on Linux below.
+FAKE_PID_NS = {
+    'kernel_boot': '1dd77315-39e3-4683-9028-73254f4d61b7',
+    'ns': 'pid:[4026532694]',
+    'init_start': 'linux-proc:401619',
+}
+
+
+def verdict_for(owner):
+    """``worker._recovery_verdict`` on a ``running`` row owned by ``owner``."""
+    now = timezone.now()
+    row = {
+        'analysis_id': uuid.uuid4(),
+        'status': STATUS_RUNNING,
+        'settings_snapshot': snapshot_owned_by(owner),
+        'start_time': now,
+        'created_at': now,
+    }
+    return worker._recovery_verdict(row, now - timedelta(hours=6))
+
+
+def an_earlier_start(token):
+    """A start identity from ``token``'s reader, but for another process."""
+    scheme = token.split(':', 1)[0]
+    return f'{scheme}:1'
+
+
+@pytest.fixture
+def our_pid_namespace_is(monkeypatch):
+    """Pretend this process lives in the given PID namespace (any platform)."""
+    def pretend(pid_ns):
+        markers = {worker.OWNER_PROC_START_KEY: None,
+                   worker.OWNER_PID_NS_KEY: pid_ns}
+        monkeypatch.setattr(worker, '_process_markers', lambda: markers)
+    return pretend
+
+
+@pytest.mark.django_db
+def test_pidreuse_restarted_container_fails_the_run_instead_of_sparing_it(
+        auth_client, sample_files, caplog):
+    """
+    The reported bug, on every platform: the restarted process was handed
+    the dead owner's pid, so "is that pid alive?" answers yes — about us.
+
+    The stamps are shaped like the ones the code before this fix wrote (no
+    start time, no namespace), which is exactly what an upgrade restart finds
+    in the database: they must be healed too, not only new ones.
+    """
+    user = auth_client.user
+    # Our pid, but not our boot id: the process that held it before us.
+    previous_incarnation = owner_stamp(pid=os.getpid())
+    running = make_analysis(
+        user, make_media(user, sample_files), status=STATUS_RUNNING,
+        progress=46, stage='segmenting',
+        settings_snapshot=snapshot_owned_by(previous_incarnation),
+    )
+    queued = queued_row(user, make_media(user, sample_files),
+                        previous_incarnation)
+
+    with caplog.at_level(logging.INFO, logger='asg.worker'):
+        sweep = worker.recover_interrupted_jobs()
+
+    assert sweep == worker.RecoverySweep(
+        failed=1, adopted=(str(queued.pk),), left_alone=0)
+    running.refresh_from_db()
+    assert running.status == STATUS_FAILED
+    assert running.error_message == worker.INTERRUPTED_MESSAGE
+    assert running.report_status == REPORT_SKIPPED
+    queued.refresh_from_db()
+    assert worker.is_owned_by_this_process(queued.settings_snapshot)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert (f'Recovery sweep failed analysis {running.pk} (running): its '
+            f'owner (pid {os.getpid()}) is gone: that pid now belongs to '
+            f'this process') in messages
+    assert not any('still running' in message for message in messages)
+
+
+@pytest.mark.parametrize('shape', ['pre-identity', 'same-start'])
+def test_pidreuse_our_pid_under_another_boot_id_is_never_alive(shape):
+    """
+    One pid is one process at a time, so a stamp naming our pid but not our
+    boot id is a process that held the pid before us.  That includes one
+    that shares our start time too: ``exec`` keeps both the pid and the start
+    time, but the interpreter that stamped the row is gone.
+    """
+    if shape == 'same-start':
+        stamp = owner_stamp(
+            pid=os.getpid(),
+            proc_start=process_identity.process_start_identity(os.getpid()),
+            pid_ns=worker._process_markers()[worker.OWNER_PID_NS_KEY])
+    else:
+        stamp = owner_stamp(pid=os.getpid())
+
+    assert verdict_for(stamp) == (
+        True, f'its owner (pid {os.getpid()}) is gone: that pid now belongs '
+              f'to this process')
+    # ...while our own boot id is, as ever, ours.
+    assert verdict_for(worker.process_owner()) == (False,
+                                                    'this process owns it')
+
+
+@pytest.mark.skipif(not START_IDENTITY_READABLE,
+                    reason='no process start-time reader on this platform '
+                           '(only Linux /proc and macOS sysctl have one), so '
+                           'the sweep keeps the pid-only rule here')
+@pytest.mark.django_db
+def test_pidreuse_live_pid_with_another_start_time_is_a_dead_owner(
+        auth_client, sample_files, live_sibling, caplog):
+    """
+    The sibling-pid case: the pid answers, but the process holding it is
+    not the one that stamped the row — a reused pid.  Simulated with a real
+    live process and the stamp an *earlier* holder of its pid would have
+    written.
+    """
+    user = auth_client.user
+    pid = live_sibling['pid']
+    earlier_holder = sibling_stamp(
+        live_sibling, proc_start=an_earlier_start(live_sibling['proc_start']))
+    running = make_analysis(
+        user, make_media(user, sample_files), status=STATUS_RUNNING,
+        progress=46, stage='segmenting',
+        settings_snapshot=snapshot_owned_by(earlier_holder),
+    )
+    queued = queued_row(user, make_media(user, sample_files), earlier_holder)
+
+    assert worker.process_is_alive(pid) is True       # the old rule's view
+    with caplog.at_level(logging.INFO, logger='asg.worker'):
+        sweep = worker.recover_interrupted_jobs()
+
+    assert sweep == worker.RecoverySweep(
+        failed=1, adopted=(str(queued.pk),), left_alone=0)
+    running.refresh_from_db()
+    assert running.status == STATUS_FAILED
+    reason = (f'its owner (pid {pid}) is gone: that pid now belongs to a '
+              f'different process')
+    assert (f'Recovery sweep failed analysis {running.pk} (running): '
+            f'{reason}') in [record.getMessage() for record in caplog.records]
+
+
+def test_pidreuse_same_pid_and_same_start_time_is_a_live_owner(live_sibling):
+    """
+    The identity a sibling records for itself is the identity this process
+    reads for it, so a genuinely live sibling is never mistaken for a reused
+    pid — the defect6 guarantee survives the new rules.
+    """
+    pid = live_sibling['pid']
+    assert live_sibling['proc_start'] == (
+        process_identity.process_start_identity(pid))
+    assert live_sibling['pid_ns'] == (
+        worker._process_markers()[worker.OWNER_PID_NS_KEY])
+
+    assert verdict_for(sibling_stamp(live_sibling)) == (
+        False, f'its owner (pid {pid}) is still running on this host')
+
+
+@pytest.mark.parametrize('identity', [
+    {},
+    {'proc_start': None, 'pid_ns': None},
+    {'proc_start': 'no scheme', 'pid_ns': 'not a dict'},
+    {'proc_start': 'some-future-reader:42', 'pid_ns': {}},
+    {'proc_start': 17, 'pid_ns': {'unknown-key': 'x'}},
+], ids=['pre-identity', 'json-null', 'malformed', 'other-reader',
+        'wrong-type'])
+def test_pidreuse_stamp_without_usable_identity_keeps_the_pid_rules(
+        live_sibling, identity):
+    """
+    A stamp written before these fields existed — or one whose identity
+    cannot be compared — is judged by the pid probe exactly as before: a
+    missing field is never evidence that a live process is dead.
+    """
+    live = owner_stamp(pid=live_sibling['pid'])
+    live.update(identity)
+    assert verdict_for(live) == (
+        False, f'its owner (pid {live_sibling["pid"]}) is still running on '
+               f'this host')
+
+    dead_pid = a_dead_pid()
+    dead = owner_stamp(pid=dead_pid)
+    dead.update(identity)
+    assert verdict_for(dead) == (
+        True, f'its owning process (pid {dead_pid}) is gone')
+
+
+@pytest.mark.parametrize('changed', ['init_start', 'kernel_boot', 'ns'], ids=[
+    'container-restart', 'machine-reboot', 'other-namespace'])
+def test_pidreuse_pid_namespace_mismatch_is_a_dead_owner(
+        our_pid_namespace_is, changed):
+    """
+    When the owner's PID namespace is not ours, every process in it is gone,
+    whatever pids the new namespace hands out — so the pid is not probed.
+
+    ``container-restart`` is the shape observed live: same kernel boot and
+    even the same ``/proc/self/ns/pid`` number (the kernel recycles it), but
+    a different PID 1.  Runs everywhere: our namespace is pretended, and the
+    owner's pid is our parent, which is alive, so only rule 1 can kill it.
+    """
+    our_pid_namespace_is(FAKE_PID_NS)
+    old_namespace = {**FAKE_PID_NS, changed: 'something else'}
+    pid = os.getppid()
+
+    assert verdict_for(owner_stamp(pid=pid, pid_ns=old_namespace)) == (
+        True, f'its owner (pid {pid}) ran in a PID namespace that no longer '
+              f'exists (the container or machine restarted)')
+
+
+@pytest.mark.parametrize('recorded', [
+    dict(FAKE_PID_NS),
+    {'ns': FAKE_PID_NS['ns']},
+    {'kernel_boot': FAKE_PID_NS['kernel_boot'], 'init_start': None},
+    {'unrelated': 'x'},
+], ids=['same', 'shared-subset', 'null-component', 'nothing-shared'])
+def test_pidreuse_matching_or_incomparable_namespace_is_not_evidence(
+        our_pid_namespace_is, recorded):
+    """
+    Only components both sides could read are compared, and a namespace that
+    matches (or cannot be compared) leaves the decision to the later rules.
+    """
+    our_pid_namespace_is(FAKE_PID_NS)
+    pid = os.getppid()
+    resolve, reason = verdict_for(owner_stamp(pid=pid, pid_ns=recorded))
+
+    assert 'namespace' not in reason
+    if ON_POSIX:
+        assert (resolve, reason) == (
+            False, f'its owner (pid {pid}) is still running on this host')
+    else:
+        # Off POSIX another pid is never probed (see process_is_alive).
+        assert resolve is True
+        assert 'cannot be probed' in reason
+
+
+@pytest.mark.skipif(not ON_LINUX, reason='PID namespaces are Linux-only')
+def test_pidreuse_real_namespace_of_a_restarted_container_is_a_dead_owner(
+        live_sibling):
+    """
+    The Linux readings themselves: a stamp carrying this namespace's real
+    identity with only PID 1's start changed — what the pre-restart
+    container recorded — is dead even though its pid is alive and its start
+    time matches.
+    """
+    real = worker._process_markers()[worker.OWNER_PID_NS_KEY]
+    assert set(real) == {'kernel_boot', 'ns', 'init_start'}
+    assert real['ns'].startswith('pid:[')
+    assert real['init_start'].startswith('linux-proc:')
+    before_restart = {**real, 'init_start': an_earlier_start(
+        real['init_start'])}
+
+    resolve, reason = verdict_for(
+        sibling_stamp(live_sibling, pid_ns=before_restart))
+    assert resolve is True
+    assert 'PID namespace that no longer exists' in reason
+
+
+def test_pidreuse_stamp_records_what_this_platform_can_report():
+    """
+    ``process_owner`` carries the identity fields exactly where they can be
+    read, so a Windows stamp is shaped as it always was.
+    """
+    owner = worker.process_owner()
+    proc_start = process_identity.process_start_identity(os.getpid())
+    assert owner.get(worker.OWNER_PROC_START_KEY) == proc_start
+    if ON_LINUX:
+        assert proc_start.startswith('linux-proc:')
+        assert owner[worker.OWNER_PID_NS_KEY] == (
+            process_identity.pid_namespace_identity())
+    elif sys.platform == 'darwin':
+        assert proc_start.startswith('darwin-sysctl:')
+        assert worker.OWNER_PID_NS_KEY not in owner
+    elif not ON_POSIX:
+        assert set(owner) == {'host', 'pid', 'boot', 'at'}
+    # The process start is fixed for life, and so is the stamp's copy of it.
+    assert worker.process_owner().get(worker.OWNER_PROC_START_KEY) == (
+        proc_start)
+
+
+def test_pidreuse_identity_is_read_without_signalling_off_posix(monkeypatch):
+    """
+    The Windows rule of ``process_is_alive`` holds for the new readers too:
+    off POSIX nothing is read and nothing is signalled, and a stamp that
+    carries identity fields falls back to the old Windows verdict.
+    """
+    def explode(*args, **kwargs):                     # pragma: no cover
+        raise AssertionError('os.kill must never be called off POSIX')
+
+    monkeypatch.setattr(os, 'name', 'nt')
+    monkeypatch.setattr(os, 'kill', explode)
+    # Re-read this process's markers as a Windows process would.
+    monkeypatch.setattr(worker, '_process_markers_cache', {})
+
+    assert process_identity.process_start_identity(os.getpid()) is None
+    assert process_identity.pid_namespace_identity() is None
+    assert process_identity.same_process('linux-proc:5', os.getpid()) is None
+    assert set(worker.process_owner()) == {'host', 'pid', 'boot', 'at'}
+
+    other = os.getpid() + 1
+    resolve, reason = verdict_for(owner_stamp(
+        pid=other, proc_start='linux-proc:5', pid_ns=dict(FAKE_PID_NS)))
+    assert resolve is True
+    assert reason == (f"pid {other} is not this process and liveness cannot "
+                      f"be probed on 'nt'")
+    assert verdict_for(owner_stamp(pid=os.getpid()))[0] is True
+
+
+@pytest.mark.parametrize('comm', [
+    b'gunicorn', b'gunicorn: worker [config.wsgi]', b'evil) 9 9 (x', b')',
+])
+def test_pidreuse_proc_stat_start_time_survives_hostile_process_names(comm):
+    """
+    ``/proc/<pid>/stat`` field 2 is the process name in parentheses, and a
+    process may name itself anything — spaces and ')' included.  Pure
+    parsing, so it runs on every platform.
+    """
+    after_comm = ['S'] + ['0'] * 18 + ['401395'] + ['0'] * 30   # fields 3..52
+    line = b'24 (' + comm + b') ' + ' '.join(after_comm).encode() + b'\n'
+
+    assert process_identity._start_from_proc_stat(line, 24) == (
+        'linux-proc:401395')
+    # A line about another pid, a truncated line and garbage are no evidence.
+    assert process_identity._start_from_proc_stat(line, 25) is None
+    assert process_identity._start_from_proc_stat(line[:40], 24) is None
+    assert process_identity._start_from_proc_stat(b'garbage', 24) is None
 
 
 # ===========================================================================

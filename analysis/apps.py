@@ -16,7 +16,11 @@ in-process job worker gets its two boot-time chores:
    That scoping is not optional — the shipped production default is
    ``gunicorn --workers 2`` (``docker/entrypoint.sh``), so ``ready()`` runs
    once per worker process, and a worker the arbiter has just replaced must
-   never resolve its sibling's live analysis.  See
+   never resolve its sibling's live analysis.  Nor may a pid alone pass for a
+   live owner: a restarted container reuses the same pids in a fresh PID
+   namespace, so the stamp also records the owner's start time and PID
+   namespace where the platform can report them
+   (:mod:`analysis.process_identity`).  See
    :func:`analysis.worker.recover_interrupted_jobs`.
 
 2. **Warm-up.**  Loading YOLO and the U-Net takes several seconds.  Doing it
