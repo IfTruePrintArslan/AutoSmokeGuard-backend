@@ -62,8 +62,10 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.platypus import (
+    CondPageBreak,
     HRFlowable,
     Image as RLImage,
+    KeepTogether,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -206,6 +208,20 @@ MAX_IMAGE_EDGE_PX = 900
 
 _FRAME_NUMBER_RE = re.compile(r'(\d+)')
 
+#: Characters a long filename may wrap *after* -- its natural word
+#: boundaries -- so a value too wide for its cell reads "sample_truck_" /
+#: "smoking.mp4" rather than "sample_truck_smoki" / "ng.mp4" (see
+#: :func:`_break_lines`).
+_FILENAME_BREAK_AFTER = frozenset('_-./\\ ')
+
+#: Left/right padding of the summary key/value grid's cells, in points --
+#: shared with the width the source filename is wrapped to.
+_KV_CELL_PADDING = 5
+
+#: Detection rows the "Detections" heading must have room to keep below it
+#: (plus the table header) before the section is pushed to the next page.
+_DETECTION_ROWS_KEPT_WITH_HEADING = 3
+
 #: Reserved key the analysis worker stashes pipeline-run facts (device,
 #: segmenter mode, the annotated-frame list) under, inside the frozen
 #: ``settings_snapshot`` JSON — mirrors ``analysis.services.RUNTIME_KEY``.
@@ -225,7 +241,51 @@ def _esc(text):
     return _xml_escape(str(text if text is not None else ''))
 
 
-def _truncate(text, limit=52, field_name='filename', fontname=UNICODE_FONT_BOLD):
+def _break_lines(text, max_width, measure):
+    """
+    Break *text* into lines no wider than *max_width*, as measured by
+    *measure* (``text -> points``), for a ``Paragraph`` to join with
+    ``<br/>``.
+
+    ``reportlab`` itself only wraps at whitespace and otherwise splits a long
+    word wherever the line happens to run out, mid-word. Filenames rarely
+    contain spaces, so breaks are placed here instead, greedily and only
+    right after a :data:`_FILENAME_BREAK_AFTER` character. A single segment
+    wider than a whole line is the one case split by character, as a last
+    resort -- so every line fits and the value can never overflow its cell.
+    """
+    segments, current = [], ''
+    for ch in text:
+        current += ch
+        if ch in _FILENAME_BREAK_AFTER:
+            segments.append(current)
+            current = ''
+    if current:
+        segments.append(current)
+
+    lines, line = [], ''
+    for segment in segments:
+        if measure(line + segment) <= max_width:
+            line += segment
+            continue
+        if line:
+            lines.append(line)
+            line = ''
+        if measure(segment) <= max_width:
+            line = segment
+            continue
+        for ch in segment:
+            if line and measure(line + ch) > max_width:
+                lines.append(line)
+                line = ''
+            line += ch
+    if line:
+        lines.append(line)
+    return lines
+
+
+def _truncate(text, limit=52, field_name='filename', fontname=UNICODE_FONT_BOLD,
+              font_size=None, max_width=None):
     """
     Truncate long filenames with an ellipsis rather than overflow a cell.
 
@@ -234,19 +294,53 @@ def _truncate(text, limit=52, field_name='filename', fontname=UNICODE_FONT_BOLD)
     ``kv_value_unicode`` in :func:`_styles`) -- so any character the
     embedded font cannot show becomes a visible marker rather than a silent
     ``.notdef`` box, before the length-based truncation below ever runs.
+
+    Given *max_width* (and the *font_size* it is drawn at), the result is
+    also pre-wrapped to that width at the filename's natural break points
+    (see :func:`_break_lines`), lines joined with ``<br/>``.
     """
     text = _prepare_unicode_text(text, field_name, fontname=fontname)
-    if len(text) <= limit:
+    if len(text) > limit:
+        text = text[:max(0, limit - 1)] + '…'
+    if max_width is None:
         return _esc(text)
-    return _esc(text[:max(0, limit - 1)] + '…')
+    lines = _break_lines(
+        text, max_width,
+        lambda value: pdfmetrics.stringWidth(value, fontname, font_size),
+    )
+    return '<br/>'.join(_esc(line) for line in lines)
 
 
 def _fmt_dt(value):
-    """``2026-09-21 14:03:11`` in the local timezone, or an em dash."""
+    """
+    ``2026-09-21 14:03:11 UTC`` -- in the configured ``TIME_ZONE``, always
+    labelled with that zone, since the web UI shows the same instants in the
+    viewer's local time and an unlabelled clock time cannot be reconciled
+    with it -- or an em dash.
+    """
     if not value:
         return '—'
-    local = timezone.localtime(value) if timezone.is_aware(value) else value
-    return local.strftime('%Y-%m-%d %H:%M:%S')
+    if timezone.is_naive(value):
+        # Only reachable with USE_TZ off, where Django defines a naive value
+        # as being in the default time zone.
+        value = timezone.make_aware(value, timezone.get_default_timezone())
+    local = timezone.localtime(value)
+    return f"{local.strftime('%Y-%m-%d %H:%M:%S')} {_zone_label(local)}"
+
+
+def _zone_label(value):
+    """
+    ``UTC`` / ``PKT`` -- the zone abbreviation of the aware datetime
+    *value* -- or a ``UTC+05:30``-style offset where the zone has no
+    alphabetic abbreviation (several IANA zones only have ``+05``).
+    """
+    name = value.tzname() or ''
+    if name.isalpha():
+        return name
+    minutes = int(value.utcoffset().total_seconds() // 60)
+    sign = '+' if minutes >= 0 else '-'
+    hours, minutes = divmod(abs(minutes), 60)
+    return f'UTC{sign}{hours:02d}:{minutes:02d}'
 
 
 def _fmt_pct(value):
@@ -461,6 +555,30 @@ def _load_scaled_image(absolute_path, max_width_pt, max_edge_px=MAX_IMAGE_EDGE_P
 # Section builders — each returns a list of flowables.
 # ---------------------------------------------------------------------------
 
+def _heading(title, styles):
+    """A section heading plus the gap below it (*title* is markup)."""
+    return [Paragraph(title, styles['h2']), Spacer(1, 2 * mm)]
+
+
+def _kept_with_heading(title, styles, lead, rest=()):
+    """
+    A section whose heading can never end a page: the heading is kept on
+    the same page as *lead* -- the section's opening, unbreakable block(s) --
+    moving to the next page together if they do not both fit. *rest* follows
+    outside the keep and is free to flow on to later pages.
+    """
+    return [KeepTogether(_heading(title, styles) + list(lead))] + list(rest)
+
+
+def _stacked_height(flowables, width=CONTENT_WIDTH):
+    """Height *flowables* take stacked in a frame *width* wide, spacing included."""
+    total = 0.0
+    for flowable in flowables:
+        total += flowable.wrap(width, PAGE_SIZE[1])[1]
+        total += flowable.getSpaceBefore() + flowable.getSpaceAfter()
+    return total
+
+
 def _cover_thumbnail(analysis, max_width=42 * mm):
     """A small preview thumbnail for the cover, or ``None`` if unavailable."""
     if not analysis.preview_path:
@@ -522,12 +640,20 @@ def _summary_section(analysis, media):
     resolution = f'{media.width}x{media.height}' if media.width and media.height else '—'
     duration = _fmt_seconds(media.duration_seconds) if media.duration_seconds else '—'
     elapsed = analysis.duration_seconds
+    col = CONTENT_WIDTH / 4.0
+    filename_style = styles['kv_value_unicode']
 
     pairs = [
         # 'Source file' is the one user-supplied value here (an uploaded
         # filename), so it alone is drawn in the embedded Unicode font
-        # rather than plain 'kv_value' -- see _truncate().
-        ('Source file', _truncate(media.filename), 'kv_value_unicode'),
+        # rather than plain 'kv_value' -- see _truncate(). It is also
+        # pre-wrapped to its cell at the filename's own break points, since
+        # the cell is narrow and reportlab would otherwise split it mid-word.
+        ('Source file', _truncate(
+            media.filename, fontname=filename_style.fontName,
+            font_size=filename_style.fontSize,
+            max_width=col - 2 * _KV_CELL_PADDING,
+        ), 'kv_value_unicode'),
         ('Media type', _esc((media.media_type or '').title() or '—'), 'kv_value'),
         ('Resolution', resolution, 'kv_value'),
         ('Duration', duration, 'kv_value'),
@@ -552,13 +678,12 @@ def _summary_section(analysis, media):
             row.extend(['', ''])
         rows.append(row)
 
-    col = CONTENT_WIDTH / 4.0
     table = Table(rows, colWidths=[col, col, col, col], hAlign='LEFT')
     table.setStyle(TableStyle([
         ('GRID', (0, 0), (-1, -1), 0.4, RULE),
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('LEFTPADDING', (0, 0), (-1, -1), 5),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 5),
+        ('LEFTPADDING', (0, 0), (-1, -1), _KV_CELL_PADDING),
+        ('RIGHTPADDING', (0, 0), (-1, -1), _KV_CELL_PADDING),
         ('TOPPADDING', (0, 0), (-1, -1), 3.5),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
     ]))
@@ -573,10 +698,7 @@ def _summary_section(analysis, media):
         ('LEFTPADDING', (0, 0), (-1, -1), 0),
     ]))
 
-    return [
-        Paragraph('Summary', styles['h2']), Spacer(1, 2 * mm),
-        table, Spacer(1, 2 * mm), severity_row,
-    ]
+    return _kept_with_heading('Summary', styles, [table, Spacer(1, 2 * mm), severity_row])
 
 
 def _severity_section(analysis):
@@ -603,10 +725,9 @@ def _severity_section(analysis):
         ('RIGHTPADDING', (0, 0), (-1, -1), 2),
     ]))
 
-    return [
-        Paragraph('Severity Distribution', styles['h2']), Spacer(1, 2 * mm),
-        bar, Spacer(1, 3 * mm), legend,
-    ]
+    return _kept_with_heading(
+        'Severity Distribution', styles, [bar, Spacer(1, 3 * mm), legend],
+    )
 
 
 def _annotated_frame_paths(analysis, limit):
@@ -676,7 +797,6 @@ def _gather_annotated_frames(analysis, limit=MAX_ANNOTATED_FRAMES):
 
 def _evidence_section(analysis):
     styles = _styles()
-    heading = [Paragraph('Annotated Evidence', styles['h2']), Spacer(1, 2 * mm)]
 
     try:
         frames = _gather_annotated_frames(analysis)
@@ -688,7 +808,9 @@ def _evidence_section(analysis):
         frames = []
 
     if not frames:
-        return heading + [Paragraph('No annotated frames are available for this analysis.', styles['muted'])]
+        return _kept_with_heading('Annotated Evidence', styles, [
+            Paragraph('No annotated frames are available for this analysis.', styles['muted']),
+        ])
 
     cell_width = (CONTENT_WIDTH - 4 * mm) / 2.0
     grid_rows = []
@@ -715,20 +837,26 @@ def _evidence_section(analysis):
         current_row.append('')
         grid_rows.append(current_row)
 
-    table = Table(grid_rows, colWidths=[cell_width + 4 * mm, cell_width + 4 * mm], hAlign='LEFT')
-    table.setStyle(TableStyle([
+    # One single-row table per grid row (identical to one table split at
+    # its row boundaries, which is all an image grid can do anyway), so the
+    # heading can be kept with exactly the first row of frames.
+    grid_style = TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('LEFTPADDING', (0, 0), (-1, -1), 2),
         ('RIGHTPADDING', (0, 0), (-1, -1), 2),
         ('TOPPADDING', (0, 0), (-1, -1), 4),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 9),
-    ]))
-    return heading + [table]
+    ])
+    row_tables = []
+    for grid_row in grid_rows:
+        row_table = Table([grid_row], colWidths=[cell_width + 4 * mm, cell_width + 4 * mm], hAlign='LEFT')
+        row_table.setStyle(grid_style)
+        row_tables.append(row_table)
+    return _kept_with_heading('Annotated Evidence', styles, row_tables[:1], row_tables[1:])
 
 
 def _detections_section(analysis):
     styles = _styles()
-    heading = [Paragraph('Detections', styles['h2']), Spacer(1, 2 * mm)]
 
     total = analysis.vehicles.count()
     if total == 0:
@@ -742,7 +870,7 @@ def _detections_section(analysis):
             ('TOPPADDING', (0, 0), (-1, -1), 9),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 9),
         ]))
-        return heading + [panel]
+        return _kept_with_heading('Detections', styles, [panel])
 
     vehicles = list(
         analysis.vehicles.prefetch_related('smoke_regions').all()[:MAX_DETECTION_ROWS]
@@ -770,8 +898,7 @@ def _detections_section(analysis):
     ]
     col_widths = [CONTENT_WIDTH * w for w in col_widths]
 
-    table = Table(rows, colWidths=col_widths, repeatRows=1, hAlign='LEFT')
-    style = [
+    base_style = [
         ('BACKGROUND', (0, 0), (-1, 0), INK),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
@@ -783,18 +910,33 @@ def _detections_section(analysis):
         ('TOPPADDING', (0, 0), (-1, -1), 3.5),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
     ]
+    style = list(base_style)
     for row_index in range(1, len(rows)):
         if row_index % 2 == 0:
             style.append(('BACKGROUND', (0, row_index), (-1, row_index), ZEBRA_BG))
+    table = Table(rows, colWidths=col_widths, repeatRows=1, hAlign='LEFT')
     table.setStyle(TableStyle(style))
 
-    blocks = heading + [table]
+    lead = _heading('Detections', styles)
     if total > MAX_DETECTION_ROWS:
-        blocks.append(Spacer(1, 1.5 * mm))
-        blocks.append(Paragraph(
-            f'…and {total - MAX_DETECTION_ROWS} more detection(s), not shown.',
-            styles['muted'],
-        ))
+        # Stated up front, before the table, so nobody reads a capped table
+        # as the complete result. The cap itself stays: it is what keeps a
+        # long video from producing a several-hundred-page PDF.
+        lead += [
+            Paragraph(
+                f'Showing the first {MAX_DETECTION_ROWS} of {total} detections — '
+                'full data in the AutoSmokeGuard web app / API.',
+                styles['muted'],
+            ),
+            Spacer(1, 1.5 * mm),
+        ]
+
+    # The table is far too long to keep together with its heading, so only
+    # demand room for the heading, the header row and the first few rows:
+    # less than that left on the page and the section starts on the next.
+    probe = Table(rows[:1 + _DETECTION_ROWS_KEPT_WITH_HEADING], colWidths=col_widths)
+    probe.setStyle(TableStyle(base_style))
+    blocks = [CondPageBreak(_stacked_height(lead + [probe]))] + lead + [table]
     if analysis.total_smoke == 0:
         blocks.append(Spacer(1, 1.5 * mm))
         blocks.append(Paragraph(
@@ -875,7 +1017,7 @@ def _methodology_section(analysis):
         ('TOPPADDING', (0, 0), (-1, -1), 3.5),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
     ]))
-    return [Paragraph('Methodology &amp; Thresholds', styles['h2']), Spacer(1, 2 * mm), table]
+    return _kept_with_heading('Methodology &amp; Thresholds', styles, [table])
 
 
 def _disclaimer_section():
