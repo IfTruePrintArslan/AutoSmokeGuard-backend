@@ -21,6 +21,7 @@ from common.permissions import is_app_admin as _is_admin
 from common.exceptions import error_response
 from system_config.models import SystemSetting
 
+from .filters import MediaFilterSet
 from .models import MEDIA_TYPE_CHOICES, UploadedMedia
 from .serializers import UploadedMediaSerializer, UploadSerializer
 from .services import UploadError, store_upload
@@ -134,6 +135,7 @@ class MediaListView(generics.ListAPIView):
     """``GET /api/media`` — the caller's uploads (or everyone's, for an admin)."""
 
     serializer_class = UploadedMediaSerializer
+    filterset_class = MediaFilterSet
 
     @extend_schema(
         summary='List media',
@@ -157,11 +159,6 @@ class MediaListView(generics.ListAPIView):
             return UploadedMedia.objects.none()
 
         queryset = _owned_queryset(self.request.user)
-
-        media_type = self.request.query_params.get('media_type')
-        if media_type in _VALID_MEDIA_TYPES:
-            queryset = queryset.filter(media_type=media_type)
-
         queryset = queryset.select_related('user')
         return _with_latest_analysis(queryset).order_by('-upload_timestamp')
 
