@@ -565,6 +565,8 @@ CORS_ALLOWED_ORIGINS = [
 ]
 
 CORS_ALLOW_CREDENTIALS = True
+# Browsers hide non-safelisted response headers from cross-origin JS; the SPA reads the report download filename from this one.
+CORS_EXPOSE_HEADERS = ['Content-Disposition']
 
 
 # ---------------------------------------------------------------------------
