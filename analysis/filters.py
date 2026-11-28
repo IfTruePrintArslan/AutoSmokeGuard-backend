@@ -22,7 +22,10 @@ every filter here is written with the query plan in mind:
 than a silently ignored parameter, so a typo in the front end surfaces
 immediately instead of quietly serving the wrong order.
 """
+from datetime import datetime, time, timedelta, timezone as dt_timezone
+
 import django_filters
+from django import forms
 
 from .models import STATUS_CHOICES, AnalysisResult, DetectedVehicle
 
@@ -53,6 +56,19 @@ VEHICLE_TYPE_FILTER_CHOICES = (
 )
 
 
+class _TzOffsetField(forms.IntegerField):
+    """Whole minutes east of UTC; the real-world range is -12:00..+14:00."""
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault('min_value', -840)
+        kwargs.setdefault('max_value', 840)
+        super().__init__(*args, **kwargs)
+
+
+class _TzOffsetFilter(django_filters.Filter):
+    field_class = _TzOffsetField
+
+
 class AnalysisFilterSet(django_filters.FilterSet):
     """
     Filters shared by ``GET /api/analysis`` and ``GET /api/history``.
@@ -75,14 +91,20 @@ class AnalysisFilterSet(django_filters.FilterSet):
         help_text='Keep analyses containing at least one vehicle of this type.',
     )
     date_from = django_filters.DateFilter(
-        field_name='created_at',
-        lookup_expr='date__gte',
-        help_text='Inclusive lower bound on the run date (YYYY-MM-DD).',
+        method='filter_date_from',
+        help_text='Inclusive lower bound on the run date (YYYY-MM-DD). The '
+                  'day is the UTC day unless tz_offset is also sent.',
     )
     date_to = django_filters.DateFilter(
-        field_name='created_at',
-        lookup_expr='date__lte',
-        help_text='Inclusive upper bound on the run date (YYYY-MM-DD).',
+        method='filter_date_to',
+        help_text='Inclusive upper bound on the run date (YYYY-MM-DD). The '
+                  'day is the UTC day unless tz_offset is also sent.',
+    )
+    tz_offset = _TzOffsetFilter(
+        method='filter_noop',
+        help_text='Minutes east of UTC of the client (UTC+5 is 300, UTC-5 is '
+                  '-300; JS: -new Date().getTimezoneOffset()), range '
+                  '-840..840. Makes date_from/date_to local calendar days.',
     )
     search = django_filters.CharFilter(
         field_name='media__filename',
@@ -97,7 +119,30 @@ class AnalysisFilterSet(django_filters.FilterSet):
     class Meta:
         model = AnalysisResult
         fields = ('status', 'severity', 'vehicle_type', 'date_from',
-                  'date_to', 'search', 'ordering')
+                  'date_to', 'tz_offset', 'search', 'ordering')
+
+    def _day_start_utc(self, day):
+        """UTC instant of local midnight at the start of ``day``."""
+        offset = self.form.cleaned_data.get('tz_offset') or 0
+        local = datetime.combine(day, time.min, tzinfo=dt_timezone.utc)
+        return local - timedelta(minutes=offset)
+
+    def filter_noop(self, queryset, name, value):
+        """tz_offset only modifies date_from/date_to; it filters nothing."""
+        return queryset
+
+    def filter_date_from(self, queryset, name, value):
+        """``created_at`` on or after the start of ``value`` (client's day)."""
+        if not value:
+            return queryset
+        return queryset.filter(created_at__gte=self._day_start_utc(value))
+
+    def filter_date_to(self, queryset, name, value):
+        """``created_at`` before the start of the day after ``value``."""
+        if not value:
+            return queryset
+        return queryset.filter(
+            created_at__lt=self._day_start_utc(value + timedelta(days=1)))
 
     def filter_vehicle_type(self, queryset, name, value):
         """
