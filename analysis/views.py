@@ -404,9 +404,19 @@ class HistoryView(AnalysisListView):
                              description='pending | queued | running | done | '
                                          'failed'),
             OpenApiParameter('date_from', OpenApiTypes.DATE,
-                             description='Inclusive, YYYY-MM-DD.'),
+                             description='Inclusive, YYYY-MM-DD. UTC day unless '
+                                         'tz_offset is sent.'),
             OpenApiParameter('date_to', OpenApiTypes.DATE,
-                             description='Inclusive, YYYY-MM-DD.'),
+                             description='Inclusive, YYYY-MM-DD. UTC day unless '
+                                         'tz_offset is sent.'),
+            OpenApiParameter('tz_offset', OpenApiTypes.INT,
+                             description='Optional client offset in minutes '
+                                         'east of UTC (UTC+5 = 300; JS '
+                                         '-new Date().getTimezoneOffset()), '
+                                         '-840..840. With it, date_from/'
+                                         'date_to are local calendar days. '
+                                         'Out of range or non-integer is a '
+                                         '400.'),
             OpenApiParameter('search', OpenApiTypes.STR,
                              description='Substring of the source filename.'),
             OpenApiParameter('ordering', OpenApiTypes.STR,
