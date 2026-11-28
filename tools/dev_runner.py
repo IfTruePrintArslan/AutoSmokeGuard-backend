@@ -1738,7 +1738,11 @@ class Launcher:
     def web_env(self):
         extra = {
             'VITE_API_PROXY': self.api_url,
-            'VITE_API_URL': self.api_url,
+            # The frontend's tracked .env.development pins VITE_API_BASE_URL to
+            # http://127.0.0.1:8000.  Process env wins over .env files, so an
+            # empty value makes the SPA use relative /api and /media URLs,
+            # which Vite proxies to VITE_API_PROXY (the port actually chosen).
+            'VITE_API_BASE_URL': '',
             'BROWSER': 'none',
         }
         if style.enabled:
@@ -1927,7 +1931,12 @@ class Launcher:
         if crashed is not None:
             step.problem('stopped after the %s server died' % crashed.label)
         else:
-            step.done('both servers stopped cleanly')
+            if self.wants_backend and self.wants_frontend:
+                step.done('both servers stopped cleanly')
+            elif self.wants_backend:
+                step.done('API server stopped cleanly')
+            else:
+                step.done('web server stopped cleanly')
 
     def shutdown(self):
         """Stop every child. Idempotent, safe from any exit path."""

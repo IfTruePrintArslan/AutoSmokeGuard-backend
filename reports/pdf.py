@@ -36,10 +36,20 @@ embedded Unicode TrueType font instead -- DejaVu Sans / DejaVu Sans Bold,
 vendored at ``reports/fonts/`` under the permissive Bitstream Vera licence
 (``reports/fonts/LICENSE_DEJAVU.txt``) -- so they render correctly on any
 machine, independent of whatever fonts happen to be installed on the server.
-DejaVu's own coverage stops short of CJK ideographs and most complex emoji;
-any character the embedded font cannot show is swapped for a visible
-``�`` marker (never a silent ``.notdef`` box) and logged by name of the
-field it came from -- see :func:`_prepare_unicode_text`.
+
+DejaVu's own coverage stops short of CJK, so runs of Chinese, Japanese or
+Korean characters inside those fields switch, per run, to one of
+``reportlab``'s built-in CID faces (``STSong-Light`` / ``HeiseiKakuGo-W5`` /
+``HYSMyeongJo-Medium``) via ``<font>`` markup -- see :func:`_unicode_markup`.
+Those faces ship with ``reportlab`` and need no font file, but unlike DejaVu
+they are *referenced*, not embedded: the glyphs come from the viewer, which
+substitutes a CJK system font (Acrobat may instead offer its Asian font
+pack). The text itself is stored as UTF-16, so search, copy/paste and
+``pdftotext`` recover it exactly either way. Any character no available font
+can show (most emoji, supplementary-plane ideographs, scripts neither covers)
+is swapped for a visible ``�`` marker (never a silent ``.notdef`` box) and
+logged by name of the field it came from -- see
+:func:`_prepare_unicode_text`.
 """
 import logging
 import os
@@ -59,11 +69,14 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as pdfcanvas
 from reportlab.platypus import (
+    CondPageBreak,
     HRFlowable,
     Image as RLImage,
+    KeepTogether,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -91,6 +104,59 @@ _FONT_DIR = Path(__file__).resolve().parent / 'fonts'
 UNICODE_FONT = 'DejaVuSans'
 UNICODE_FONT_BOLD = 'DejaVuSans-Bold'
 
+#: reportlab's built-in CJK CID faces, used as a per-character-run fallback
+#: for the CJK text DejaVu Sans has no glyphs for (see :func:`_glyph_face`).
+#: They ship with reportlab itself -- metrics plus the Adobe ``Uni*-UCS2-H``
+#: CMaps -- so no font file is vendored; text is written as UTF-16 code
+#: units, so copy/paste and ``pdftotext`` recover it exactly.
+CJK_FONT_CHINESE = 'STSong-Light'
+CJK_FONT_JAPANESE = 'HeiseiKakuGo-W5'
+CJK_FONT_KOREAN = 'HYSMyeongJo-Medium'
+
+#: For each CJK face, a stdlib codec whose repertoire stands in for the
+#: face's Adobe character collection: Adobe-GB1 covers GBK, Adobe-Japan1
+#: covers cp932 (JIS X 0208 plus the NEC/IBM extensions) and Adobe-Korea1
+#: covers cp949 (all 11,172 Hangul syllables plus the KS X 1001 hanja). A
+#: character that does not encode is treated as missing from that face, so
+#: e.g. a simplified-Chinese-only ideograph is never handed to the Japanese
+#: face (which has no glyph for it) and an unencodable character becomes the
+#: visible marker instead of a silent box.
+_CJK_FACE_CODECS = {
+    CJK_FONT_CHINESE: 'gbk',
+    CJK_FONT_JAPANESE: 'cp932',
+    CJK_FONT_KOREAN: 'cp949',
+}
+
+_KANA, _HANGUL, _HAN = 'kana', 'hangul', 'han'
+
+#: ``(first, last, script)`` codepoint ranges routed to a CJK face. ``_HAN``
+#: covers ideographs together with the shared CJK punctuation, symbols and
+#: fullwidth forms, which take whichever face the surrounding text suggests
+#: (see :func:`_han_face`). Only the Basic Multilingual Plane is
+#: listed: the faces' ``UCS2`` encodings cannot address anything above
+#: U+FFFF, so supplementary-plane ideographs fall through to the marker.
+_CJK_RANGES = (
+    (0x1100, 0x11FF, _HANGUL),   # Hangul Jamo
+    (0x2E80, 0x2FDF, _HAN),      # CJK / Kangxi radicals
+    (0x2FF0, 0x303F, _HAN),      # ideographic description, CJK symbols & punctuation
+    (0x3040, 0x30FF, _KANA),     # Hiragana, Katakana
+    (0x3100, 0x312F, _HAN),      # Bopomofo
+    (0x3130, 0x318F, _HANGUL),   # Hangul compatibility jamo
+    (0x3190, 0x31EF, _HAN),      # Kanbun, Bopomofo ext., CJK strokes
+    (0x31F0, 0x31FF, _KANA),     # Katakana phonetic extensions
+    (0x3200, 0x33FF, _HAN),      # enclosed CJK letters, CJK compatibility
+    (0x3400, 0x4DBF, _HAN),      # CJK Unified Ideographs Extension A
+    (0x4E00, 0x9FFF, _HAN),      # CJK Unified Ideographs
+    (0xA960, 0xA97F, _HANGUL),   # Hangul Jamo Extended-A
+    (0xAC00, 0xD7FF, _HANGUL),   # Hangul syllables, Jamo Extended-B
+    (0xF900, 0xFAFF, _HAN),      # CJK compatibility ideographs
+    (0xFE30, 0xFE4F, _HAN),      # CJK compatibility forms
+    (0xFF00, 0xFF64, _HAN),      # fullwidth ASCII, halfwidth CJK punctuation
+    (0xFF65, 0xFF9F, _KANA),     # halfwidth Katakana
+    (0xFFA0, 0xFFDC, _HANGUL),   # halfwidth Hangul
+    (0xFFE0, 0xFFEE, _HAN),      # fullwidth symbols
+)
+
 #: Character shown in place of any codepoint the embedded font cannot draw
 #: (see :func:`_prepare_unicode_text`) -- visible corruption, signalling that
 #: something was lost, rather than an unreadable ``.notdef`` box that reads as
@@ -100,43 +166,125 @@ _UNSUPPORTED_CHAR_MARKER = '�'
 
 def _register_unicode_fonts():
     """
-    Register the embedded DejaVu Sans faces with ``reportlab``, once per
-    process.
+    Register the embedded DejaVu Sans faces and the built-in CJK CID faces
+    with ``reportlab``, once per process.
 
     Idempotent on purpose: this module can be imported more than once under
     the test runner / autoreload, and there is no reason to re-parse a ~700kB
-    TTF on every call.
+    TTF on every call. Registering a face does not put it in every PDF --
+    ``reportlab`` only writes the fonts a document actually draws with, so a
+    report with no CJK text carries no CJK font objects.
     """
-    if UNICODE_FONT in pdfmetrics.getRegisteredFontNames():
-        return
-    pdfmetrics.registerFont(TTFont(UNICODE_FONT, str(_FONT_DIR / 'DejaVuSans.ttf')))
-    pdfmetrics.registerFont(TTFont(UNICODE_FONT_BOLD, str(_FONT_DIR / 'DejaVuSans-Bold.ttf')))
-    pdfmetrics.registerFontFamily(
-        UNICODE_FONT, normal=UNICODE_FONT, bold=UNICODE_FONT_BOLD,
-        italic=UNICODE_FONT, boldItalic=UNICODE_FONT_BOLD,
-    )
+    registered = pdfmetrics.getRegisteredFontNames()
+    if UNICODE_FONT not in registered:
+        pdfmetrics.registerFont(TTFont(UNICODE_FONT, str(_FONT_DIR / 'DejaVuSans.ttf')))
+        pdfmetrics.registerFont(TTFont(UNICODE_FONT_BOLD, str(_FONT_DIR / 'DejaVuSans-Bold.ttf')))
+        pdfmetrics.registerFontFamily(
+            UNICODE_FONT, normal=UNICODE_FONT, bold=UNICODE_FONT_BOLD,
+            italic=UNICODE_FONT, boldItalic=UNICODE_FONT_BOLD,
+        )
+    for face in _CJK_FACE_CODECS:
+        if face in registered:
+            continue
+        pdfmetrics.registerFont(UnicodeCIDFont(face))
+        # The CID faces have no bold/italic variants; map the family onto
+        # itself so a run inside <b>/<i> markup still resolves to a font.
+        pdfmetrics.registerFontFamily(
+            face, normal=face, bold=face, italic=face, boldItalic=face,
+        )
 
 
 _register_unicode_fonts()
 
 
+def _cjk_script(ch):
+    """``'kana'`` / ``'hangul'`` / ``'han'`` for a CJK character, else ``None``."""
+    code = ord(ch)
+    if code < 0x1100 or code > 0xFFEE:
+        return None
+    for first, last, script in _CJK_RANGES:
+        if first <= code <= last:
+            return script
+    return None
+
+
+def _han_face(text):
+    """
+    The preferred face for the ambiguous CJK characters in *text* --
+    ideographs and shared punctuation, which on their own could be Chinese,
+    Japanese or Korean. The rest of the value decides: any kana means
+    Japanese, otherwise any Hangul means Korean, otherwise Chinese, whose
+    GBK-sized repertoire is the broadest and so the safest default.
+    """
+    scripts = {_cjk_script(c) for c in text}
+    if _KANA in scripts:
+        return CJK_FONT_JAPANESE
+    if _HANGUL in scripts:
+        return CJK_FONT_KOREAN
+    return CJK_FONT_CHINESE
+
+
+def _cjk_face_covers(face, ch):
+    try:
+        ch.encode(_CJK_FACE_CODECS[face])
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _glyph_face(ch, fontname, han_face):
+    """
+    The font to draw *ch* in: ``None`` for the base font *fontname*, a CJK
+    face name, or ``False`` when no available font has the character.
+
+    Kana prefers the Japanese face, Hangul the Korean one, and everything
+    else CJK *han_face* (see :func:`_han_face`); the remaining faces follow
+    as fallbacks, so e.g. a simplified-Chinese ideograph inside a Japanese
+    filename still lands on a face that has it. CJK characters go to a CJK
+    face even where DejaVu happens to have a glyph, so a run of CJK text is
+    set in one consistent face.
+    """
+    script = _cjk_script(ch)
+    if script is not None:
+        if script == _KANA:
+            preferred = CJK_FONT_JAPANESE
+        elif script == _HANGUL:
+            preferred = CJK_FONT_KOREAN
+        else:
+            preferred = han_face
+        for face in [preferred] + [f for f in _CJK_FACE_CODECS if f != preferred]:
+            if _cjk_face_covers(face, ch):
+                return face
+    if ord(ch) in pdfmetrics.getFont(fontname).face.charToGlyph:
+        return None
+    return False
+
+
 def _unsupported_chars(text, fontname):
-    """The subset of characters in *text* the registered font *fontname* has no glyph for."""
-    glyphs = pdfmetrics.getFont(fontname).face.charToGlyph
-    return sorted({ch for ch in text if ord(ch) not in glyphs})
+    """
+    The subset of characters in *text* that neither the registered font
+    *fontname* nor any CJK fallback face can draw.
+    """
+    han_face = _han_face(text)
+    return sorted({ch for ch in text if _glyph_face(ch, fontname, han_face) is False})
 
 
 def _prepare_unicode_text(text, field_name, fontname=UNICODE_FONT):
     """
     Coerce *text* to ``str`` and make it safe to draw in *fontname*.
 
-    Every character the font has no glyph for is replaced with a visible
-    ``�`` marker -- degrading loudly, never a silent ``.notdef`` box --
-    and a single warning naming *field_name* and the exact characters lost is
+    Every character that neither the font nor a CJK fallback face (see
+    :func:`_glyph_face`) has a glyph for is replaced with a visible ``�``
+    marker -- degrading loudly, never a silent ``.notdef`` box -- and a
+    single warning naming *field_name* and the exact characters lost is
     logged. DejaVu Sans covers Latin-1/Latin Extended, Cyrillic, Greek,
-    Hebrew and the core Arabic block (so plain-language Arabic/Urdu survives,
-    which is the case this fix exists for) but not CJK ideographs or most
-    complex emoji -- those are the realistic cases this fallback covers.
+    Hebrew and the core Arabic block (so plain-language Arabic/Urdu survives)
+    and the CJK faces cover Chinese, Japanese and Korean; what is left for
+    the marker is mainly emoji, scripts neither covers, and supplementary-
+    plane ideographs.
+
+    Returns plain text: pass it through :func:`_unicode_markup` to get the
+    escaped ``Paragraph`` markup that actually switches fonts per run.
     """
     text = str(text) if text is not None else ''
     if not text:
@@ -145,14 +293,50 @@ def _prepare_unicode_text(text, field_name, fontname=UNICODE_FONT):
     if not bad:
         return text
     logger.warning(
-        "Field %s contains %d character(s) unsupported by the embedded "
-        "report font %r; rendering them as %r: %r",
+        "Field %s contains %d character(s) unsupported by the report fonts "
+        "(%r plus the CJK fallback faces); rendering them as %r: %r",
         field_name, len(bad), fontname, _UNSUPPORTED_CHAR_MARKER, ''.join(bad),
     )
     unsupported = set(bad)
     return ''.join(
         ch if ch not in unsupported else _UNSUPPORTED_CHAR_MARKER for ch in text
     )
+
+
+def _font_runs(text, fontname):
+    """
+    Split *text* into ``[(face, chunk), ...]`` maximal runs sharing a font,
+    where *face* is ``None`` for the base font *fontname* or a CJK face name.
+
+    Expects text already passed through :func:`_prepare_unicode_text`; any
+    character still unsupported stays in the base font, exactly as before.
+    """
+    han_face = _han_face(text)
+    runs = []
+    for ch in text:
+        face = _glyph_face(ch, fontname, han_face) or None
+        if runs and runs[-1][0] == face:
+            runs[-1][1].append(ch)
+        else:
+            runs.append((face, [ch]))
+    return [(face, ''.join(chars)) for face, chars in runs]
+
+
+def _unicode_markup(text, fontname=UNICODE_FONT):
+    """
+    ``Paragraph`` markup for already-sanitised user text: every run is
+    XML-escaped first, and only then are CJK runs wrapped in a ``<font>`` tag
+    naming their fallback face. The tags are the only markup in the result
+    and their names come from this module, never from *text*, so a filename
+    such as ``</font><font name="Courier">`` is drawn literally.
+
+    The result is already escaped -- do not pass it through :func:`_esc`.
+    """
+    parts = []
+    for face, chunk in _font_runs(text, fontname):
+        escaped = _esc(chunk)
+        parts.append(escaped if face is None else f'<font name="{face}">{escaped}</font>')
+    return ''.join(parts)
 
 
 #: Filesystem mode the finished PDF is published with. Mirrors Django's
@@ -206,6 +390,20 @@ MAX_IMAGE_EDGE_PX = 900
 
 _FRAME_NUMBER_RE = re.compile(r'(\d+)')
 
+#: Characters a long filename may wrap *after* -- its natural word
+#: boundaries -- so a value too wide for its cell reads "sample_truck_" /
+#: "smoking.mp4" rather than "sample_truck_smoki" / "ng.mp4" (see
+#: :func:`_break_lines`).
+_FILENAME_BREAK_AFTER = frozenset('_-./\\ ')
+
+#: Left/right padding of the summary key/value grid's cells, in points --
+#: shared with the width the source filename is wrapped to.
+_KV_CELL_PADDING = 5
+
+#: Detection rows the "Detections" heading must have room to keep below it
+#: (plus the table header) before the section is pushed to the next page.
+_DETECTION_ROWS_KEPT_WITH_HEADING = 3
+
 #: Reserved key the analysis worker stashes pipeline-run facts (device,
 #: segmenter mode, the annotated-frame list) under, inside the frozen
 #: ``settings_snapshot`` JSON — mirrors ``analysis.services.RUNTIME_KEY``.
@@ -225,7 +423,51 @@ def _esc(text):
     return _xml_escape(str(text if text is not None else ''))
 
 
-def _truncate(text, limit=52, field_name='filename', fontname=UNICODE_FONT_BOLD):
+def _break_lines(text, max_width, measure):
+    """
+    Break *text* into lines no wider than *max_width*, as measured by
+    *measure* (``text -> points``), for a ``Paragraph`` to join with
+    ``<br/>``.
+
+    ``reportlab`` itself only wraps at whitespace and otherwise splits a long
+    word wherever the line happens to run out, mid-word. Filenames rarely
+    contain spaces, so breaks are placed here instead, greedily and only
+    right after a :data:`_FILENAME_BREAK_AFTER` character. A single segment
+    wider than a whole line is the one case split by character, as a last
+    resort -- so every line fits and the value can never overflow its cell.
+    """
+    segments, current = [], ''
+    for ch in text:
+        current += ch
+        if ch in _FILENAME_BREAK_AFTER:
+            segments.append(current)
+            current = ''
+    if current:
+        segments.append(current)
+
+    lines, line = [], ''
+    for segment in segments:
+        if measure(line + segment) <= max_width:
+            line += segment
+            continue
+        if line:
+            lines.append(line)
+            line = ''
+        if measure(segment) <= max_width:
+            line = segment
+            continue
+        for ch in segment:
+            if line and measure(line + ch) > max_width:
+                lines.append(line)
+                line = ''
+            line += ch
+    if line:
+        lines.append(line)
+    return lines
+
+
+def _truncate(text, limit=52, field_name='filename', fontname=UNICODE_FONT_BOLD,
+              font_size=None, max_width=None):
     """
     Truncate long filenames with an ellipsis rather than overflow a cell.
 
@@ -234,19 +476,59 @@ def _truncate(text, limit=52, field_name='filename', fontname=UNICODE_FONT_BOLD)
     ``kv_value_unicode`` in :func:`_styles`) -- so any character the
     embedded font cannot show becomes a visible marker rather than a silent
     ``.notdef`` box, before the length-based truncation below ever runs.
+
+    Given *max_width* (and the *font_size* it is drawn at), the result is
+    also pre-wrapped to that width at the filename's natural break points
+    (see :func:`_break_lines`), lines joined with ``<br/>``, each measured
+    and marked up with its CJK runs in their fallback face
+    (:func:`_unicode_markup`).
     """
     text = _prepare_unicode_text(text, field_name, fontname=fontname)
-    if len(text) <= limit:
-        return _esc(text)
-    return _esc(text[:max(0, limit - 1)] + '…')
+    if len(text) > limit:
+        text = text[:max(0, limit - 1)] + '…'
+    if max_width is None:
+        return _unicode_markup(text, fontname=fontname)
+
+    def measure(value):
+        return sum(
+            pdfmetrics.stringWidth(chunk, face or fontname, font_size)
+            for face, chunk in _font_runs(value, fontname)
+        )
+
+    lines = _break_lines(text, max_width, measure)
+    return '<br/>'.join(_unicode_markup(line, fontname=fontname) for line in lines)
 
 
 def _fmt_dt(value):
-    """``2026-09-21 14:03:11`` in the local timezone, or an em dash."""
+    """
+    ``2026-09-21 14:03:11 UTC`` -- in the configured ``TIME_ZONE``, always
+    labelled with that zone, since the web UI shows the same instants in the
+    viewer's local time and an unlabelled clock time cannot be reconciled
+    with it -- or an em dash.
+    """
     if not value:
         return '—'
-    local = timezone.localtime(value) if timezone.is_aware(value) else value
-    return local.strftime('%Y-%m-%d %H:%M:%S')
+    if timezone.is_naive(value):
+        # Only reachable with USE_TZ off, where Django defines a naive value
+        # as being in the default time zone.
+        value = timezone.make_aware(value, timezone.get_default_timezone())
+    local = timezone.localtime(value)
+    return f"{local.strftime('%Y-%m-%d %H:%M:%S')} {_zone_label(local)}"
+
+
+def _zone_label(value):
+    """
+    ``UTC`` / ``PKT`` -- the zone abbreviation of the aware datetime
+    *value* -- or a ``UTC+05:30``-style offset where the zone has no
+    alphabetic abbreviation (several IANA zones only have ``+05``).
+    """
+    name = value.tzname() or ''
+    if name.isalpha():
+        return name
+    minutes = int(value.utcoffset().total_seconds() // 60)
+    sign = '+' if minutes >= 0 else '-'
+    hours, minutes = divmod(abs(minutes), 60)
+    return f'UTC{sign}{hours:02d}:{minutes:02d}'
 
 
 def _fmt_pct(value):
@@ -461,6 +743,30 @@ def _load_scaled_image(absolute_path, max_width_pt, max_edge_px=MAX_IMAGE_EDGE_P
 # Section builders — each returns a list of flowables.
 # ---------------------------------------------------------------------------
 
+def _heading(title, styles):
+    """A section heading plus the gap below it (*title* is markup)."""
+    return [Paragraph(title, styles['h2']), Spacer(1, 2 * mm)]
+
+
+def _kept_with_heading(title, styles, lead, rest=()):
+    """
+    A section whose heading can never end a page: the heading is kept on
+    the same page as *lead* -- the section's opening, unbreakable block(s) --
+    moving to the next page together if they do not both fit. *rest* follows
+    outside the keep and is free to flow on to later pages.
+    """
+    return [KeepTogether(_heading(title, styles) + list(lead))] + list(rest)
+
+
+def _stacked_height(flowables, width=CONTENT_WIDTH):
+    """Height *flowables* take stacked in a frame *width* wide, spacing included."""
+    total = 0.0
+    for flowable in flowables:
+        total += flowable.wrap(width, PAGE_SIZE[1])[1]
+        total += flowable.getSpaceBefore() + flowable.getSpaceAfter()
+    return total
+
+
 def _cover_thumbnail(analysis, max_width=42 * mm):
     """A small preview thumbnail for the cover, or ``None`` if unavailable."""
     if not analysis.preview_path:
@@ -482,13 +788,14 @@ def _cover_section(analysis, report_id, generated_at):
     # Both fields are user-supplied free text -- sanitised against, and drawn
     # in, the embedded Unicode font (see 'meta_unicode' in _styles()) rather
     # than Helvetica, which would silently render non-Latin-1 characters as
-    # ``.notdef`` boxes.
-    analyst_name = _esc(_prepare_unicode_text(
+    # ``.notdef`` boxes; CJK runs switch to a CID fallback face. Already
+    # escaped by _unicode_markup -- do not _esc() again.
+    analyst_name = _unicode_markup(_prepare_unicode_text(
         user.full_name or user.email, 'analyst name', fontname=UNICODE_FONT,
-    ))
-    analyst_email = _esc(_prepare_unicode_text(
+    ), fontname=UNICODE_FONT)
+    analyst_email = _unicode_markup(_prepare_unicode_text(
         user.email, 'analyst email', fontname=UNICODE_FONT,
-    ))
+    ), fontname=UNICODE_FONT)
 
     left = [
         Paragraph('AUTOSMOKEGUARD', styles['wordmark']),
@@ -522,12 +829,20 @@ def _summary_section(analysis, media):
     resolution = f'{media.width}x{media.height}' if media.width and media.height else '—'
     duration = _fmt_seconds(media.duration_seconds) if media.duration_seconds else '—'
     elapsed = analysis.duration_seconds
+    col = CONTENT_WIDTH / 4.0
+    filename_style = styles['kv_value_unicode']
 
     pairs = [
         # 'Source file' is the one user-supplied value here (an uploaded
         # filename), so it alone is drawn in the embedded Unicode font
-        # rather than plain 'kv_value' -- see _truncate().
-        ('Source file', _truncate(media.filename), 'kv_value_unicode'),
+        # rather than plain 'kv_value' -- see _truncate(). It is also
+        # pre-wrapped to its cell at the filename's own break points, since
+        # the cell is narrow and reportlab would otherwise split it mid-word.
+        ('Source file', _truncate(
+            media.filename, fontname=filename_style.fontName,
+            font_size=filename_style.fontSize,
+            max_width=col - 2 * _KV_CELL_PADDING,
+        ), 'kv_value_unicode'),
         ('Media type', _esc((media.media_type or '').title() or '—'), 'kv_value'),
         ('Resolution', resolution, 'kv_value'),
         ('Duration', duration, 'kv_value'),
@@ -552,13 +867,12 @@ def _summary_section(analysis, media):
             row.extend(['', ''])
         rows.append(row)
 
-    col = CONTENT_WIDTH / 4.0
     table = Table(rows, colWidths=[col, col, col, col], hAlign='LEFT')
     table.setStyle(TableStyle([
         ('GRID', (0, 0), (-1, -1), 0.4, RULE),
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('LEFTPADDING', (0, 0), (-1, -1), 5),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 5),
+        ('LEFTPADDING', (0, 0), (-1, -1), _KV_CELL_PADDING),
+        ('RIGHTPADDING', (0, 0), (-1, -1), _KV_CELL_PADDING),
         ('TOPPADDING', (0, 0), (-1, -1), 3.5),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
     ]))
@@ -573,10 +887,7 @@ def _summary_section(analysis, media):
         ('LEFTPADDING', (0, 0), (-1, -1), 0),
     ]))
 
-    return [
-        Paragraph('Summary', styles['h2']), Spacer(1, 2 * mm),
-        table, Spacer(1, 2 * mm), severity_row,
-    ]
+    return _kept_with_heading('Summary', styles, [table, Spacer(1, 2 * mm), severity_row])
 
 
 def _severity_section(analysis):
@@ -603,10 +914,9 @@ def _severity_section(analysis):
         ('RIGHTPADDING', (0, 0), (-1, -1), 2),
     ]))
 
-    return [
-        Paragraph('Severity Distribution', styles['h2']), Spacer(1, 2 * mm),
-        bar, Spacer(1, 3 * mm), legend,
-    ]
+    return _kept_with_heading(
+        'Severity Distribution', styles, [bar, Spacer(1, 3 * mm), legend],
+    )
 
 
 def _annotated_frame_paths(analysis, limit):
@@ -676,7 +986,6 @@ def _gather_annotated_frames(analysis, limit=MAX_ANNOTATED_FRAMES):
 
 def _evidence_section(analysis):
     styles = _styles()
-    heading = [Paragraph('Annotated Evidence', styles['h2']), Spacer(1, 2 * mm)]
 
     try:
         frames = _gather_annotated_frames(analysis)
@@ -688,7 +997,9 @@ def _evidence_section(analysis):
         frames = []
 
     if not frames:
-        return heading + [Paragraph('No annotated frames are available for this analysis.', styles['muted'])]
+        return _kept_with_heading('Annotated Evidence', styles, [
+            Paragraph('No annotated frames are available for this analysis.', styles['muted']),
+        ])
 
     cell_width = (CONTENT_WIDTH - 4 * mm) / 2.0
     grid_rows = []
@@ -715,20 +1026,26 @@ def _evidence_section(analysis):
         current_row.append('')
         grid_rows.append(current_row)
 
-    table = Table(grid_rows, colWidths=[cell_width + 4 * mm, cell_width + 4 * mm], hAlign='LEFT')
-    table.setStyle(TableStyle([
+    # One single-row table per grid row (identical to one table split at
+    # its row boundaries, which is all an image grid can do anyway), so the
+    # heading can be kept with exactly the first row of frames.
+    grid_style = TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('LEFTPADDING', (0, 0), (-1, -1), 2),
         ('RIGHTPADDING', (0, 0), (-1, -1), 2),
         ('TOPPADDING', (0, 0), (-1, -1), 4),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 9),
-    ]))
-    return heading + [table]
+    ])
+    row_tables = []
+    for grid_row in grid_rows:
+        row_table = Table([grid_row], colWidths=[cell_width + 4 * mm, cell_width + 4 * mm], hAlign='LEFT')
+        row_table.setStyle(grid_style)
+        row_tables.append(row_table)
+    return _kept_with_heading('Annotated Evidence', styles, row_tables[:1], row_tables[1:])
 
 
 def _detections_section(analysis):
     styles = _styles()
-    heading = [Paragraph('Detections', styles['h2']), Spacer(1, 2 * mm)]
 
     total = analysis.vehicles.count()
     if total == 0:
@@ -742,7 +1059,7 @@ def _detections_section(analysis):
             ('TOPPADDING', (0, 0), (-1, -1), 9),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 9),
         ]))
-        return heading + [panel]
+        return _kept_with_heading('Detections', styles, [panel])
 
     vehicles = list(
         analysis.vehicles.prefetch_related('smoke_regions').all()[:MAX_DETECTION_ROWS]
@@ -770,8 +1087,7 @@ def _detections_section(analysis):
     ]
     col_widths = [CONTENT_WIDTH * w for w in col_widths]
 
-    table = Table(rows, colWidths=col_widths, repeatRows=1, hAlign='LEFT')
-    style = [
+    base_style = [
         ('BACKGROUND', (0, 0), (-1, 0), INK),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
@@ -783,18 +1099,33 @@ def _detections_section(analysis):
         ('TOPPADDING', (0, 0), (-1, -1), 3.5),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
     ]
+    style = list(base_style)
     for row_index in range(1, len(rows)):
         if row_index % 2 == 0:
             style.append(('BACKGROUND', (0, row_index), (-1, row_index), ZEBRA_BG))
+    table = Table(rows, colWidths=col_widths, repeatRows=1, hAlign='LEFT')
     table.setStyle(TableStyle(style))
 
-    blocks = heading + [table]
+    lead = _heading('Detections', styles)
     if total > MAX_DETECTION_ROWS:
-        blocks.append(Spacer(1, 1.5 * mm))
-        blocks.append(Paragraph(
-            f'…and {total - MAX_DETECTION_ROWS} more detection(s), not shown.',
-            styles['muted'],
-        ))
+        # Stated up front, before the table, so nobody reads a capped table
+        # as the complete result. The cap itself stays: it is what keeps a
+        # long video from producing a several-hundred-page PDF.
+        lead += [
+            Paragraph(
+                f'Showing the first {MAX_DETECTION_ROWS} of {total} detections — '
+                'full data in the AutoSmokeGuard web app / API.',
+                styles['muted'],
+            ),
+            Spacer(1, 1.5 * mm),
+        ]
+
+    # The table is far too long to keep together with its heading, so only
+    # demand room for the heading, the header row and the first few rows:
+    # less than that left on the page and the section starts on the next.
+    probe = Table(rows[:1 + _DETECTION_ROWS_KEPT_WITH_HEADING], colWidths=col_widths)
+    probe.setStyle(TableStyle(base_style))
+    blocks = [CondPageBreak(_stacked_height(lead + [probe]))] + lead + [table]
     if analysis.total_smoke == 0:
         blocks.append(Spacer(1, 1.5 * mm))
         blocks.append(Paragraph(
@@ -875,7 +1206,7 @@ def _methodology_section(analysis):
         ('TOPPADDING', (0, 0), (-1, -1), 3.5),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
     ]))
-    return [Paragraph('Methodology &amp; Thresholds', styles['h2']), Spacer(1, 2 * mm), table]
+    return _kept_with_heading('Methodology &amp; Thresholds', styles, [table])
 
 
 def _disclaimer_section():

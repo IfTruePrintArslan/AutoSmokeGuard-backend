@@ -13,6 +13,8 @@ for free from ``REST_FRAMEWORK['DEFAULT_PERMISSION_CLASSES']``
 """
 import logging
 
+from django.db import transaction
+from django.utils.dateparse import parse_datetime
 from drf_spectacular.utils import OpenApiExample, extend_schema
 from rest_framework import status
 from rest_framework.response import Response
@@ -43,6 +45,7 @@ _EXAMPLE_SETTINGS = {
     'updated_by': 'admin@example.com',
     'runtime': {
         'device': 'mps',
+        'detector_model': 'yolo11n',
         'segmenter_mode': 'unet',
         'yolo_weights_present': True,
         'segmenter_weights_present': True,
@@ -50,6 +53,23 @@ _EXAMPLE_SETTINGS = {
         'model_metrics': {'dice': 0.87, 'iou': 0.79, 'pixel_accuracy': 0.94},
     },
 }
+
+
+#: Optional body field carrying the ``updated_at`` the client last loaded.
+EXPECTED_UPDATED_AT_FIELD = 'expected_updated_at'
+
+
+def _parse_expected_updated_at(raw):
+    """Parse the client's precondition; ``None`` if it is not an ISO datetime."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = parse_datetime(raw.strip())
+    except ValueError:
+        return None
+    if parsed is None or parsed.tzinfo is None:
+        return None
+    return parsed
 
 
 class SystemSettingsView(APIView):
@@ -96,7 +116,11 @@ class SystemSettingsView(APIView):
             '(`role == "admin"`); anyone else receives '
             '403 `admin_required`. Unspecified fields are left unchanged. '
             'Every accepted change is written to the `asg.sysconfig` audit '
-            'log as a before/after diff.'
+            'log as a before/after diff. Optimistic concurrency: send the '
+            '`updated_at` you loaded as `expected_updated_at`; if the '
+            'settings changed since, the request is refused with 409 '
+            '`settings_conflict` and the current settings under `current`. '
+            'Omit it to overwrite unconditionally.'
         ),
         request=SystemSettingSerializer,
         responses={200: SystemSettingSerializer},
@@ -125,11 +149,50 @@ class SystemSettingsView(APIView):
                 status.HTTP_403_FORBIDDEN,
             )
 
-        instance = self.get_object()
-        serializer = SystemSettingSerializer(
-            instance, data=request.data, partial=True,
-            context={'request': request},
-        )
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
+        data = request.data
+        expected = None
+        if hasattr(data, 'get') and EXPECTED_UPDATED_AT_FIELD in data:
+            data = data.copy()
+            raw_expected = data.pop(EXPECTED_UPDATED_AT_FIELD)
+            if isinstance(raw_expected, list):  # QueryDict.pop returns a list
+                raw_expected = raw_expected[0] if raw_expected else None
+            if raw_expected not in (None, ''):
+                expected = _parse_expected_updated_at(raw_expected)
+                if expected is None:
+                    return error_response(
+                        'Validation failed.', 'validation_error',
+                        status.HTTP_400_BAD_REQUEST,
+                        errors={EXPECTED_UPDATED_AT_FIELD: [
+                            'Must be an ISO-8601 datetime with a timezone, '
+                            'as returned in updated_at.']},
+                    )
+
+        with transaction.atomic():
+            instance = SystemSetting.objects.select_for_update().filter(
+                pk=SystemSetting.get_solo().pk).get()
+            if expected is not None and instance.updated_at != expected:
+                logger.info(
+                    'Settings PATCH by %s refused: stale expected_updated_at '
+                    '%s (current %s).',
+                    getattr(request.user, 'email', request.user),
+                    expected.isoformat(), instance.updated_at.isoformat(),
+                )
+                current = SystemSettingSerializer(
+                    instance, context={'request': request}).data
+                return Response(
+                    {
+                        'detail': 'The settings were changed by someone else '
+                                  'since you loaded them.',
+                        'code': 'settings_conflict',
+                        'errors': None,
+                        'current': current,
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            serializer = SystemSettingSerializer(
+                instance, data=data, partial=True,
+                context={'request': request},
+            )
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
         return Response(serializer.data)

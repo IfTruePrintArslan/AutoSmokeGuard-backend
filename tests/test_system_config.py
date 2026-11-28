@@ -27,9 +27,17 @@ CONTRACT_KEYS = {
     'max_video_seconds', 'updated_at', 'updated_by', 'runtime',
 }
 RUNTIME_KEYS = {
-    'device', 'segmenter_mode', 'yolo_weights_present',
+    'device', 'detector_model', 'segmenter_mode', 'yolo_weights_present',
     'segmenter_weights_present', 'worker_threads', 'model_metrics',
 }
+
+
+def test_runtime_detector_model_is_an_id_not_a_path(settings):
+    from system_config.serializers import _runtime_snapshot
+    from analysis.services import default_model_name
+    value = _runtime_snapshot()['detector_model']
+    assert value == default_model_name()
+    assert '/' not in value and not value.endswith('.pt')
 
 
 # ---------------------------------------------------------------------------
@@ -432,3 +440,104 @@ class TestBoundsMatchAnalysisClamp:
 
         assert response.status_code == 200
         assert response.data[field] == value
+
+
+# ---------------------------------------------------------------------------
+# Optimistic concurrency (B-L6-5)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+class TestOptimisticConcurrency:
+
+    def _loaded(self, client):
+        return client.get(SETTINGS_URL).data['updated_at']
+
+    def test_matching_expected_updated_at_applies_and_advances_stamp(
+            self, admin_client, settings_row):
+        loaded = self._loaded(admin_client)
+
+        response = admin_client.patch(SETTINGS_URL, {
+            'max_upload_mb': 100, 'expected_updated_at': loaded,
+        }, format='json')
+
+        assert response.status_code == 200
+        assert response.data['max_upload_mb'] == 100
+        assert response.data['updated_at'] != loaded
+        assert 'expected_updated_at' not in response.data
+
+    def test_stale_expected_updated_at_gets_409_with_current_settings(
+            self, admin_client, user_factory, settings_row):
+        loaded = self._loaded(admin_client)
+        # A second admin saves first.
+        from rest_framework.test import APIClient
+        from tests.conftest import authenticate
+        other = authenticate(APIClient(), user_factory(role='admin'))
+        assert other.patch(SETTINGS_URL, {'max_upload_mb': 77},
+                           format='json').status_code == 200
+
+        response = admin_client.patch(SETTINGS_URL, {
+            'max_upload_mb': 100, 'expected_updated_at': loaded,
+        }, format='json')
+
+        assert response.status_code == 409
+        assert response.data['code'] == 'settings_conflict'
+        assert response.data['current']['max_upload_mb'] == 77
+        assert CONTRACT_KEYS <= set(response.data['current'])
+        assert SystemSetting.objects.get(pk=1).max_upload_mb == 77
+
+    def test_overwrite_with_fresh_stamp_from_409_succeeds(
+            self, admin_client, settings_row):
+        loaded = self._loaded(admin_client)
+        admin_client.patch(SETTINGS_URL, {'max_upload_mb': 77}, format='json')
+        conflict = admin_client.patch(SETTINGS_URL, {
+            'max_upload_mb': 100, 'expected_updated_at': loaded,
+        }, format='json')
+        assert conflict.status_code == 409
+
+        retry = admin_client.patch(SETTINGS_URL, {
+            'max_upload_mb': 100,
+            'expected_updated_at': conflict.data['current']['updated_at'],
+        }, format='json')
+
+        assert retry.status_code == 200
+        assert retry.data['max_upload_mb'] == 100
+
+    def test_absent_precondition_keeps_last_write_wins(
+            self, admin_client, settings_row):
+        admin_client.patch(SETTINGS_URL, {'max_upload_mb': 77}, format='json')
+
+        response = admin_client.patch(
+            SETTINGS_URL, {'max_upload_mb': 100}, format='json')
+
+        assert response.status_code == 200
+        assert response.data['max_upload_mb'] == 100
+
+    def test_malformed_expected_updated_at_is_400(
+            self, admin_client, settings_row):
+        response = admin_client.patch(SETTINGS_URL, {
+            'max_upload_mb': 100, 'expected_updated_at': 'yesterday',
+        }, format='json')
+
+        assert response.status_code == 400
+        assert 'expected_updated_at' in response.data['errors']
+        assert SystemSetting.objects.get(pk=1).max_upload_mb == 512
+
+    def test_stale_precondition_is_checked_before_validation(
+            self, admin_client, settings_row):
+        loaded = self._loaded(admin_client)
+        admin_client.patch(SETTINGS_URL, {'max_upload_mb': 77}, format='json')
+
+        response = admin_client.patch(SETTINGS_URL, {
+            'max_upload_mb': -1, 'expected_updated_at': loaded,
+        }, format='json')
+
+        assert response.status_code == 409
+
+    def test_non_admin_still_403_even_with_precondition(
+            self, auth_client, settings_row):
+        response = auth_client.patch(SETTINGS_URL, {
+            'max_upload_mb': 100,
+            'expected_updated_at': '2020-01-01T00:00:00Z',
+        }, format='json')
+
+        assert response.status_code == 403

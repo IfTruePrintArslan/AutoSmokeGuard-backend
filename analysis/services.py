@@ -43,7 +43,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import OperationalError, transaction
-from django.db.models import Avg, Count, Q
+from django.db.models import Avg, Count, Q, Sum
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
@@ -54,10 +54,12 @@ from .models import (
     SEVERITY_HIGH,
     SEVERITY_LOW,
     SEVERITY_MODERATE,
+    STATUS_DONE,
     STATUS_PENDING,
     STATUS_QUEUED,
     STATUS_RUNNING,
     AnalysisResult,
+    DetectedVehicle,
 )
 
 logger = logging.getLogger('asg.analysis')
@@ -262,16 +264,29 @@ def worst_severity(counts):
 # Configuration freezing
 # ---------------------------------------------------------------------------
 
+#: Detector checkpoints a client may select via ``settings.model``.  Anything
+#: else in ``ml_assets`` (the segmenter, training checkpoints) is not a YOLO
+#: detector and must never be loaded as one.
+SELECTABLE_DETECTOR_MODELS = frozenset({'yolo11n', 'yolov8n'})
+
+
+def default_model_name():
+    """Model id (file stem, never a path) of the configured default detector."""
+    from pathlib import Path
+
+    return Path(str(settings.ASG['YOLO_WEIGHTS'])).stem
+
+
 def _resolve_model_weights(name):
     """
     Turn a client-supplied ``model`` name into a weights path, or ``None``.
 
-    Security: the client picks a *file name*, never a path.  The candidate is
-    reduced to its basename, must end in ``.pt``, and must already exist
-    directly inside ``ASG['ML_ASSETS_DIR']``.  Anything else — an absolute
-    path, a traversal, a name we do not ship — is ignored and the run uses the
-    configured default.  This is the only place a user's input is allowed
-    anywhere near the filesystem in this app.
+    Security: the client picks a *model id*, never a path.  The candidate is
+    reduced to its basename, stripped of ``.pt`` and must be in
+    :data:`SELECTABLE_DETECTOR_MODELS` *and* exist directly inside
+    ``ASG['ML_ASSETS_DIR']``.  Anything else -- an absolute path, a traversal,
+    a non-detector checkpoint, a name we do not ship -- is silently ignored and
+    the run uses the configured default.
     """
     if not name:
         return None
@@ -279,18 +294,18 @@ def _resolve_model_weights(name):
     from pathlib import Path
 
     candidate = Path(str(name)).name
-    if not candidate.endswith('.pt'):
-        candidate = f'{candidate}.pt'
+    if candidate.endswith('.pt'):
+        candidate = candidate[:-3]
+    if candidate not in SELECTABLE_DETECTOR_MODELS:
+        logger.debug('Ignoring unknown model %r; using the configured '
+                     'default.', name)
+        return None
 
     assets_dir = Path(settings.ASG['ML_ASSETS_DIR'])
-    weights = assets_dir / candidate
-    try:
-        weights.relative_to(assets_dir)
-    except ValueError:                                   # pragma: no cover
-        return None
+    weights = assets_dir / f'{candidate}.pt'
     if not weights.is_file():
-        logger.info('Ignoring unknown model %r; using the configured default.',
-                    name)
+        logger.debug('Model %r is not installed; using the configured '
+                     'default.', name)
         return None
     return str(weights)
 
@@ -376,10 +391,11 @@ def build_settings_snapshot(setting=None, overrides=None):
     if 'auto_generate_pdf' in overrides:
         snapshot['auto_generate_pdf'] = bool(overrides['auto_generate_pdf'])
 
+    # The snapshot records the model id actually used -- never a path, never
+    # the raw request value.  ``build_ml_config`` re-resolves id -> file.
     weights = _resolve_model_weights(overrides.get('model'))
-    if weights:
-        snapshot['model'] = str(overrides['model'])
-        snapshot['yolo_weights'] = weights
+    from pathlib import Path
+    snapshot['model'] = Path(weights).stem if weights else default_model_name()
 
     # Belt and braces: clamp the server-side values too.  An admin can write
     # anything into SystemSetting through the Django admin, and a bad row must
@@ -388,10 +404,10 @@ def build_settings_snapshot(setting=None, overrides=None):
         snapshot.get('confidence_threshold'), CONFIDENCE_MIN, CONFIDENCE_MAX,
         default=0.35,
     )
-    snapshot['smoke_mask_threshold'] = clamp_float(
+    snapshot['smoke_mask_threshold'] = round(clamp_float(
         snapshot.get('smoke_mask_threshold'),
         MASK_THRESHOLD_MIN, MASK_THRESHOLD_MAX, default=0.5,
-    )
+    ), 4)
     snapshot['frame_sample_rate'] = clamp_int(
         snapshot.get('frame_sample_rate'),
         FRAME_SAMPLE_RATE_MIN, FRAME_SAMPLE_RATE_MAX, default=5,
@@ -411,9 +427,10 @@ def build_ml_config(snapshot):
     from mlcore import MLConfig
 
     snapshot = snapshot or {}
+    yolo_weights = (_resolve_model_weights(snapshot.get('model'))
+                    or str(settings.ASG['YOLO_WEIGHTS']))
     kwargs = {
-        'yolo_weights': snapshot.get('yolo_weights')
-                        or str(settings.ASG['YOLO_WEIGHTS']),
+        'yolo_weights': yolo_weights,
         'segmenter_weights': str(settings.ASG['SEGMENTER_WEIGHTS']),
         'conf_threshold': snapshot.get('confidence_threshold', 0.35),
         'mask_threshold': snapshot.get('smoke_mask_threshold', 0.5),
@@ -625,15 +642,15 @@ def _pct_delta(current, previous):
     """
     Percentage change between two windows, rounded to one decimal.
 
-    A previous window of zero has no defined percentage change; reporting
-    ``+100%`` for "we went from nothing to something" is the convention every
-    dashboard in the world uses, and ``0.0`` for "still nothing" is the only
-    honest answer.
+    A previous window of zero has no defined percentage change, so there is
+    nothing to compare against: ``None`` (JSON ``null``) when something
+    appeared out of nothing, and ``0.0`` for "still nothing".  Reporting
+    ``+100%`` for a brand-new user would be a made-up number.
     """
     current = float(current or 0)
     previous = float(previous or 0)
     if previous == 0:
-        return 0.0 if current == 0 else 100.0
+        return 0.0 if current == 0 else None
     return round(((current - previous) / previous) * 100.0, 1)
 
 
@@ -721,6 +738,28 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
     for bucket in daily:
         per_day[bucket['day']] = bucket
 
+    # -- per-day vehicle detections (2 queries) ---------------------------
+    # ``detections`` is VEHICLES, not analyses: the sum of ``total_vehicles``
+    # over the user's DONE analyses created that day.  ``high`` is in the same
+    # unit: vehicles carrying at least one high-severity smoke region.
+    vehicles_per_day = {}
+    done_in_series = owned.filter(status=STATUS_DONE, created_at__gte=start,
+                                  created_at__lt=window_end)
+    for bucket in (done_in_series.annotate(day=TruncDate('created_at'))
+                   .values('day')
+                   .annotate(vehicles=Sum('total_vehicles'))):
+        vehicles_per_day[bucket['day']] = int(bucket['vehicles'] or 0)
+    high_vehicles_per_day = {}
+    for bucket in (
+        DetectedVehicle.objects.filter(
+            analysis__in=done_in_series,
+            smoke_regions__severity=SEVERITY_HIGH)
+        .annotate(day=TruncDate('analysis__created_at'))
+        .values('day')
+        .annotate(vehicles=Count('pk', distinct=True))
+    ):
+        high_vehicles_per_day[bucket['day']] = int(bucket['vehicles'] or 0)
+
     # -- per-day report buckets (1 query) --------------------------------
     per_day_reports = {}
     daily_reports = (
@@ -759,12 +798,11 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
     detections_over_time = []
     for offset in range(days):
         day = window_start_day + timedelta(days=offset)
-        bucket = per_day.get(day)
         detections_over_time.append({
             'date': day.isoformat(),
             'label': _day_label(day),
-            'detections': int(bucket['total']) if bucket else 0,
-            'high': int(bucket['high']) if bucket else 0,
+            'detections': vehicles_per_day.get(day, 0),
+            'high': high_vehicles_per_day.get(day, 0),
         })
 
     sparklines = {'analyses': [], 'high': [], 'reports': [], 'confidence': []}
@@ -792,6 +830,9 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
             severity_counts[level] = int(bucket['total'] or 0)
 
     graded_total = sum(severity_counts.values())
+    # Analyses in the window that are NOT in the donut (clean "none" runs,
+    # pending/running, failed).  ``analyses`` KPI == graded + ungraded.
+    ungraded_total = max(0, current['analyses'] - graded_total)
     percentages = _integer_percentages(severity_counts, graded_total)
     severity_distribution = [
         {
@@ -827,6 +868,8 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
         'sparklines': sparklines,
         'detections_over_time': detections_over_time,
         'severity_distribution': severity_distribution,
+        'severity_total': graded_total,
+        'severity_ungraded': ungraded_total,
         'recent_analyses': recent_analyses,
         'processing_queue': processing_queue,
     }
