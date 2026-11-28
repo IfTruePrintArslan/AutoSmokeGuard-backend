@@ -1746,7 +1746,8 @@ def test_analysis_list_endpoint_mirrors_history(auth_client, history_rows):
 # ---------------------------------------------------------------------------
 
 DASHBOARD_KEYS = {'totals', 'sparklines', 'detections_over_time',
-                  'severity_distribution', 'recent_analyses',
+                  'severity_distribution', 'severity_total',
+                  'severity_ungraded', 'recent_analyses',
                   'processing_queue'}
 
 
@@ -1816,8 +1817,9 @@ def test_dashboard_totals_series_and_percentages(auth_client, media_factory):
         point['date'] for point in series)
     by_date = {point['date']: point for point in series}
     yesterday = (timezone.localdate() - timedelta(days=1)).isoformat()
-    assert by_date[yesterday]['detections'] == 3
-    assert by_date[yesterday]['high'] == 3
+    # 3 analyses x 3 vehicles each (make_analysis default): vehicles, not rows.
+    assert by_date[yesterday]['detections'] == 9
+    assert by_date[yesterday]['high'] == 0
     # Zero-filled, not skipped.
     quiet = (timezone.localdate() - timedelta(days=2)).isoformat()
     assert by_date[quiet]['detections'] == 0
@@ -1870,6 +1872,82 @@ def test_dashboard_deltas_compare_with_the_preceding_window(auth_client,
     assert len(body['detections_over_time']) == 7
     # Sparklines stay 14 points wide regardless of the window.
     assert len(body['sparklines']['analyses']) == 14
+
+
+def _vehicle(analysis, severity=None):
+    vehicle = DetectedVehicle.objects.create(
+        analysis=analysis, vehicle_type='truck',
+        bounding_box={'x': 1, 'y': 2, 'w': 3, 'h': 4}, confidence=0.9)
+    if severity:
+        SmokeRegion.objects.create(vehicle=vehicle, intensity=0.8,
+                                   severity=severity, confidence=0.7)
+    return vehicle
+
+
+@pytest.mark.django_db
+def test_dashboard_series_counts_vehicles_not_analyses(auth_client,
+                                                       media_factory):
+    """Two analyses holding 13 + 1 vehicles show 14, high in vehicle units."""
+    user = auth_client.user
+    now = timezone.now()
+    big = make_analysis(user, media_factory(user), total_vehicles=13,
+                        overall_severity='high', created_at=now)
+    small = make_analysis(user, media_factory(user), total_vehicles=1,
+                          overall_severity='low', created_at=now)
+    # A failed run and another user's run must not contribute.
+    make_analysis(user, media_factory(user), total_vehicles=50,
+                  status=STATUS_FAILED, created_at=now)
+    for _ in range(2):
+        _vehicle(big, 'high')
+    _vehicle(big, 'low')
+    _vehicle(small, 'high')
+    # Two high regions on one vehicle still count as one vehicle.
+    two = _vehicle(big, 'high')
+    SmokeRegion.objects.create(vehicle=two, intensity=0.9, severity='high',
+                               confidence=0.7)
+
+    body = auth_client.get(reverse('dashboard-stats')).json()
+    today = body['detections_over_time'][-1]
+    assert today['date'] == timezone.localdate().isoformat()
+    assert today['detections'] == 14
+    assert today['high'] == 4
+    assert body['totals']['analyses'] == 2 + 1
+
+
+@pytest.mark.django_db
+def test_dashboard_delta_is_null_without_a_previous_period(auth_client,
+                                                           media_factory):
+    """prev == 0 and cur > 0 has no percentage; prev == cur == 0 is 0.0."""
+    user = auth_client.user
+    make_analysis(user, media_factory(user), overall_severity='low',
+                  created_at=timezone.now())
+    totals = auth_client.get(reverse('dashboard-stats')).json()['totals']
+
+    assert totals['analyses_delta_pct'] is None
+    assert totals['confidence_delta_pct'] is None
+    assert totals['high_delta_pct'] == 0.0      # 0 -> 0
+    assert totals['reports_delta_pct'] == 0.0   # 0 -> 0
+
+
+@pytest.mark.django_db
+def test_dashboard_severity_total_and_ungraded(auth_client, media_factory):
+    """The donut total is what the slices add up to; the rest is explained."""
+    user = auth_client.user
+    now = timezone.now()
+    make_analysis(user, media_factory(user), overall_severity='high',
+                  created_at=now)
+    make_analysis(user, media_factory(user), overall_severity='low',
+                  created_at=now)
+    make_analysis(user, media_factory(user), overall_severity='none',
+                  created_at=now)
+    make_analysis(user, media_factory(user), overall_severity='',
+                  status=STATUS_FAILED, created_at=now)
+
+    body = auth_client.get(reverse('dashboard-stats')).json()
+    assert body['totals']['analyses'] == 4
+    assert body['severity_total'] == 2 == sum(
+        s['value'] for s in body['severity_distribution'])
+    assert body['severity_ungraded'] == 2
 
 
 @pytest.mark.django_db
