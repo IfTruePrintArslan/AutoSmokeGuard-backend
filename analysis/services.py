@@ -47,6 +47,7 @@ from django.db.models import Avg, Count, Q
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
+from system_config import rules
 from system_config.models import SystemSetting
 
 from .models import (
@@ -71,14 +72,16 @@ logger = logging.getLogger('asg.analysis')
 # useful thing for a user to ask for, so both are silently corrected.
 # ---------------------------------------------------------------------------
 
-CONFIDENCE_MIN = 0.05
-CONFIDENCE_MAX = 0.95
-FRAME_SAMPLE_RATE_MIN = 1
-FRAME_SAMPLE_RATE_MAX = 60
+# The confidence / mask / frame-rate bounds are shared with the settings
+# validators (system_config.rules) so a saved value is never silently clamped.
+CONFIDENCE_MIN = rules.CONFIDENCE_MIN
+CONFIDENCE_MAX = rules.CONFIDENCE_MAX
+FRAME_SAMPLE_RATE_MIN = rules.FRAME_SAMPLE_RATE_MIN
+FRAME_SAMPLE_RATE_MAX = rules.FRAME_SAMPLE_RATE_MAX
 SENSITIVITY_MIN = 0
 SENSITIVITY_MAX = 100
-MASK_THRESHOLD_MIN = 0.05
-MASK_THRESHOLD_MAX = 0.95
+MASK_THRESHOLD_MIN = rules.MASK_THRESHOLD_MIN
+MASK_THRESHOLD_MAX = rules.MASK_THRESHOLD_MAX
 
 #: How the 0-100 "Smoke sensitivity" slider maps onto the segmenter's mask
 #: threshold: ``0.25`` at sensitivity 0 ("Low"), rising to ``0.75`` at 100
