@@ -1835,22 +1835,40 @@ class Launcher:
             emit('  %-16s %s' % ('API docs', self.api_url + '/api/docs/'))
             emit('  %-16s %s' % ('Django admin', self.api_url + '/admin/'))
             emit('  %-16s %s' % ('Health', self.api_url + HEALTH_PATH))
+        else:
+            # --frontend-only: this run does not start the API; the Web UI
+            # proxies to it, so it must already be running at api_url.
+            emit('  %-16s %s' % ('API', self.api_url + '/api/ (not started by this run)'))
         emit('')
-        emit('  ' + style('Sign in with', 'bold'))
+        if self.wants_backend:
+            emit('  ' + style('Sign in with', 'bold'))
+        else:
+            emit('  ' + style('Sign in with (once the API is running)', 'bold'))
         emit('  %-16s %s / %s' % ('demo user',
                                   creds['demo']['email'], creds['demo']['password']))
         emit('  %-16s %s / %s' % ('admin user',
                                   creds['admin']['email'], creds['admin']['password']))
         emit('')
         emit('  %-16s %s' % ('Sample media', self._sample_media_summary()))
-        emit('  %-16s %s , %s' % ('Logs', rel(API_LOG), rel(WEB_LOG)))
+        logs = []
+        if self.wants_backend:
+            logs.append(rel(API_LOG))
+        if self.wants_frontend:
+            logs.append(rel(WEB_LOG))
+        emit('  %-16s %s' % ('Logs', ' , '.join(logs)))
         if self.warnings:
             emit('')
             emit('  ' + style('Warnings raised during startup:', 'yellow'))
             for item in self.warnings:
                 emit(style('    - ' + item, 'yellow'))
         emit(line)
-        emit('  ' + style('Press Ctrl-C to stop both servers.', 'grey'))
+        if self.wants_backend and self.wants_frontend:
+            stop = 'Press Ctrl-C to stop both servers.'
+        elif self.wants_backend:
+            stop = 'Press Ctrl-C to stop the API server.'
+        else:
+            stop = 'Press Ctrl-C to stop the web server.'
+        emit('  ' + style(stop, 'grey'))
         emit('')
 
     def _sample_media_summary(self):
