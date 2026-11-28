@@ -369,16 +369,21 @@ class AnalyzeAcceptedSerializer(serializers.Serializer):
 
 
 class DashboardTotalsSerializer(serializers.Serializer):
-    """Headline counters and their change versus the preceding window."""
+    """
+    Headline counters and their change versus the preceding window.
+
+    A ``*_delta_pct`` is ``null`` when the preceding window was zero but the
+    current one is not (nothing to compare against); ``0.0`` when both are 0.
+    """
 
     analyses = serializers.IntegerField()
     high_severity = serializers.IntegerField()
     reports = serializers.IntegerField()
     avg_confidence = serializers.FloatField()
-    analyses_delta_pct = serializers.FloatField()
-    high_delta_pct = serializers.FloatField()
-    reports_delta_pct = serializers.FloatField()
-    confidence_delta_pct = serializers.FloatField()
+    analyses_delta_pct = serializers.FloatField(allow_null=True)
+    high_delta_pct = serializers.FloatField(allow_null=True)
+    reports_delta_pct = serializers.FloatField(allow_null=True)
+    confidence_delta_pct = serializers.FloatField(allow_null=True)
 
 
 class DashboardSparklinesSerializer(serializers.Serializer):
@@ -391,7 +396,13 @@ class DashboardSparklinesSerializer(serializers.Serializer):
 
 
 class DetectionsOverTimePointSerializer(serializers.Serializer):
-    """One day of the dense, zero-filled activity series."""
+    """
+    One day of the dense, zero-filled activity series.
+
+    ``detections`` is vehicle detections (sum of ``total_vehicles`` over the
+    day's DONE analyses); ``high`` is vehicles with at least one high-severity
+    smoke region.  Both are vehicle counts, not analysis counts.
+    """
 
     date = serializers.DateField()
     label = serializers.CharField()
@@ -434,6 +445,8 @@ class DashboardStatsSerializer(serializers.Serializer):
     sparklines = DashboardSparklinesSerializer()
     detections_over_time = DetectionsOverTimePointSerializer(many=True)
     severity_distribution = SeveritySliceSerializer(many=True)
+    severity_total = serializers.IntegerField()
+    severity_ungraded = serializers.IntegerField()
     recent_analyses = AnalysisRowSerializer(many=True)
     processing_queue = ProcessingQueueItemSerializer(many=True)
 
