@@ -897,3 +897,45 @@ class TestPortProbe:
         assert launcher.web_port != launcher.api_port
         assert launcher.web_port > launcher.api_port
         assert port_is_free(launcher.web_port)
+
+
+class TestWebEnvAndShutdownMessage:
+    """The dev UI must follow the API port the launcher actually chose."""
+
+    @staticmethod
+    def _launcher(*argv):
+        args = dev_runner.build_parser().parse_args(list(argv) + ['--no-browser'])
+        return dev_runner.Launcher(args)
+
+    def test_web_env_points_the_spa_at_the_vite_proxy(self):
+        launcher = self._launcher('--api-port', '8012', '--web-port', '5182')
+        env = launcher.web_env()
+        assert env['VITE_API_PROXY'] == 'http://127.0.0.1:8012'
+        # empty (not absent) so it overrides frontend/.env.development
+        assert env['VITE_API_BASE_URL'] == ''
+        assert 'VITE_API_URL' not in env
+
+    def test_web_env_overrides_an_inherited_base_url(self, monkeypatch):
+        monkeypatch.setenv('VITE_API_BASE_URL', 'http://127.0.0.1:8000')
+        env = self._launcher('--api-port', '8012').web_env()
+        assert env['VITE_API_BASE_URL'] == ''
+
+    @pytest.mark.parametrize('flag,expected', [
+        (None, 'both servers stopped cleanly'),
+        ('--frontend-only', 'web server stopped cleanly'),
+        ('--backend-only', 'API server stopped cleanly'),
+    ])
+    def test_shutdown_message_matches_the_mode(self, flag, expected):
+        launcher = self._launcher(*([flag] if flag else []))
+        launcher.stop_requested.set()
+        summaries = []
+
+        class FakeStep:
+            def done(self, summary):
+                summaries.append(summary)
+
+            def problem(self, summary):
+                raise AssertionError(summary)
+
+        launcher.phase_supervise(FakeStep())
+        assert summaries == [expected]
