@@ -42,6 +42,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from django_filters.rest_framework import DjangoFilterBackend
 
+from common.permissions import is_app_admin as _is_admin
 from common.exceptions import error_response
 from common.pagination import StandardPagination
 # The one builder of the contract's ``ReportObj`` (review finding F18). Safe
@@ -81,12 +82,6 @@ MEDIA_NOT_FOUND = 'No media with that id.'
 # ---------------------------------------------------------------------------
 # Shared query helpers
 # ---------------------------------------------------------------------------
-
-def _is_admin(user):
-    """True for an authenticated administrator."""
-    return bool(user and user.is_authenticated
-                and (getattr(user, 'is_admin', False) or user.is_staff))
-
 
 def owned_analyses(user, allow_admin=False):
     """

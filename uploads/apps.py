@@ -7,3 +7,7 @@ class UploadsConfig(AppConfig):
     default_auto_field = 'django.db.models.BigAutoField'
     name = 'uploads'
     verbose_name = 'Uploads'
+
+    def ready(self):
+        """Register the delete-time file cleanup receivers."""
+        from . import signals  # noqa: F401
