@@ -214,6 +214,53 @@ class TestFormatNormalisation:
         assert response.status_code == 400
         assert 'allowed_image_formats' in response.data['errors']
 
+    @pytest.mark.parametrize('field', [
+        'allowed_image_formats', 'allowed_video_formats'])
+    @pytest.mark.parametrize('value', ['mp4', 'mp4,avi', 'j p g'])
+    def test_bare_string_rejected_with_list_message(
+            self, admin_client, settings_row, field, value):
+        before = getattr(settings_row, field)
+        response = admin_client.patch(
+            SETTINGS_URL, {field: value}, format='json')
+
+        assert response.status_code == 400
+        assert field in response.data['errors']
+        message = ' '.join(response.data['errors'][field])
+        assert 'Expected a list of format names.' in message
+        settings_row.refresh_from_db()
+        assert getattr(settings_row, field) == before
+
+    @pytest.mark.parametrize('field', [
+        'allowed_image_formats', 'allowed_video_formats'])
+    @pytest.mark.parametrize('value', [7, {'0': 'mp4'}])
+    def test_number_or_object_rejected(
+            self, admin_client, settings_row, field, value):
+        response = admin_client.patch(
+            SETTINGS_URL, {field: value}, format='json')
+
+        assert response.status_code == 400
+        assert field in response.data['errors']
+
+    def test_video_list_is_accepted_and_normalised(
+            self, admin_client, settings_row):
+        response = admin_client.patch(SETTINGS_URL, {
+            'allowed_video_formats': [' MP4 ', '.mov'],
+        }, format='json')
+
+        assert response.status_code == 200
+        assert response.data['allowed_video_formats'] == ['mp4', 'mov']
+        settings_row.refresh_from_db()
+        assert settings_row.allowed_video_formats == 'mp4,mov'
+
+    def test_list_with_invalid_token_still_rejected(
+            self, admin_client, settings_row):
+        response = admin_client.patch(SETTINGS_URL, {
+            'allowed_video_formats': ['mp4', 'mp/4'],
+        }, format='json')
+
+        assert response.status_code == 400
+        assert 'allowed_video_formats' in response.data['errors']
+
 
 # ---------------------------------------------------------------------------
 # Partial update semantics

@@ -76,14 +76,16 @@ class FormatListField(serializers.Field):
     array.
 
     ``to_representation`` turns the stored CSV string into a list.
-    ``to_internal_value`` accepts either a JSON list or a CSV string (for
-    convenience/symmetry), normalises it, checks every token against
-    ``whitelist``, and returns a normalised CSV string ready to store —
-    callers never see the model's storage format directly.
+    ``to_internal_value`` accepts only a JSON array of strings (the documented
+    contract), normalises it, checks every token against ``whitelist``, and
+    returns a normalised CSV string ready to store — callers never see the
+    model's storage format directly. A bare string is rejected rather than
+    split on commas, because ``"mp4"`` or ``"j p g"`` would otherwise be
+    silently mis-coerced.
     """
 
     default_error_messages = {
-        'not_a_list': 'Expected a list of format strings (or a comma-separated string).',
+        'not_a_list': 'Expected a list of format names.',
         'not_a_string': 'Each format must be a string.',
         'empty': rules.EMPTY_MESSAGE,
         'bad_token': rules.BAD_TOKEN_MESSAGE,
@@ -104,9 +106,7 @@ class FormatListField(serializers.Field):
         return _normalise_tokens(raw_items)
 
     def to_internal_value(self, data):
-        if isinstance(data, str):
-            raw_items = data.split(',')
-        elif isinstance(data, (list, tuple)):
+        if isinstance(data, (list, tuple)):
             raw_items = list(data)
         else:
             self.fail('not_a_list')
