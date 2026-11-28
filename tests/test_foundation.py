@@ -612,7 +612,7 @@ class TestPermissions:
         assert IsOwner().has_object_permission(
             self.request_for(other), None, obj) is False
 
-    def test_is_admin_role_accepts_both_the_role_and_the_staff_flag(
+    def test_is_admin_role_follows_the_role_only(
             self, user_factory):
         admin = user_factory(role='admin')
         plain = user_factory()
