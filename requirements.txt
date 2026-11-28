@@ -26,8 +26,8 @@
 # Install:  pip install -r requirements.txt
 
 # --- web / API -------------------------------------------------------------
-Django==6.0.6
-djangorestframework==3.18.1
+Django==6.0.8
+djangorestframework==3.18.2
 djangorestframework-simplejwt==5.5.1   # JWT auth + refresh-token blacklist
 django-cors-headers==4.9.0             # CORS for the Vite front end
 django-filter==26.1                    # query-param filtering on list views
@@ -41,7 +41,7 @@ torchvision==0.29.0
 ultralytics==8.4.157                   # YOLO vehicle detection
 opencv-python==5.0.0.93                # frame extraction, mask post-processing
 numpy==2.5.3
-pillow==12.3.0                         # image decode/encode + upload probing
+pillow==13.0.0                         # image decode/encode + upload probing
 
 # --- PDF reporting ---------------------------------------------------------
 reportlab==5.0.1

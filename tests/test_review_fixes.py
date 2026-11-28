@@ -1334,3 +1334,141 @@ def test_f21_there_is_exactly_one_derivation_from_sensitivity():
     assert 'MASK_THRESHOLD_SENSITIVITY_SPAN' in derivations[0]
     assert '1.0 -' not in derivations[0] and '1 -' not in derivations[0], (
         f'the inverted mapping is back: {derivations[0]}')
+
+
+# ---------------------------------------------------------------------------
+# B-L6-1: every delete path reclaims files (model-layer post_delete receivers)
+# ---------------------------------------------------------------------------
+
+def _make_tree(user, analyses=1):
+    """Media + analyses + one PDF, with real artefact files on disk."""
+    media = make_media(user)
+    made = [make_done_analysis(user, media=media) for _ in range(analyses)]
+    for analysis in made:
+        (analysis_artifact_dir(analysis.analysis_id) / 'preview.jpg').write_bytes(b'x')
+    report = generate_report_for_analysis(made[0])
+    return {
+        'media': media,
+        'analyses': made,
+        'upload': Path(media.file.path),
+        'dirs': [analysis_artifact_dir(a.analysis_id, create=False) for a in made],
+        'pdf': from_media_relative(report.report_path),
+    }
+
+
+def _assert_all_gone(tree):
+    assert not tree['upload'].exists()
+    assert not tree['pdf'].exists()
+    assert all(not d.exists() for d in tree['dirs'])
+
+
+def _superuser_client(client, user_factory):
+    admin = user_factory(role='admin', is_staff=True, is_superuser=True)
+    client.force_login(admin)
+    return client
+
+
+@pytest.mark.django_db
+def test_b_l6_1_admin_bulk_delete_media_reclaims_files(
+        client, user_factory, django_capture_on_commit_callbacks):
+    tree = _make_tree(user_factory(), analyses=2)
+    _superuser_client(client, user_factory)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = client.post('/admin/uploads/uploadedmedia/', {
+            'action': 'delete_selected', 'post': 'yes',
+            '_selected_action': [str(tree['media'].pk)],
+        })
+    assert response.status_code == 302
+    assert not UploadedMedia.objects.filter(pk=tree['media'].pk).exists()
+    _assert_all_gone(tree)
+
+
+@pytest.mark.django_db
+def test_b_l6_1_admin_single_delete_analysis_and_report(
+        client, user_factory, django_capture_on_commit_callbacks):
+    tree = _make_tree(user_factory())
+    analysis = tree['analyses'][0]
+    _superuser_client(client, user_factory)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = client.post(
+            f'/admin/analysis/analysisresult/{analysis.pk}/delete/', {'post': 'yes'})
+    assert response.status_code == 302
+    assert not tree['pdf'].exists()
+    assert not tree['dirs'][0].exists()
+    # The shared upload belongs to the media row, which still exists.
+    assert tree['upload'].exists()
+
+
+@pytest.mark.django_db
+def test_b_l6_1_admin_delete_report_removes_only_the_pdf(
+        client, user_factory, django_capture_on_commit_callbacks):
+    tree = _make_tree(user_factory())
+    report = GeneratedReport.objects.get(analysis=tree['analyses'][0])
+    _superuser_client(client, user_factory)
+    with django_capture_on_commit_callbacks(execute=True):
+        client.post(f'/admin/reports/generatedreport/{report.pk}/delete/',
+                    {'post': 'yes'})
+    assert not tree['pdf'].exists()
+    assert tree['dirs'][0].exists() and tree['upload'].exists()
+
+
+@pytest.mark.django_db
+def test_b_l6_1_user_cascade_reclaims_everything(
+        user_factory, django_capture_on_commit_callbacks):
+    owner = user_factory()
+    tree = _make_tree(owner)
+    with django_capture_on_commit_callbacks(execute=True):
+        owner.delete()
+    _assert_all_gone(tree)
+
+
+@pytest.mark.django_db
+def test_b_l6_1_rollback_keeps_files(user_factory,
+                                     django_capture_on_commit_callbacks):
+    from django.db import transaction
+    tree = _make_tree(user_factory())
+    media_pk = tree['media'].pk
+    with django_capture_on_commit_callbacks(execute=True):
+        try:
+            with transaction.atomic():
+                tree['media'].delete()
+                raise RuntimeError('boom')
+        except RuntimeError:
+            pass
+    assert UploadedMedia.objects.filter(pk=media_pk).exists()
+    assert tree['upload'].exists() and tree['pdf'].exists()
+    assert all(d.exists() for d in tree['dirs'])
+
+
+@pytest.mark.django_db
+def test_b_l6_1_analysis_delete_keeps_media_used_by_other_analysis(
+        user_factory, django_capture_on_commit_callbacks):
+    tree = _make_tree(user_factory(), analyses=2)
+    with django_capture_on_commit_callbacks(execute=True):
+        tree['analyses'][0].delete()
+    assert not tree['dirs'][0].exists()
+    assert tree['dirs'][1].exists()
+    assert tree['upload'].exists()
+
+
+@pytest.mark.django_db
+def test_b_l6_1_api_delete_still_reclaims(auth_client,
+                                          django_capture_on_commit_callbacks):
+    tree = _make_tree(auth_client.user)
+    with django_capture_on_commit_callbacks(execute=True):
+        response = auth_client.delete(f'/api/media/{tree["media"].pk}')
+    assert response.status_code == 204
+    _assert_all_gone(tree)
+
+
+@pytest.mark.django_db
+def test_b_l6_1_tampered_report_path_is_not_deleted(
+        tmp_path, user_factory, django_capture_on_commit_callbacks):
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('keep')
+    tree = _make_tree(user_factory())
+    GeneratedReport.objects.filter(analysis=tree['analyses'][0]).update(
+        report_path=str(outside))
+    with django_capture_on_commit_callbacks(execute=True):
+        tree['analyses'][0].delete()
+    assert outside.exists()

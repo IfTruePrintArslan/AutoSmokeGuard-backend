@@ -21,7 +21,11 @@ Views and serializers are owned by the sysconfig API agent; this module is the
 schema only.
 """
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+
+from . import rules
 
 #: There is exactly one configuration row, and this is its primary key.
 SINGLETON_PK = 1
@@ -57,45 +61,54 @@ class SystemSetting(models.Model):
     allowed_image_formats = models.CharField(
         max_length=100,
         default='jpg,jpeg,png',
+        validators=[rules.validate_image_formats],
         help_text='Comma-separated image extensions, no dots.',
     )
     allowed_video_formats = models.CharField(
         max_length=100,
         default='mp4,avi,mov',
+        validators=[rules.validate_video_formats],
         help_text='Comma-separated video extensions, no dots.',
     )
     max_upload_mb = models.IntegerField(
         default=512,
+        validators=[MinValueValidator(rules.MAX_UPLOAD_MB_MIN), MaxValueValidator(rules.MAX_UPLOAD_MB_MAX)],
         help_text='Maximum size of a single upload, in megabytes.',
     )
     max_video_seconds = models.IntegerField(
         default=300,
+        validators=[MinValueValidator(rules.MAX_VIDEO_SECONDS_MIN), MaxValueValidator(rules.MAX_VIDEO_SECONDS_MAX)],
         help_text='Longest video clip accepted, in seconds.',
     )
 
     # -- model thresholds ---------------------------------------------------
     confidence_threshold = models.FloatField(
         default=0.35,
+        validators=[MinValueValidator(rules.CONFIDENCE_MIN), MaxValueValidator(rules.CONFIDENCE_MAX)],
         help_text='Minimum detector confidence for a vehicle to count (0-1).',
     )
     smoke_mask_threshold = models.FloatField(
         default=0.5,
+        validators=[MinValueValidator(rules.MASK_THRESHOLD_MIN), MaxValueValidator(rules.MASK_THRESHOLD_MAX)],
         help_text='Probability cut-off that binarises the smoke mask (0-1).',
     )
 
     # -- severity banding ---------------------------------------------------
     severity_low_max = models.FloatField(
         default=0.33,
+        validators=[MinValueValidator(rules.SEVERITY_MIN), MaxValueValidator(rules.SEVERITY_MAX)],
         help_text='Intensity at or below this is "low".',
     )
     severity_moderate_max = models.FloatField(
         default=0.66,
+        validators=[MinValueValidator(rules.SEVERITY_MIN), MaxValueValidator(rules.SEVERITY_MAX)],
         help_text='Intensity at or below this is "moderate"; above is "high".',
     )
 
     # -- pipeline behaviour -------------------------------------------------
     frame_sample_rate = models.IntegerField(
         default=5,
+        validators=[MinValueValidator(rules.FRAME_SAMPLE_RATE_MIN), MaxValueValidator(rules.FRAME_SAMPLE_RATE_MAX)],
         help_text='Analyse every Nth frame of a video.',
     )
     auto_generate_pdf = models.BooleanField(
@@ -120,6 +133,37 @@ class SystemSetting(models.Model):
 
     def __str__(self):
         return 'System configuration'
+
+    # -- validation ---------------------------------------------------------
+
+    def clean(self):
+        """
+        Cross-field rules plus format normalisation, run by ``full_clean()``
+        and therefore by the Django admin form.  (Field validators run there
+        too; none of this runs on a bare ``save()``, so a legacy row that
+        violates a rule never blocks startup.)
+        """
+        super().clean()
+        errors = {}
+        try:
+            rules.check_severity_order(
+                self.severity_low_max, self.severity_moderate_max)
+        except ValidationError as exc:
+            errors['severity_low_max'] = exc.error_list
+        # Store a canonical CSV ("JPG, .png" -> "jpg,png") when it is valid;
+        # invalid values are reported by the field validators instead.
+        for name, validator in (
+                ('allowed_image_formats', rules.validate_image_formats),
+                ('allowed_video_formats', rules.validate_video_formats)):
+            raw = getattr(self, name)
+            try:
+                validator(raw)
+            except ValidationError:
+                continue
+            setattr(self, name, ','.join(
+                rules.normalise_tokens((raw or '').split(','))))
+        if errors:
+            raise ValidationError(errors)
 
     # -- singleton enforcement ---------------------------------------------
 
