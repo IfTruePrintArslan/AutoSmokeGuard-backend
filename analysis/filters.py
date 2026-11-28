@@ -83,7 +83,7 @@ class AnalysisFilterSet(django_filters.FilterSet):
 
     status = django_filters.ChoiceFilter(
         choices=STATUS_CHOICES,
-        help_text='pending | queued | running | done | failed',
+        help_text='pending | queued | running | done | failed | cancelled',
     )
     severity = django_filters.ChoiceFilter(
         field_name='overall_severity',

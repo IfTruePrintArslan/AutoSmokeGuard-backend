@@ -1,5 +1,6 @@
 """
-The analysis HTTP surface: start a run, poll it, read it, list it, chart it.
+The analysis HTTP surface: start a run, poll it, cancel it, read it, list it,
+chart it.
 
 Design notes that are not obvious from the route table
 ------------------------------------------------------
@@ -25,9 +26,10 @@ stay scoped to their own rows, so "my numbers" never silently changes meaning
 when an account is promoted.
 
 **Every response body is contract-shaped**, including failures: the standard
-``{detail, code, errors}`` envelope from :mod:`common.exceptions`.  The two
-409s add an ``analysis_id`` alongside the envelope so the UI can navigate
-straight to the run that is already in flight instead of showing a dead end.
+``{detail, code, errors}`` envelope from :mod:`common.exceptions`.  The
+analysis-scoped 409s add an ``analysis_id`` (and the row's ``status``)
+alongside the envelope so the UI can navigate straight to the run in question
+instead of showing a dead end.
 """
 import logging
 
@@ -123,17 +125,18 @@ def detail_queryset(user, allow_admin=False):
     )
 
 
-def conflict_response(detail, analysis):
+def conflict_response(detail, analysis, code='analysis_in_progress'):
     """
-    409 envelope that also names the run already in flight.
+    409 envelope that also names the run it is about.
 
     A superset of the standard error envelope: the extra keys let the UI
-    offer "view the run that is already going" instead of a dead end.
+    offer "view the run that is already going" (or, for a refused cancel,
+    show the state the run actually ended in) instead of a dead end.
     """
     return Response(
         {
             'detail': detail,
-            'code': 'analysis_in_progress',
+            'code': code,
             'errors': None,
             'analysis_id': str(analysis.analysis_id),
             'job_id': str(analysis.analysis_id),
@@ -278,8 +281,44 @@ class AnalyzeView(APIView):
 STATUS_COLUMNS = (
     'analysis_id', 'status', 'progress', 'stage', 'start_time', 'end_time',
     'error_message', 'total_vehicles', 'total_smoke', 'overall_severity',
-    'report__report_id',
+    'cancel_requested_at', 'report__report_id',
 )
+
+
+def status_row(user, analysis_id):
+    """The ``STATUS_COLUMNS`` of one visible analysis, or ``None``."""
+    return (
+        owned_analyses(user, allow_admin=True)
+        .filter(pk=analysis_id)
+        .values(*STATUS_COLUMNS)
+        .first()
+    )
+
+
+def status_payload(row):
+    """
+    ``StatusObj`` from a :func:`status_row` dict.
+
+    Shared by ``GET /api/status/{job_id}`` and ``POST
+    /api/analysis/{id}/cancel`` so the cancel response is, by construction,
+    exactly what the next poll would have returned.
+    """
+    return StatusSerializer({
+        'job_id': row['analysis_id'],
+        'analysis_id': row['analysis_id'],
+        'status': row['status'],
+        'progress': row['progress'],
+        'stage': row['stage'] or '',
+        'started_at': row['start_time'],
+        'ended_at': row['end_time'],
+        'error_message': row['error_message'] or '',
+        'report_id': row['report__report_id'],
+        'total_vehicles': row['total_vehicles'],
+        'total_smoke': row['total_smoke'],
+        'overall_severity': public_severity(
+            row['status'], row['overall_severity']),
+        'cancel_requested': row['cancel_requested_at'] is not None,
+    }).data
 
 
 class StatusView(APIView):
@@ -291,7 +330,10 @@ class StatusView(APIView):
         summary='Poll analysis progress',
         description=(
             'Cheap status read for a running job. `job_id` is the '
-            '`analysis_id`. Returns `report_id` as soon as a PDF exists.'
+            '`analysis_id`. Returns `report_id` as soon as a PDF exists. '
+            '`cancel_requested` is true once `POST /api/analysis/{id}/cancel` '
+            'has been accepted; on a still-`running` row it means the run is '
+            'stopping (`stage` is `cancelling`).'
         ),
         responses={
             200: StatusSerializer,
@@ -300,33 +342,88 @@ class StatusView(APIView):
         tags=['Analysis'],
     )
     def get(self, request, job_id):
-        """One ``SELECT`` of eleven columns, joined to the report id."""
-        row = (
-            owned_analyses(request.user, allow_admin=True)
-            .filter(pk=job_id)
-            .values(*STATUS_COLUMNS)
-            .first()
-        )
+        """One ``SELECT`` of twelve columns, joined to the report id."""
+        row = status_row(request.user, job_id)
         if row is None:
             return error_response(ANALYSIS_NOT_FOUND, 'analysis_not_found',
                                   http_status.HTTP_404_NOT_FOUND)
+        return Response(status_payload(row))
 
-        body = {
-            'job_id': row['analysis_id'],
-            'analysis_id': row['analysis_id'],
-            'status': row['status'],
-            'progress': row['progress'],
-            'stage': row['stage'] or '',
-            'started_at': row['start_time'],
-            'ended_at': row['end_time'],
-            'error_message': row['error_message'] or '',
-            'report_id': row['report__report_id'],
-            'total_vehicles': row['total_vehicles'],
-            'total_smoke': row['total_smoke'],
-            'overall_severity': public_severity(
-                row['status'], row['overall_severity']),
-        }
-        return Response(StatusSerializer(body).data)
+
+# ---------------------------------------------------------------------------
+# POST /api/analysis/{analysis_id}/cancel
+# ---------------------------------------------------------------------------
+
+class AnalysisCancelView(APIView):
+    """Stop a run that is still waiting or in flight."""
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary='Cancel an analysis',
+        description=(
+            'Stops a `pending`, `queued` or `running` analysis and answers '
+            'with the same `StatusObj` as `GET /api/status/{job_id}`.\n\n'
+            '* **Not started yet** (`pending`/`queued`): cancelled at once — '
+            'the response already says `status: "cancelled"` and the job will '
+            'never run.\n'
+            '* **Running**: cancellation is cooperative. The response says '
+            '`status: "running"`, `stage: "cancelling"`, '
+            '`cancel_requested: true`; the worker stops at its next progress '
+            'tick (normally well under a second, never more than a few), '
+            'discards the partial artefacts and finishes the row as '
+            '`cancelled`. Keep polling `GET /api/status/{job_id}`.\n\n'
+            'Idempotent: cancelling a run that is already `cancelled` or '
+            'already stopping answers 200 again. A run that has already '
+            'ended `done` or `failed` cannot be cancelled (409 '
+            '`analysis_already_finished`). A cancelled run gets no report '
+            '(`report_status: "skipped"`); start it again with '
+            '`POST /api/analyze` for the same `media_id`.'
+        ),
+        request=None,
+        responses={
+            200: StatusSerializer,
+            404: OpenApiResponse(ErrorEnvelopeSerializer, 'No such analysis.'),
+            409: OpenApiResponse(AnalysisConflictSerializer,
+                                 'The run has already finished (done or '
+                                 'failed); `status` says which.'),
+        },
+        tags=['Analysis'],
+    )
+    def post(self, request, analysis_id):
+        """Cancel or request cancellation, then report the row as it now is."""
+        visible = owned_analyses(request.user, allow_admin=True).filter(
+            pk=analysis_id,
+        )
+        analysis = services.retry_on_lock(
+            lambda: visible.only('analysis_id', 'status').first(),
+            f'loading analysis {analysis_id} to cancel it',
+        )
+        if analysis is None:
+            return error_response(ANALYSIS_NOT_FOUND, 'analysis_not_found',
+                                  http_status.HTTP_404_NOT_FOUND)
+
+        try:
+            outcome = services.cancel_analysis(analysis.analysis_id)
+        except services.AnalysisAlreadyFinished as refused:
+            analysis.status = refused.status
+            return conflict_response(
+                f'This analysis has already finished ({refused.status}) and '
+                f'can no longer be cancelled.',
+                analysis, code='analysis_already_finished',
+            )
+        except AnalysisResult.DoesNotExist:
+            # Deleted between the ownership check and the cancel.
+            return error_response(ANALYSIS_NOT_FOUND, 'analysis_not_found',
+                                  http_status.HTTP_404_NOT_FOUND)
+
+        logger.info('User %s cancelled analysis %s (%s).', request.user.pk,
+                    analysis.analysis_id, outcome)
+        row = status_row(request.user, analysis.analysis_id)
+        if row is None:                               # pragma: no cover
+            return error_response(ANALYSIS_NOT_FOUND, 'analysis_not_found',
+                                  http_status.HTTP_404_NOT_FOUND)
+        return Response(status_payload(row))
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +464,7 @@ class AnalysisListView(ListAPIView):
         parameters=[
             OpenApiParameter('status', OpenApiTypes.STR,
                              description='pending | queued | running | done | '
-                                         'failed'),
+                                         'failed | cancelled'),
             OpenApiParameter('page', OpenApiTypes.INT),
             OpenApiParameter('page_size', OpenApiTypes.INT,
                              description='1-100, default 10.'),
@@ -397,7 +494,7 @@ class HistoryView(AnalysisListView):
                                          'keeps runs containing at least one.'),
             OpenApiParameter('status', OpenApiTypes.STR,
                              description='pending | queued | running | done | '
-                                         'failed'),
+                                         'failed | cancelled'),
             OpenApiParameter('date_from', OpenApiTypes.DATE,
                              description='Inclusive, YYYY-MM-DD. UTC day unless '
                                          'tz_offset is sent.'),
@@ -598,6 +695,7 @@ class DashboardStatsView(APIView):
 
 
 __all__ = [
+    'AnalysisCancelView',
     'AnalysisDetailView',
     'AnalysisListView',
     'AnalysisReportView',

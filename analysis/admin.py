@@ -56,6 +56,7 @@ class AnalysisResultAdmin(admin.ModelAdmin):
     autocomplete_fields = ('user', 'media')
     inlines = (DetectedVehicleInline,)
     readonly_fields = ('analysis_id', 'created_at', 'start_time', 'end_time',
+                       'cancel_requested_at',
                        'duration_display', 'total_vehicles', 'total_smoke',
                        'frames_processed', 'avg_confidence', 'severity_counts',
                        'settings_snapshot', 'preview_path')
@@ -63,7 +64,8 @@ class AnalysisResultAdmin(admin.ModelAdmin):
         (None, {'fields': ('analysis_id', 'media', 'user')}),
         ('Job state', {
             'fields': ('status', 'progress', 'stage', 'start_time',
-                       'end_time', 'duration_display', 'error_message'),
+                       'end_time', 'duration_display', 'cancel_requested_at',
+                       'error_message'),
         }),
         ('Results', {
             'fields': ('total_vehicles', 'total_smoke', 'frames_processed',

@@ -44,7 +44,7 @@ the API hand out the same identifier it stores).
 | `accounts_user` | `User` | `user_id` (UUID PK), `email` (unique), `full_name`, `role` (`user`\|`admin`), `is_active`, `is_staff`, `created_at` | — |
 | `accounts_password_reset_token` | `PasswordResetToken` | `token_id` (UUID PK), `token` (64-hex, unique), `expires_at`, `used` | FK → `User` |
 | `uploads_media` | `UploadedMedia` | `media_id` (UUID PK), `filename`, `format`, `media_type`, `size_bytes`, `upload_timestamp`, `file`/`file_path`, `width`, `height`, `duration_seconds`, `checksum` | FK → `User` |
-| `analysis_result` | `AnalysisResult` | `analysis_id` (UUID PK), `status`, `progress`, `stage`, `start_time`, `end_time`, `total_vehicles`, `total_smoke`, `frames_processed`, `avg_confidence`, `overall_severity`, `severity_counts` (JSON), `settings_snapshot` (JSON), `preview_path` | FK → `UploadedMedia`, FK → `User` (denormalised — see below) |
+| `analysis_result` | `AnalysisResult` | `analysis_id` (UUID PK), `status` (`pending`\|`queued`\|`running`\|`done`\|`failed`\|`cancelled`), `progress`, `stage`, `start_time`, `end_time`, `cancel_requested_at`, `total_vehicles`, `total_smoke`, `frames_processed`, `avg_confidence`, `overall_severity`, `severity_counts` (JSON), `settings_snapshot` (JSON), `preview_path` | FK → `UploadedMedia`, FK → `User` (denormalised — see below) |
 | `analysis_detected_vehicle` | `DetectedVehicle` | `vehicle_id` (UUID PK), `vehicle_type`, `bounding_box` (JSON), `confidence`, `frame_number`, `timestamp_seconds`, `crop_path` | FK → `AnalysisResult` |
 | `analysis_smoke_region` | `SmokeRegion` | `smoke_id` (UUID PK), `mask_path`, `intensity`, `severity`, `confidence`, `area_ratio`, `opacity` | FK → `DetectedVehicle` |
 | `reports_generated_report` | `GeneratedReport` | `report_id` (UUID PK), `report_path`, `generated_at`, `page_count`, `file_size_bytes` | O2O → `AnalysisResult` |
@@ -94,6 +94,7 @@ The full request/response shapes are frozen in
 | `GET /api/analysis`, `GET /api/history` | `analysis.AnalysisListView` / `HistoryView` | required |
 | `GET /api/analysis/{id}`, `DELETE /api/analysis/{id}` | `analysis.AnalysisDetailView` | required (owner or admin for GET) |
 | `POST /api/analysis/{id}/report` | `analysis.AnalysisReportView` | required (owner) |
+| `POST /api/analysis/{id}/cancel` | `analysis.AnalysisCancelView` | required (owner or admin) |
 | `GET /api/dashboard/stats` | `analysis.DashboardStatsView` | required |
 | `GET /api/reports`, `GET /api/report/{id}`, `GET /api/download-report/{id}` | `reports.ReportListView` / `ReportDetailView` / `ReportDownloadView` | required (owner) |
 | `GET/PATCH /api/settings` | `system_config.SystemSettingsView` | required (`PATCH` = admin only) |
@@ -234,6 +235,33 @@ the same job. Bootstrap is skipped under pytest, for non-serving management
 commands (migrate, spectacular, etc. — see `NON_SERVING_COMMANDS`), and in
 the `runserver` autoreloader's parent process, so torch is never loaded twice
 or raced against a cold migration.
+
+**Cancellation.** `POST /api/analysis/{id}/cancel` stops a run that has not
+finished. A `pending`/`queued` row is flipped straight to `cancelled` by a
+conditional `UPDATE ... WHERE status IN ('pending','queued')` — the same
+predicate the claim needs, so the database lets exactly one of "cancel" and
+"start" win, and the stale entry still sitting in the in-process queue is
+declined by `_claim` when its turn comes. A `running` row cannot be stopped
+from a request thread, so the request records `cancel_requested_at` (and the
+stage `cancelling`) and the run stops itself, cooperatively, at its next
+progress tick: the throttled progress `UPDATE` carries `cancel_requested_at IS
+NULL` in its `WHERE`, so a write the worker was making anyway comes back "0
+rows" exactly when it has been asked to stop (a run with nothing new to
+report polls at most once a second). When the request lands in the process
+running the job — always, under `runserver` — an in-process
+`threading.Event` makes it immediate. The signal is `AnalysisCancelled`, a
+`BaseException`, because `mlcore` deliberately swallows any `Exception` a
+progress callback raises; the inference lock is released in a `finally`, a
+job parked on the lock behind another job checks for a cancel every 0.25 s,
+and a cancel that arrives after the last tick is still caught by `_persist`'s
+ownership gate before anything is written. The run then deletes its partial
+artefact tree (the same `delete_paths` reclaim a delete uses) and ends
+`cancelled` with `report_status = skipped`. If its process dies first, the
+restart sweep finishes a cancel-requested `running` row as `cancelled` rather
+than "interrupted". `cancelled` rows are terminal: the sweep never selects
+them, "Run again" (`POST /api/analyze` for the same media) works exactly as
+after a failure, and the dashboard leaves them out of its statistics (they
+still appear in `recent_analyses` and in `GET /api/history?status=cancelled`).
 
 **User-facing failure messages.** `_mark_failed` logs the full exception with
 a traceback but stores only a whitelisted, human sentence

@@ -365,6 +365,12 @@ class StatusSerializer(serializers.Serializer):
     # field name carrying the severity vocabulary confuses enum naming in the
     # generated OpenAPI document. Values are low|moderate|high|none|null.
     overall_severity = serializers.CharField(read_only=True, allow_null=True)
+    # Appended, never inserted (additive, like report_status on the detail).
+    # True once a cancel has been accepted for this run: on a ``running`` row
+    # it means "stopping" (stage ``cancelling``) so a client can disable its
+    # Cancel button and keep polling; on a ``cancelled`` row it is simply
+    # always true.
+    cancel_requested = serializers.BooleanField(read_only=True)
 
 
 # ---------------------------------------------------------------------------

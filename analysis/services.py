@@ -25,6 +25,7 @@ Four responsibilities live here:
 
 3. **Admission control** (:func:`start_analysis`).  One in-flight run per
    upload, ownership enforced by the caller, row created *then* enqueued.
+   Its inverse, :func:`cancel_analysis`, lives beside it.
 
 4. **Dashboard aggregation** (:func:`dashboard_stats`).  A handful of grouped
    queries plus in-Python zero-filling — never a loop that issues one query
@@ -51,9 +52,11 @@ from system_config import rules
 from system_config.models import SystemSetting
 
 from .models import (
+    REPORT_SKIPPED,
     SEVERITY_HIGH,
     SEVERITY_LOW,
     SEVERITY_MODERATE,
+    STATUS_CANCELLED,
     STATUS_DONE,
     STATUS_PENDING,
     STATUS_QUEUED,
@@ -98,6 +101,24 @@ MASK_THRESHOLD_SENSITIVITY_SPAN = 0.50
 #: Statuses that mean "this upload is already being worked on".
 ACTIVE_STATUSES = (STATUS_PENDING, STATUS_QUEUED, STATUS_RUNNING)
 
+#: Statuses a cancel stops outright: nothing has started, so nothing is
+#: running that would have to be asked.
+NOT_STARTED_STATUSES = (STATUS_PENDING, STATUS_QUEUED)
+
+#: ``stage`` of a ``running`` row whose user has asked it to stop.  Shown by
+#: every poller until the worker notices — the progress ``UPDATE`` will not
+#: overwrite it (see ``analysis.worker._ProgressReporter``).
+STAGE_CANCELLING = 'cancelling'
+
+#: ``stage`` of a ``cancelled`` row, however it got there.
+STAGE_CANCELLED = 'cancelled'
+
+#: What :func:`cancel_analysis` did.  ``cancelled``: the row is ``cancelled``
+#: now (by this call or an earlier one).  ``requested``: the row is still
+#: ``running`` and its worker has been asked to stop.
+CANCEL_DONE = 'cancelled'
+CANCEL_REQUESTED = 'requested'
+
 #: Severity ordering, weakest first — used to pick an overall verdict.
 SEVERITY_ORDER = (SEVERITY_LOW, SEVERITY_MODERATE, SEVERITY_HIGH)
 
@@ -141,6 +162,23 @@ DB_RETRY_BACKOFF = 0.05
 
 class ReportsUnavailable(RuntimeError):
     """The reports app could not be imported or is not wired up yet."""
+
+
+class AnalysisAlreadyFinished(RuntimeError):
+    """
+    A cancel arrived for a run that already ended ``done`` or ``failed``.
+
+    Carries the terminal status so the view can put it in the 409 body.
+    (``cancelled`` is not "already finished" for this purpose: cancelling a
+    cancelled run is an idempotent success.)
+    """
+
+    def __init__(self, analysis_id, status):
+        self.analysis_id = analysis_id
+        self.status = status
+        super().__init__(
+            f'Analysis {analysis_id} has already finished (status={status!r}).'
+        )
 
 
 class AnalysisInFlight(RuntimeError):
@@ -553,6 +591,92 @@ def start_analysis(user, media, overrides=None, setting=None):
     return analysis
 
 
+def cancel_analysis(analysis_id):
+    """
+    Stop ``analysis_id`` if it is still waiting or running.
+
+    Ownership is the caller's problem, as for :func:`start_analysis`.  Returns
+    :data:`CANCEL_DONE` or :data:`CANCEL_REQUESTED`; raises
+    :class:`AnalysisAlreadyFinished` for a ``done``/``failed`` run and
+    ``AnalysisResult.DoesNotExist`` for a missing one.
+
+    Three compare-and-set steps, in the order the state machine moves
+    (``pending -> queued -> running -> terminal``), so a row that advances
+    between two of them is caught by the next one and no interleaving is
+    left uncovered:
+
+    1. **Not started** (``pending``/``queued``): flip straight to
+       ``cancelled``.  ``WHERE status IN ('pending', 'queued')`` is the same
+       predicate :func:`worker._claim` needs to start the job, so the
+       database lets exactly one of the two win: a job cancelled here can
+       never also be claimed, and its stale entry in the in-process queue is
+       declined by ``_claim`` when its turn comes.
+    2. **Running**: a thread cannot be stopped from here, so record the
+       request — ``cancel_requested_at`` plus the ``'cancelling'`` stage —
+       and nudge the run if it lives in this process.  The worker stops at
+       its next progress tick, discards its partial artefacts and finishes
+       the row as ``cancelled`` itself.  The first request wins; a repeat
+       finds ``cancel_requested_at`` already set and is answered from step 3.
+    3. **Neither matched**: read the row and answer idempotently —
+       ``cancelled`` or already-``cancelling`` is success; ``done``/``failed``
+       is :class:`AnalysisAlreadyFinished`.
+    """
+    from . import worker
+
+    now = timezone.now()
+
+    stopped = retry_on_lock(
+        lambda: AnalysisResult.objects.filter(
+            pk=analysis_id, status__in=NOT_STARTED_STATUSES,
+        ).update(
+            status=STATUS_CANCELLED,
+            stage=STAGE_CANCELLED,
+            error_message='',
+            cancel_requested_at=now,
+            end_time=now,
+            report_status=REPORT_SKIPPED,
+        ),
+        f'cancelling queued analysis {analysis_id}',
+    )
+    if stopped:
+        logger.info('Analysis %s cancelled before it started.', analysis_id)
+        return CANCEL_DONE
+
+    asked = retry_on_lock(
+        lambda: AnalysisResult.objects.filter(
+            pk=analysis_id, status=STATUS_RUNNING,
+            cancel_requested_at__isnull=True,
+        ).update(cancel_requested_at=now, stage=STAGE_CANCELLING),
+        f'requesting cancellation of analysis {analysis_id}',
+    )
+    if asked:
+        # Only after the durable write: the column is the source of truth,
+        # this is just the in-process shortcut to it.
+        here = worker.signal_cancel(analysis_id)
+        logger.info('Cancellation requested for running analysis %s (%s).',
+                    analysis_id,
+                    'signalled in this process' if here
+                    else 'its worker will see the request on its next tick')
+        return CANCEL_REQUESTED
+
+    status = retry_on_lock(
+        lambda: AnalysisResult.objects.filter(pk=analysis_id)
+        .values_list('status', flat=True).first(),
+        f'reading the status of analysis {analysis_id}',
+    )
+    if status is None:
+        raise AnalysisResult.DoesNotExist(analysis_id)
+    if status == STATUS_CANCELLED:
+        return CANCEL_DONE
+    if status == STATUS_RUNNING:
+        # Already asked (step 2 only misses a running row whose request is
+        # already recorded). Re-nudging is free and covers a request that
+        # raced the run's registration in this process.
+        worker.signal_cancel(analysis_id)
+        return CANCEL_REQUESTED
+    raise AnalysisAlreadyFinished(analysis_id, status)
+
+
 def set_report_status(analysis, value):
     """
     Record where report generation for ``analysis`` has got to.
@@ -703,6 +827,14 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
 
     Empty accounts get zeros and empty lists — never ``null``, never seeded
     demo data.
+
+    ``cancelled`` runs are left out of every count, sparkline and the donut's
+    ``severity_ungraded`` remainder: the user withdrew them, they produced no
+    result, and "Run again" creates a fresh row, so counting the withdrawn
+    one would show one piece of work twice.  (``failed`` runs still count —
+    the system attempted them and the user saw the outcome.)  They do still
+    appear in ``recent_analyses``, which is a list of recent activity rather
+    than a statistic.
     """
     days = clamp_int(days, DASHBOARD_DAYS_MIN, DASHBOARD_DAYS_MAX,
                      default=DASHBOARD_DAYS_DEFAULT)
@@ -721,11 +853,13 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
     previous_start = window_start - timedelta(days=days)
 
     owned = AnalysisResult.objects.filter(user=user)
+    # Everything that is a statistic reads ``counted``; see the docstring.
+    counted = owned.exclude(status=STATUS_CANCELLED)
 
     # -- per-day analysis buckets (1 query) ------------------------------
     per_day = {}
     daily = (
-        owned.filter(created_at__gte=start, created_at__lt=window_end)
+        counted.filter(created_at__gte=start, created_at__lt=window_end)
         .annotate(day=TruncDate('created_at'))
         .values('day')
         .annotate(
@@ -775,8 +909,8 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
         per_day_reports[bucket['day']] = int(bucket['total'] or 0)
 
     # -- window totals and their predecessors (4 queries) ----------------
-    current = _window_totals(owned, window_start, window_end)
-    previous = _window_totals(owned, previous_start, window_start)
+    current = _window_totals(counted, window_start, window_end)
+    previous = _window_totals(counted, previous_start, window_start)
     current['reports'] = _count_reports(owned, window_start, window_end)
     previous_reports = _count_reports(owned, previous_start, window_start)
 
@@ -820,7 +954,7 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
     # -- severity distribution (1 query) ---------------------------------
     severity_counts = {level: 0 for level in SEVERITY_ORDER}
     breakdown = (
-        owned.filter(created_at__gte=window_start, created_at__lt=window_end)
+        counted.filter(created_at__gte=window_start, created_at__lt=window_end)
         .values('overall_severity')
         .annotate(total=Count('pk'))
     )
@@ -831,7 +965,8 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
 
     graded_total = sum(severity_counts.values())
     # Analyses in the window that are NOT in the donut (clean "none" runs,
-    # pending/running, failed).  ``analyses`` KPI == graded + ungraded.
+    # pending/running, failed).  ``analyses`` KPI == graded + ungraded;
+    # cancelled runs are in neither.
     ungraded_total = max(0, current['analyses'] - graded_total)
     percentages = _integer_percentages(severity_counts, graded_total)
     severity_distribution = [
