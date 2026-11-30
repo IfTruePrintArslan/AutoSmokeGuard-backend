@@ -42,6 +42,13 @@ ultralytics==8.4.157                   # YOLO vehicle detection
 opencv-python==5.0.0.93                # frame extraction, mask post-processing
 numpy==2.5.3
 pillow==13.0.0                         # image decode/encode + upload probing
+# Number-plate detector + OCR (the two ONNX models in ml_assets/anpr/).  Its
+# macOS wheels are Apple Silicon only and need macOS 14+ (Darwin 23+), so the
+# marker skips it on Intel Macs and on older macOS instead of failing the
+# install; plate reading then reports itself unavailable and the smoke
+# analysis runs as before.  (PEP 508 has no `not`, and compares
+# platform_release as a version when both sides parse as one.)
+onnxruntime==1.32.0; sys_platform != "darwin" or (platform_machine != "x86_64" and platform_release >= "23")
 
 # --- PDF reporting ---------------------------------------------------------
 reportlab==5.0.1

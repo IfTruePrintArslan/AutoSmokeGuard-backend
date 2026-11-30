@@ -48,6 +48,35 @@ and therefore relies on AGPL-3.0 compliance.
   reproduced verbatim in this repository's own `LICENSE` file).
 - **Commercial alternative:** <https://www.ultralytics.com/license>
 
+## Number-plate reading models — MIT
+
+- **What it is / where it's used:** two stock, unmodified ONNX models and
+  one model config, committed under `ml_assets/anpr/` and run by
+  `mlcore/plates/detector.py` and `mlcore/plates/ocr.py` through
+  `onnxruntime`:
+  - `yolo-v9-t-512-license-plate-end2end.onnx` — plate detector, from
+    **open-image-models** (release `assets`).
+  - `cct_s_v2_global.onnx` and `cct_s_v2_global_plate_config.yaml` — plate
+    OCR, from **fast-plate-ocr** (release `arg-plates`).
+- **Licence:** MIT, "Copyright (c) 2024 ankandrew", for both projects
+  (verified from each package's `dist-info/licenses/LICENSE`,
+  fast-plate-ocr 1.1.0 and open-image-models 0.6.0). The full licence text,
+  download URLs, sizes and sha256 values are in `ml_assets/anpr/SOURCE.md`,
+  which ships next to the files.
+- The two libraries themselves are **not** dependencies of this project:
+  `mlcore/plates/` re-implements their pre- and post-processing, checked
+  against their recorded outputs by `tests/test_plate_runtime.py`.
+- **Upstream source:** <https://github.com/ankandrew/open-image-models>,
+  <https://github.com/ankandrew/fast-plate-ocr>
+
+## Synthetic plate fixtures — `tests/fixtures/plates/` — not third-party
+
+The plate images and scenes are drawn by this project's own
+`tests/fixtures/plates/make_fixtures.py` with OpenCV's built-in Hershey fonts
+on flat colours (no photographs, no third-party fonts); `golden.json` holds
+the reference libraries' outputs on them. Same licence as the rest of the
+project.
+
 ## smoke_unet.pt — not third-party
 
 `ml_assets/smoke_unet.pt` is this project's own trained model (a U-Net
@@ -145,6 +174,12 @@ others: `Django`, `djangorestframework`,
 `torch`, `torchvision`, `opencv-python` (Apache-2.0, verified from
 installed metadata), `numpy`, `pillow` (MIT-CMU, verified from installed
 metadata) (ML/CV stack, aside from `ultralytics` itself, covered above);
+`onnxruntime` (MIT, verified from installed metadata; runs the plate
+models, not installed on Intel macOS) and the two packages it adds,
+`protobuf` (BSD-3-Clause) and `flatbuffers` (Apache-2.0), both verified
+from installed metadata; `PyYAML` (MIT, verified from installed metadata;
+reads the plate OCR config — already installed as an `ultralytics`
+dependency);
 `reportlab` (BSD licence, verified from installed metadata) (PDF
 rendering); `gunicorn` (MIT, per upstream project documentation — **not**
 independently verified against installed package metadata in this
@@ -168,3 +203,8 @@ package's installed `dist-info/METADATA` in this repository's `.venv`,
 not merely assumed from memory or PyPI page text. `gunicorn`'s licence
 was not verified this way (see note above) and is stated on the basis of
 its own public documentation only._
+
+_Updated 2026-12-01 for number-plate reading: the licences of the
+`ml_assets/anpr/` models (fast-plate-ocr 1.1.0, open-image-models 0.6.0),
+`onnxruntime` 1.32.0, `protobuf`, `flatbuffers` and `PyYAML` were verified
+the same way, from installed `dist-info` metadata._
