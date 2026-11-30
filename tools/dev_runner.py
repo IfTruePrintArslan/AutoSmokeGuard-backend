@@ -1212,6 +1212,18 @@ class Launcher:
             env.update({str(k): str(v) for k, v in extra.items()})
         return env
 
+    def setup_env(self, extra=None):
+        """``base_env`` for one-shot setup children (migrate, import, seed, samples).
+
+        They must never start the analysis worker's boot thread (recovery
+        sweep plus the torch warm-up), so it is switched off for them.  The
+        runserver child uses ``base_env`` and keeps it.
+        """
+        merged = {'ASG_WORKER_BOOTSTRAP': 'False'}
+        if extra:
+            merged.update(extra)
+        return self.base_env(merged)
+
     def run(self, cmd, **kwargs):
         kwargs.setdefault('stream', self.verbose)
         kwargs.setdefault('echo', self.verbose)
@@ -1677,7 +1689,7 @@ class Launcher:
         if self.args.reset_db:
             flush_after_migrate = self._reset_database(choice['url'])
 
-        env = self.base_env()
+        env = self.setup_env()
         self.run(
             self.python_cmd('manage.py', 'migrate', '--noinput'),
             cwd=BACKEND_DIR, env=env, what='manage.py migrate',
@@ -2161,7 +2173,7 @@ class Launcher:
         info('generating demo images and videos')
         self.run(
             self.python_cmd(str(SAMPLES_SCRIPT)), cwd=BACKEND_DIR,
-            env=self.base_env(), what='tools/make_samples.py',
+            env=self.setup_env(), what='tools/make_samples.py',
             stream=True, timeout=1800,
             hint='Sample generation failed — check the traceback above. The '
                  'app still runs without it; you just have to supply your own '

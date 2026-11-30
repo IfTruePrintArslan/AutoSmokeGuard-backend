@@ -531,3 +531,119 @@ def test_child_output_is_decoded_as_utf8_whatever_the_locale(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout == ascii('Stra\u00dfe \u2014 \u7159'), (
         f'default encoding {probe.stdout.strip()}: {result.stdout}')
+
+
+# ---------------------------------------------------------------------------
+# Setup steps must never start the analysis worker's boot thread
+# ---------------------------------------------------------------------------
+
+def test_setup_env_turns_the_worker_bootstrap_off(launcher, monkeypatch):
+    monkeypatch.delenv('ASG_WORKER_BOOTSTRAP', raising=False)
+    assert launcher.setup_env()['ASG_WORKER_BOOTSTRAP'] == 'False'
+    assert 'ASG_WORKER_BOOTSTRAP' not in launcher.base_env()
+
+
+def test_setup_children_run_with_the_bootstrap_off(launcher, monkeypatch, tmp_path):
+    """migrate, import_sqlite, seed and samples never start the boot thread."""
+    monkeypatch.delenv('ASG_WORKER_BOOTSTRAP', raising=False)
+    seen = []
+    monkeypatch.setattr(launcher, 'run', lambda cmd, **kw: seen.append(
+        (list(cmd), kw.get('env') or {})) or (0, ''))
+    monkeypatch.setattr(launcher, '_resolve_database', lambda: {
+        'url': dev_db.DEFAULT_DEV_DATABASE_URL, 'description': 'x',
+        'summary': 'x', 'persist': False})
+    dev_runner.LEGACY_SQLITE_FILE.write_bytes(b'SQLite format 3\x00')
+    seed = tmp_path / 'seed.py'
+    seed.write_text('', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'SEED_SCRIPT', seed)
+    launcher.args.reset_db = False
+
+    class Step:
+        def skip(self, *a): pass
+        def done(self, *a): pass
+
+    launcher.phase_database(Step())
+
+    monkeypatch.setattr(dev_runner, 'SAMPLE_MEDIA_DIR', tmp_path / 'samples')
+    make = tmp_path / 'make.py'
+    make.write_text('', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'SAMPLES_SCRIPT', make)
+    launcher.phase_sample_media(Step())
+
+    whats = [c[-1] if 'manage.py' not in ' '.join(c) else c[2] for c, _ in seen]
+    assert len(seen) == 4, whats          # migrate, import_sqlite, seed, samples
+    for cmd, env in seen:
+        assert env.get('ASG_WORKER_BOOTSTRAP') == 'False', cmd
+
+
+def test_the_serving_child_keeps_the_bootstrap(launcher, monkeypatch):
+    monkeypatch.delenv('ASG_WORKER_BOOTSTRAP', raising=False)
+    started = []
+
+    class FakeProc:
+        label = 'api'
+        pid = 1
+        def __init__(self, name, color, cmd, cwd, env, *a, **k):
+            self.cmd = cmd
+            started.append((cmd, env))
+        def start(self): pass
+        def is_running(self): return True
+
+    monkeypatch.setattr(dev_runner, 'ManagedProcess', FakeProc)
+    monkeypatch.setattr(launcher, '_resolve_ports', lambda: None)
+    monkeypatch.setattr(launcher, '_install_signal_handlers', lambda: None)
+    monkeypatch.setattr(dev_runner.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(launcher, 'api_port', 8000, raising=False)
+    monkeypatch.setattr(dev_runner, 'LOG_DIR', dev_runner.ENV_FILE.parent)
+
+    class Step:
+        def done(self, *a): pass
+
+    launcher.phase_start_servers(Step())
+    assert len(started) == 1
+    cmd, env = started[0]
+    assert 'runserver' in cmd
+    assert env.get('ASG_WORKER_BOOTSTRAP') != 'False'
+
+
+def test_seed_script_defaults_the_bootstrap_off_before_django_setup(tmp_path):
+    """Run seed.py's header with django.setup() replaced by a probe."""
+    probe = (
+        'import os, sys, types, runpy\n'
+        'import django\n'
+        'def fake_setup(*a, **k):\n'
+        '    print("AT_SETUP=" + os.environ.get("ASG_WORKER_BOOTSTRAP", "<unset>"))\n'
+        '    raise SystemExit(0)\n'
+        'django.setup = fake_setup\n'
+        'runpy.run_path(%r, run_name="__main__")\n' % str(dev_runner.SEED_SCRIPT)
+    )
+    clean = {k: v for k, v in os.environ.items() if k != 'ASG_WORKER_BOOTSTRAP'}
+    result = subprocess.run([sys.executable, '-c', probe], capture_output=True,
+                            text=True, cwd=str(dev_runner.BACKEND_DIR), env=clean)
+    assert 'AT_SETUP=False' in result.stdout, result.stdout + result.stderr
+
+    explicit = subprocess.run(
+        [sys.executable, '-c', probe], capture_output=True, text=True,
+        cwd=str(dev_runner.BACKEND_DIR),
+        env={**os.environ, 'ASG_WORKER_BOOTSTRAP': 'True'})
+    assert 'AT_SETUP=True' in explicit.stdout     # an explicit value still wins
+
+
+def test_import_sqlite_help_does_not_boot_the_worker_or_import_torch():
+    code = (
+        'import sys, runpy\n'
+        'sys.argv = ["manage.py", "import_sqlite", "--help"]\n'
+        'try:\n'
+        '    runpy.run_path("manage.py", run_name="__main__")\n'
+        'except SystemExit:\n'
+        '    pass\n'
+        'from analysis import worker\n'
+        'print("TORCH=%s" % ("torch" in sys.modules))\n'
+        'print("BOOT=%s" % worker.is_serving_context(["manage.py", "import_sqlite"], {}))\n'
+    )
+    env = {k: v for k, v in os.environ.items() if k != 'ASG_WORKER_BOOTSTRAP'}
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True,
+                            text=True, cwd=str(dev_runner.BACKEND_DIR), env=env,
+                            timeout=120)
+    assert 'TORCH=False' in result.stdout, result.stdout + result.stderr
+    assert 'BOOT=False' in result.stdout

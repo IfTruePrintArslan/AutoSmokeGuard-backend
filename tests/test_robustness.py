@@ -434,7 +434,7 @@ def test_defect2_bootstrap_runs_under_a_real_wsgi_server(argv):
 
 @pytest.mark.parametrize('command', [
     'migrate', 'makemigrations', 'collectstatic', 'shell', 'test',
-    'spectacular', 'check',
+    'spectacular', 'check', 'import_sqlite',
 ])
 def test_defect2_bootstrap_skipped_for_non_serving_commands(command):
     """A management command must never sweep job rows or import torch."""
