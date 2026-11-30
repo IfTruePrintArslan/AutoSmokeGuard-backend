@@ -68,3 +68,19 @@ def test_combine_two_row_layout():
     out = combine(rs)
     assert out.text == "LED8531"
     assert out.year == "13"
+
+
+def test_fix_confusions_leaves_valid_plates_alone():
+    assert fix_confusions("LES123") == "LES123"
+    assert fix_confusions("LEB123") == "LEB123"
+    assert fix_confusions("1EA12O4") == "IEA1204"
+
+
+def test_split_year_two_row_short_serial_is_not_split():
+    assert split_year("LEMA6660", "two_row") == ("LEMA6660", None)
+
+
+def test_combine_enforces_length_bounds():
+    assert combine([_r("A", 0.9)]).text == ""
+    out = combine([_r("ABCD1234567", 0.99), _r("LEA1234", 0.5)])
+    assert out.text == "LEA1234"

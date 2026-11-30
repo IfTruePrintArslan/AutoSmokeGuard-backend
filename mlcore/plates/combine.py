@@ -38,7 +38,7 @@ def combine(readings: Sequence[FrameReading]) -> CombinedPlate:
     for i, r in enumerate(readings):
         core, year = split_year(normalise(r.raw_text), r.layout)
         core = fix_confusions(core)
-        if not core:
+        if not 2 <= len(core) <= 10:
             continue
         groups.setdefault(core, []).append((i, year, _mean(r.char_confidences), r.plate_area))
     if not groups:

@@ -22,7 +22,7 @@ def normalise(raw: str) -> str:
     return "".join(t for t in tokens if t and t not in _STOP_WORDS)
 
 
-_TWO_ROW_ANY = re.compile(r"^([A-Z]{2,4})(\d{2})([A-Z]?)(\d{1,4})$")
+_TWO_ROW_ANY = re.compile(r"^([A-Z]{2,4})(\d{2})([A-Z]?)(\d{3,4})$")
 
 
 def split_year(text: str, layout: str | None = None) -> tuple[str, str | None]:
@@ -36,6 +36,7 @@ def split_year(text: str, layout: str | None = None) -> tuple[str, str | None]:
         if m:
             letters, year, letter, digits = m.groups()
             return letters + letter + digits, year
+        return text, None
     if layout != "one_row":
         m = _BIKE_TWO_ROW.match(text)
         if m:
@@ -53,15 +54,22 @@ def split_year(text: str, layout: str | None = None) -> tuple[str, str | None]:
 
 def fix_confusions(core: str) -> str:
     """Positional OCR confusion repair: digits-for-letters in the letter block,
-    letters-for-digits in the digit block. Returns input unchanged if no
-    letter/digit boundary (2..4 letters) yields a standard plate."""
-    for boundary in (2, 3, 4):
+    letters-for-digits in the digit block. Already-standard plates are returned
+    unchanged; otherwise the letter/digit boundary (2..4 letters) needing the
+    fewest substitutions wins (ties: 3, 2, 4). No match -> input unchanged."""
+    if _STANDARD.match(core):
+        return core
+    best: tuple[int, str] | None = None
+    for boundary in (3, 2, 4):
         if boundary >= len(core):
-            break
+            continue
         candidate = core[:boundary].translate(_TO_LETTER) + core[boundary:].translate(_TO_DIGIT)
-        if _STANDARD.match(candidate):
-            return candidate
-    return core
+        if not _STANDARD.match(candidate):
+            continue
+        changes = sum(a != b for a, b in zip(core, candidate))
+        if best is None or changes < best[0]:
+            best = (changes, candidate)
+    return best[1] if best else core
 
 
 def plausibility(core: str) -> float:
