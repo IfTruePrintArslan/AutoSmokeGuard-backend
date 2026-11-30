@@ -330,7 +330,7 @@ reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 | `ASG_WORKER_ENABLED` | `True` | `False` accepts uploads but never processes them (used by CI/tests) |
 | `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets |
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
-| `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely |
+| `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely. The launcher's setup steps (`migrate`, `import_sqlite`, `tools/seed.py`, sample media) always set it, so only the servers start the worker |
 | `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |
 | `ASG_MEDIA_URL_TTL_SECONDS` | `21600` (6 h) | minimum lifetime of a signed `/media/` link. Positive integer; anything else refuses to boot |
 | `ASG_MEDIA_URL_BUCKET_SECONDS` | `3600` | a link's `exp` is rounded *up* to a multiple of this so responses within one bucket return identical (cacheable) URLs; a link lives between TTL and TTL + bucket. Positive integer; anything else refuses to boot |
