@@ -195,8 +195,9 @@ def run_concurrently(target, count=2, timeout=30):
 
     Returns ``[(index, result, exception), ...]`` in completion-agnostic
     index order.  Each thread closes its own database connections on the way
-    out — pytest-django's ``transaction=True`` teardown truncates tables, and
-    a connection left open by a dead thread blocks that on SQLite.
+    out — a connection left open by a dead thread keeps a PostgreSQL server
+    connection pinned for the rest of the run, and any open connection stops
+    the test database from being dropped at the end.
     """
     barrier = threading.Barrier(count)
     outcomes = [None] * count

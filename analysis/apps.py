@@ -39,35 +39,8 @@ guard that stops a second ``ready()`` from starting a second boot thread.
 import logging
 
 from django.apps import AppConfig
-from django.db import connections
-from django.db.backends.signals import connection_created
 
 logger = logging.getLogger('asg.worker')
-
-#: Name of the SQLite scalar function used for Unicode-aware filename search.
-CASEFOLD_FUNCTION = 'asg_casefold'
-
-
-def _casefold(value):
-    return value.casefold() if isinstance(value, str) else value
-
-
-def register_sqlite_casefold(connection):
-    """
-    Give a SQLite connection a Unicode ``casefold`` SQL function.
-
-    SQLite's ``LIKE`` and ``lower()`` only fold ASCII, so ``icontains`` misses
-    "ünicode" vs "ÜNICODE".  ``analysis.filters`` uses this function on SQLite
-    only; PostgreSQL's ``ILIKE`` already handles Unicode.
-    """
-    if connection.vendor != 'sqlite':
-        return
-    connection.connection.create_function(
-        CASEFOLD_FUNCTION, 1, _casefold, deterministic=True)
-
-
-def _on_connection_created(sender, connection, **kwargs):
-    register_sqlite_casefold(connection)
 
 
 class AnalysisConfig(AppConfig):
@@ -79,12 +52,6 @@ class AnalysisConfig(AppConfig):
 
     def ready(self):
         """Start the worker's boot thread when this process serves traffic."""
-        connection_created.connect(
-            _on_connection_created, dispatch_uid='asg_sqlite_casefold')
-        for conn in connections.all(initialized_only=True):
-            if conn.connection is not None:
-                register_sqlite_casefold(conn)
-
         # Imported here, not at module scope: ``apps.py`` is imported during
         # app-registry population, before models are loadable.
         from . import signals  # noqa: F401 - registers delete cleanup

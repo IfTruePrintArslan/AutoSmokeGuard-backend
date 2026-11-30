@@ -17,15 +17,15 @@ __pycache__/
 *.egg-info/
 
 # --- Django runtime state — regenerated fresh inside the container --------
+# A leftover pre-PostgreSQL SQLite database, its sidecars, its one-time
+# import marker and backups — local data that must never be baked into an
+# image (mirrors backend/.gitignore).
 db.sqlite3
 db.sqlite3-journal
-# WAL sidecars (SQLite runs in journal_mode=WAL — see config/settings.py) and
-# local test databases, mirroring backend/.gitignore.
 db.sqlite3-wal
 db.sqlite3-shm
-test_db*.sqlite3
-test_db*.sqlite3-wal
-test_db*.sqlite3-shm
+*.sqlite3.imported
+db.sqlite3.backup*
 /staticfiles/
 /media/
 /logs/

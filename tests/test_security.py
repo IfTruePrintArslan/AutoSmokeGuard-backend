@@ -890,6 +890,12 @@ class TestA02Cryptography:
         good_key = 'aB3$' * 4 + 'zQ9-' * 12  # 64 chars, 8 unique
         monkeypatch.setenv('SECRET_KEY', good_key)
         monkeypatch.setenv('DEBUG', 'False')
+        # A correctly configured deployment also names its PostgreSQL
+        # database with a real password (DEBUG=False requires DATABASE_URL
+        # and refuses published passwords). Pinned here rather than
+        # inherited from whatever database the test run itself uses.
+        monkeypatch.setenv('DATABASE_URL',
+                           'postgresql://asg:q7Vn2xK9mTz4Lw8RbE1sYc@db:5432/asg')
         monkeypatch.setattr('dotenv.load_dotenv', lambda *a, **k: False)
 
         spec = importlib.util.spec_from_file_location(
@@ -996,14 +1002,63 @@ class TestA02Cryptography:
         assert module.DATABASES['default']['PASSWORD'] == (
             'replace-me-with-a-real-password')
 
-    def test_sqlite_database_url_is_unaffected_by_the_password_guard(
+    @pytest.mark.parametrize('debug', ['True', 'False'])
+    def test_a_sqlite_database_url_is_refused(self, monkeypatch, debug):
+        """PostgreSQL is the only supported database, in every environment.
+
+        Replaces the old "a sqlite:// URL is unaffected by the password
+        guard" test: SQLite is no longer a database the application can run
+        on at all, and the refusal points at the one supported use of an old
+        SQLite file — importing it.
+        """
+        from django.core.exceptions import ImproperlyConfigured
+
+        url = 'sqlite:////tmp/asg-unused.sqlite3'
+        with pytest.raises(ImproperlyConfigured, match='postgres') as exc:
+            self._load_settings_with_database_url(
+                monkeypatch, url, debug, '_settings_db_sqlite')
+        assert 'import_sqlite' in str(exc.value)
+
+    def test_missing_database_url_is_refused_when_debug_is_off(
+            self, monkeypatch):
+        from django.core.exceptions import ImproperlyConfigured
+
+        with pytest.raises(ImproperlyConfigured, match='DATABASE_URL must be set'):
+            self._load_settings_with_database_url(
+                monkeypatch, '', 'False', '_settings_db_missing')
+
+    def test_missing_database_url_means_the_dev_database_with_debug_on(
             self, monkeypatch):
         module = self._load_settings_with_database_url(
-            monkeypatch, 'sqlite:////tmp/asg-unused.sqlite3', 'False',
-            '_settings_db_sqlite')
+            monkeypatch, '', 'True', '_settings_db_dev_default')
 
-        assert module.DATABASES['default']['ENGINE'] == (
-            'django.db.backends.sqlite3')
+        db = module.DATABASES['default']
+        assert db['ENGINE'] == 'django.db.backends.postgresql'
+        assert (db['USER'], db['HOST'], db['PORT'], db['NAME']) == (
+            'asg', '127.0.0.1', '5432', 'autosmokeguard')
+        assert db['PASSWORD'] == module.DEV_DATABASE_PASSWORD
+
+    def test_the_dev_database_password_is_refused_when_debug_is_off(
+            self, monkeypatch):
+        """It is published in the repository, exactly like the placeholder."""
+        from django.core.exceptions import ImproperlyConfigured
+
+        url = 'postgresql://asg:asg-local-dev@db:5432/autosmokeguard'
+        with pytest.raises(ImproperlyConfigured, match='DATABASE_URL') as exc:
+            self._load_settings_with_database_url(
+                monkeypatch, url, 'False', '_settings_db_devpw')
+        assert 'asg-local-dev' not in str(exc.value)
+
+    def test_url_options_reach_psycopg_and_a_connect_timeout_is_added(
+            self, monkeypatch):
+        url = 'postgres://asg:q7Vn2xK9mTz4Lw8RbE1sYc@db:6543/asg?sslmode=require'
+        module = self._load_settings_with_database_url(
+            monkeypatch, url, 'False', '_settings_db_options')
+
+        db = module.DATABASES['default']
+        assert db['PORT'] == '6543'
+        assert db['OPTIONS'] == {'sslmode': 'require', 'connect_timeout': '10'}
+        assert db['CONN_HEALTH_CHECKS'] is True
 
     def test_jwt_signing_key_tracks_secret_key(self, settings):
         """A forged token is only impossible while these two agree."""

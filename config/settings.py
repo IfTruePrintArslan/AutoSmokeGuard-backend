@@ -7,14 +7,14 @@ Settings are grouped into labelled blocks separated by ``# ---`` rules so that
 the file stays readable as the project grows.  Anything environment-specific is
 read from the process environment (optionally seeded from a ``.env`` file that
 sits next to ``manage.py``) and always has a development-safe fallback, so a
-fresh clone runs with zero configuration.
+fresh clone runs with zero configuration — beyond the PostgreSQL server every
+environment needs, which ``python start.py`` finds, provisions or starts.
 
 Reference: https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 import os
 import re
-import tempfile
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlparse
 
@@ -328,122 +328,109 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 
 # ---------------------------------------------------------------------------
-# Database
-# Default is SQLite so a fresh clone runs immediately.  Setting DATABASE_URL to
-# a postgres:// (or postgresql://) URL switches to PostgreSQL.  The URL is
-# parsed by hand with urllib so we do not take a dependency on dj-database-url.
+# Database — PostgreSQL in every environment
 #
-# SQLite write contention (NFR: 10 concurrent users)
-# --------------------------------------------------
-# This project runs its analysis jobs on a thread pool *inside* the web
-# process, so a background worker and an HTTP request routinely write to the
-# same tables at the same moment.  SQLite serialises writers across the whole
-# database, and in its stock rollback-journal mode a writer also blocks every
-# reader — under five concurrent jobs that surfaces as ``database is locked``
-# and, on the shared-cache connection Django's in-memory test database uses,
-# as ``database table is locked``.  Measured on this machine (10 jobs x 4
-# worker threads x 12 rounds, auto-PDF on): 45 lock collisions without the
-# options below, 0 with them.
+# PostgreSQL is the only supported application database.  Local development
+# (python start.py), the test suite, CI and Docker all run on it, so what the
+# tests exercise is what production runs: row-level locks and
+# ``SELECT ... FOR UPDATE``, enforced column lengths, server-side JSON paths.
 #
-# The three settings that matter, all supported by the Django 6.0 SQLite
-# backend (``django.db.backends.sqlite3.base.DatabaseWrapper``):
+# DATABASE_URL picks the server.  It must be a ``postgres://`` or
+# ``postgresql://`` URL and is parsed by hand with urllib, so we take no
+# dependency on dj-database-url; anything after '?' (``?sslmode=require``) is
+# handed to psycopg verbatim.
 #
-# * ``init_command`` runs once per new connection.
-#   - ``journal_mode=WAL`` lets readers proceed while a writer holds the lock.
-#     WAL is a persistent property of the *database file*, so the first
-#     connection to set it converts the file and every later connection —
-#     including worker threads — inherits it.
-#   - ``synchronous=NORMAL`` is the documented companion to WAL: durable
-#     across process crashes, and only at risk of losing the last commits in a
-#     full OS/power failure, which is an acceptable trade for a queue whose
-#     jobs are re-runnable.
-#   - ``busy_timeout=20000`` makes a blocked writer wait up to 20 s for the
-#     lock instead of failing immediately.
-# * ``timeout: 20`` is the same 20 s expressed through the DB-API driver, so
-#   the value holds even on a connection opened before ``init_command`` runs.
-# * ``transaction_mode: 'IMMEDIATE'`` issues ``BEGIN IMMEDIATE``, taking the
-#   write lock up front.  Without it a transaction starts out read-only and
-#   has to *upgrade* when it first writes; an upgrade that loses the race
-#   cannot be resolved by waiting (both parties already hold a read lock), so
-#   SQLite gives up instantly instead of honouring the busy timeout.  Verified
-#   under pytest: no misbehaviour, so the key is kept.
+# * Unset, DEBUG=True  -> DEV_DATABASE_URL below.  The launcher provisions
+#   that database on a local server (or in a Docker container) and writes the
+#   URL it actually chose into backend/.env, which load_dotenv() above has
+#   already applied — so plain ``manage.py`` and pytest follow it too.
+# * Unset, DEBUG=False -> refused.  A production process must never quietly
+#   fall back to a loopback default.
+# * Not PostgreSQL     -> refused, sqlite:// included.  An old SQLite file is
+#   copied over once with ``manage.py import_sqlite <path>`` (the launcher
+#   does that automatically for backend/db.sqlite3); it is never served.
 #
-# ``analysis.services.retry_on_lock`` stays in place as defence in depth — it
-# is what covers the residual case and any deployment that overrides these
-# options away.  These settings remove the collisions; the retry survives the
-# ones we have not thought of.
+# Concurrency (NFR: 10 concurrent users).  The analysis worker pool writes
+# from threads inside the web process while requests write too.  PostgreSQL
+# handles that natively — MVCC readers never wait for writers, and writers
+# only queue behind a lock on the *same row* — so there is no database-wide
+# write lock to tune around.  ``analysis.services.retry_on_lock`` stays as
+# defence in depth for the one lock failure PostgreSQL can still report (a
+# deadlock, which aborts only the losing transaction).
 # ---------------------------------------------------------------------------
 
-#: Connection options for the SQLite branch. See the note above before
-#: changing any of them — each one is load-bearing under concurrency.
-_SQLITE_OPTIONS = {
-    # DB-API level busy timeout, in seconds.
-    'timeout': 20,
-    # Executed on every new connection, including worker-thread connections.
-    'init_command': (
-        'PRAGMA journal_mode=WAL; '
-        'PRAGMA synchronous=NORMAL; '
-        'PRAGMA busy_timeout=20000;'
-    ),
-    # BEGIN IMMEDIATE — take the write lock up front, never upgrade into it.
-    'transaction_mode': 'IMMEDIATE',
-}
+#: Password of the local development role.  It is public on purpose: the role
+#: only ever lives on a developer's own loopback-bound server or container,
+#: and the guard below refuses it whenever DEBUG is off.
+DEV_DATABASE_PASSWORD = 'asg-local-dev'
 
-# The test database must be a real file, not Django's default
-# ``file:memorydb_default?mode=memory&cache=shared``.  An in-memory database
-# cannot be put into WAL mode (``PRAGMA journal_mode`` reports ``memory``) and
-# its shared cache raises SQLITE_LOCKED on table-level contention, which no
-# busy timeout can wait out.  Tests that exercise the real worker pool would
-# therefore keep hitting a failure mode production does not have — and, worse,
-# would *not* exercise the one it does.  Pointing TEST at a file makes the
-# suite run against the same locking model as the deployed database.
-#
-# The name carries the PID so two test runs on one machine (a developer and a
-# CI job, or two agents) cannot clobber each other's database.  Set
-# ASG_TEST_DB_NAME to pin a stable path when you want ``--reuse-db``.
-_TEST_DB_NAME = os.environ.get('ASG_TEST_DB_NAME', '').strip() or str(
-    Path(tempfile.gettempdir()) / f'asg_test_db_{os.getpid()}.sqlite3'
+#: The documented local development database (see the launcher,
+#: tools/dev_db.py, which provisions exactly this role and database).
+DEV_DATABASE_URL = (
+    f'postgresql://asg:{DEV_DATABASE_PASSWORD}@127.0.0.1:5432/autosmokeguard'
 )
 
 _DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
 
-if _DATABASE_URL.startswith('postgres'):
-    _url = urlparse(_DATABASE_URL)
-    # Anything after '?' (e.g. ?sslmode=require) is handed to psycopg verbatim.
-    _options = dict(parse_qsl(_url.query))
-    # docker-compose builds DATABASE_URL from POSTGRES_PASSWORD, so an
-    # un-edited .env.example would otherwise boot production with a password
-    # that is published in the repository.  The message deliberately does not
-    # echo the password back.
-    if not DEBUG and _is_placeholder_secret(unquote(_url.password or '')):
+if not _DATABASE_URL:
+    if not DEBUG:
         raise ImproperlyConfigured(
-            'DATABASE_URL uses the placeholder database password from '
-            '.env.example; set POSTGRES_PASSWORD in .env to a real secret '
-            '(python -c "import secrets; print(secrets.token_urlsafe(32))") '
-            'and restart the stack.'
+            'DATABASE_URL must be set when DEBUG=False, e.g. '
+            'postgresql://<user>:<password>@<host>:5432/<database>. '
+            'PostgreSQL is the only supported database; the local '
+            'development default is only used with DEBUG=True.'
         )
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.postgresql',
-            'NAME': unquote(_url.path.lstrip('/')),
-            'USER': unquote(_url.username or ''),
-            'PASSWORD': unquote(_url.password or ''),
-            'HOST': _url.hostname or 'localhost',
-            'PORT': str(_url.port or 5432),
-            'CONN_MAX_AGE': _env_int('DB_CONN_MAX_AGE', 60),
-            'OPTIONS': _options,
-        }
+    _DATABASE_URL = DEV_DATABASE_URL
+
+_url = urlparse(_DATABASE_URL)
+if _url.scheme not in ('postgres', 'postgresql'):
+    # The URL itself is not echoed: it may carry a password.
+    raise ImproperlyConfigured(
+        f'DATABASE_URL must be a postgres:// or postgresql:// URL (got a '
+        f'{_url.scheme or "scheme-less"} URL). PostgreSQL is the only '
+        f'supported database. To bring data over from an old SQLite file '
+        f'run: python manage.py import_sqlite <path-to-db.sqlite3>'
+    )
+
+_db_password = unquote(_url.password or '')
+# docker-compose builds DATABASE_URL from POSTGRES_PASSWORD, so an un-edited
+# .env.example would otherwise boot production with a password that is
+# published in the repository.  The same goes for the development password
+# above.  The message deliberately does not echo the password back.
+if not DEBUG and (_is_placeholder_secret(_db_password)
+                  or _db_password == DEV_DATABASE_PASSWORD):
+    raise ImproperlyConfigured(
+        'DATABASE_URL uses a database password that is published in this '
+        'repository (the .env.example placeholder or the local-development '
+        'default); set POSTGRES_PASSWORD in .env to a real secret '
+        '(python -c "import secrets; print(secrets.token_urlsafe(32))") '
+        'and restart the stack.'
+    )
+
+_db_options = dict(parse_qsl(_url.query))
+# Fail in seconds, not minutes, when the server is down or firewalled: libpq
+# has no connect timeout of its own.  A ?connect_timeout= in the URL wins.
+_db_options.setdefault('connect_timeout', '10')
+
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': unquote(_url.path.lstrip('/')),
+        'USER': unquote(_url.username or ''),
+        'PASSWORD': _db_password,
+        'HOST': _url.hostname or 'localhost',
+        'PORT': str(_url.port or 5432),
+        # Persistent connections, re-validated before reuse so a server or
+        # container restart costs one reconnect instead of a 500.
+        'CONN_MAX_AGE': _env_int('DB_CONN_MAX_AGE', 60),
+        'CONN_HEALTH_CHECKS': True,
+        'OPTIONS': _db_options,
+        # Django's test runner creates test_<NAME> on the same server (the
+        # role needs CREATEDB).  ASG_TEST_DB_NAME overrides that name, e.g.
+        # to keep two simultaneous test runs on one server apart.
+        'TEST': {'NAME': os.environ.get('ASG_TEST_DB_NAME', '').strip() or None},
     }
-else:
-    DATABASES = {
-        'default': {
-            'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
-            # Copied, so nothing downstream can mutate the shared dict.
-            'OPTIONS': dict(_SQLITE_OPTIONS),
-            'TEST': {'NAME': _TEST_DB_NAME},
-        }
-    }
+}
 
 
 # ---------------------------------------------------------------------------

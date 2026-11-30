@@ -64,26 +64,29 @@ def _ordered(low, moderate):
     return low, moderate
 
 
-def _move(apps, forward):
+def _move(apps, schema_editor, forward):
+    # The database being migrated, not 'default': `manage.py import_sqlite`
+    # migrates a SQLite snapshot through a second connection alias.
     SystemSetting = apps.get_model('sysconfig', 'SystemSetting')
+    rows = SystemSetting.objects.using(schema_editor.connection.alias)
     source, target = (OLD_DEFAULTS, NEW_DEFAULTS) if forward else (NEW_DEFAULTS, OLD_DEFAULTS)
     points = QUANTILE_MAP if forward else tuple((b, a) for a, b in QUANTILE_MAP)
-    for row in SystemSetting.objects.all():
+    for row in rows.all():
         low, moderate = row.severity_low_max, row.severity_moderate_max
         if math.isclose(low, source[0], abs_tol=1e-9) and math.isclose(moderate, source[1], abs_tol=1e-9):
             new_low, new_moderate = target
         else:
             new_low, new_moderate = _ordered(_interp(low, points), _interp(moderate, points))
-        SystemSetting.objects.filter(pk=row.pk).update(
+        rows.filter(pk=row.pk).update(
             severity_low_max=new_low, severity_moderate_max=new_moderate)
 
 
 def forwards(apps, schema_editor):
-    _move(apps, forward=True)
+    _move(apps, schema_editor, forward=True)
 
 
 def backwards(apps, schema_editor):
-    _move(apps, forward=False)
+    _move(apps, schema_editor, forward=False)
 
 
 class Migration(migrations.Migration):

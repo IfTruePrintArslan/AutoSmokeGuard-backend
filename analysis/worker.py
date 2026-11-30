@@ -44,22 +44,24 @@ Five things this module is careful about
 ----------------------------------------
 **Database connections.**  Every thread Django touches gets its own
 connection, and nothing ever closes it for a thread that is not a request.
-Leak them and SQLite runs out of handles and the test suite deadlocks on a
-write lock.  Everything that runs in a pool thread therefore goes through
-:func:`_worker_entrypoint`, which closes the thread's connections in a
-``finally``.  The synchronous path deliberately does *not* close, because
-there it is the caller's (a request's, or a test transaction's) connection.
+Leak them and every finished thread keeps pinning a PostgreSQL server
+connection (a finite pool, ``max_connections``), and the test run cannot
+drop its test database at the end.  Everything that runs in a pool thread
+therefore goes through :func:`_worker_entrypoint`, which closes the
+thread's connections in a ``finally``.  The synchronous path deliberately
+does *not* close, because there it is the caller's (a request's, or a test
+transaction's) connection.
 
 **Idempotency.**  ``run_analysis`` claims its row with a conditional
 ``UPDATE ... WHERE status = 'queued'``.  That is a compare-and-set the
 database performs atomically, so a double submission results in exactly one
-execution — without ``SELECT FOR UPDATE``, which SQLite does not support.
+execution — without a separate ``SELECT FOR UPDATE`` round trip.
 
 **Write pressure.**  A 300-frame video would otherwise emit hundreds of
 progress updates.  :class:`_ProgressReporter` throttles them to one write per
 :data:`PROGRESS_WRITE_INTERVAL` seconds while always letting the terminal
-100% through.  Statements that can still lose a race for SQLite's write lock
-go through :func:`analysis.services.retry_on_lock`.
+100% through.  Statements that can still lose a lock race (a PostgreSQL
+deadlock) go through :func:`analysis.services.retry_on_lock`.
 
 **Inference is single-file.**  ``mlcore`` shares one detector and one
 segmenter across the whole process, and driving them from two threads at once
@@ -441,8 +443,7 @@ def is_owned_by_this_process(snapshot):
 
 
 #: ORM path to the owner's ``boot`` id inside ``settings_snapshot``.  Compiles
-#: to ``$."_runtime"."owner"."boot"`` on SQLite and ``#> '{_runtime,owner,
-#: boot}'`` on PostgreSQL.
+#: to ``#> '{_runtime,owner,boot}'`` on PostgreSQL.
 _OWNER_BOOT_PATH = f'settings_snapshot__{RUNTIME_KEY}__{OWNER_KEY}__boot'
 
 
@@ -1168,14 +1169,13 @@ def _persist(analysis, result, output_dir):
             #
             # The same gate is where a cancel that arrived after the
             # pipeline's last progress tick is honoured: a user who was told
-            # "stopping" must not then get a ``done`` row.  On PostgreSQL the
-            # read takes the row lock, so a concurrent cancel request either
-            # lands before it (and is honoured here) or waits until this
-            # commits (and then finds the row ``done`` and gets a 409).  On
-            # SQLite ``BEGIN IMMEDIATE`` already serialises the two.
-            current_row = AnalysisResult.objects.filter(pk=analysis.analysis_id)
-            if connections[current_row.db].features.has_select_for_update:
-                current_row = current_row.select_for_update()
+            # "stopping" must not then get a ``done`` row.  The read takes
+            # the row lock, so a concurrent cancel request either lands
+            # before it (and is honoured here) or waits until this commits
+            # (and then finds the row ``done`` and gets a 409).
+            current_row = (AnalysisResult.objects
+                           .filter(pk=analysis.analysis_id)
+                           .select_for_update())
             current = current_row.values(
                 'status', 'settings_snapshot', 'cancel_requested_at',
             ).first()
@@ -1781,7 +1781,7 @@ def _adopt_orphaned_job(row):
     owner's ``boot``, or no stamp at all (:func:`still_stamped_by`).  The first
     process to run it re-stamps the row with itself, which falsifies the
     predicate for every other process: exactly one adopter, chosen by the
-    database, with no ``SELECT FOR UPDATE`` (which SQLite does not have).
+    database, with no ``SELECT FOR UPDATE`` round trip.
 
     The values written are :func:`_queued_row_values`, the same ones
     :meth:`JobQueue.enqueue` writes, so an adopted row cannot be told apart

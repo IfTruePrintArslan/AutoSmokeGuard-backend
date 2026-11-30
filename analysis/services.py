@@ -154,8 +154,8 @@ RECENT_ANALYSES_LIMIT = 5
 RUNTIME_KEY = '_runtime'
 
 
-#: How many times a statement that lost the race for SQLite's write lock is
-#: retried, and the initial back-off in seconds (doubling, with jitter).
+#: How many times a statement that lost a lock race (a PostgreSQL deadlock)
+#: is retried, and the initial back-off in seconds (doubling, with jitter).
 DB_RETRY_ATTEMPTS = 6
 DB_RETRY_BACKOFF = 0.05
 
@@ -204,22 +204,25 @@ class AnalysisInFlight(RuntimeError):
 # Database resilience
 #
 # This app is the only part of the system where a *background thread* and a
-# *web request* write to the same tables at the same time, and the default
-# deployment is a single SQLite file.  SQLite serialises writers across the
-# whole database, so "POST /api/analyze inserts a row" and "worker thread
-# saves a result" genuinely collide.  The sqlite3 driver's five-second busy
-# timeout absorbs most of that, but not all of it — and not at all for the
-# ``SQLITE_LOCKED`` a shared-cache connection raises, which is exactly what
-# Django's in-memory test database uses.
+# *web request* write to the same tables at the same time.  On PostgreSQL
+# (the only supported database) that is mostly a non-event: readers never
+# wait for writers, and a writer only waits for another writer holding the
+# *same row*, then proceeds.  What PostgreSQL can still report is a deadlock
+# ("deadlock detected", raised as OperationalError) when two transactions
+# take row locks in opposite orders; it aborts one of them, and that one is
+# safe to run again from the top.
 #
-# Losing a user's analysis to a 40-millisecond lock would be indefensible, so
-# the handful of statements that can race are retried with jittered back-off.
-# Only lock errors are retried; every other database error propagates
-# untouched, so this can never mask a real bug by silently repeating it.
+# Losing a user's analysis to that would be indefensible, so the handful of
+# statements that can race are retried with jittered back-off.  Each retried
+# operation is a whole transaction (or a single autocommit statement), so a
+# retry never resumes a half-aborted transaction.  Only lock errors are
+# retried; every other database error propagates untouched, so this can
+# never mask a real bug by silently repeating it.
 # ---------------------------------------------------------------------------
 
 def is_lock_error(exc):
-    """True for the "database/table is locked" family of SQLite errors."""
+    """True for lock failures: PostgreSQL's "deadlock detected" and
+    "could not obtain lock" / "canceling statement due to lock timeout"."""
     return 'lock' in str(exc).lower()
 
 
@@ -501,12 +504,10 @@ def _serialise_admissions_for(media):
     caller at a time can be answering (review finding F20b).
 
     Must be called as the first statement inside the ``atomic()`` block that
-    then does the check and the insert.  What provides the mutual exclusion
-    differs by backend, and both are real database guarantees rather than a
-    narrower check window:
-
-    **PostgreSQL** — ``SELECT ... FOR UPDATE`` on the parent ``UploadedMedia``
-    row.  The second request blocks on the row lock until the first commits.
+    then does the check and the insert.  The mutual exclusion is a real
+    database guarantee rather than a narrower check window:
+    ``SELECT ... FOR UPDATE`` on the parent ``UploadedMedia`` row.  The
+    second request blocks on the row lock until the first commits.
     Django runs at the backend default isolation level, ``READ COMMITTED``,
     under which every statement takes a fresh snapshot; so once the loser is
     unblocked its *next* statement — the in-flight check below — sees the
@@ -515,24 +516,9 @@ def _serialise_admissions_for(media):
     would degrade to the original race; nothing here sets that, and the
     project's ``DATABASES`` config does not expose it.)
 
-    **SQLite** — there is no row locking, and ``select_for_update()`` raises
-    ``NotSupportedError`` rather than silently doing nothing, so it is
-    skipped.  It is also unnecessary: ``config.settings`` pins
-    ``OPTIONS['transaction_mode'] = 'IMMEDIATE'``, so *entering* the
-    enclosing ``atomic()`` issues ``BEGIN IMMEDIATE`` and takes SQLite's
-    database-wide write lock up front.  The second request therefore blocks
-    at ``BEGIN`` (for up to the 20 s ``busy_timeout``, with
-    :func:`retry_on_lock` behind that), and when it finally begins it reads a
-    post-commit snapshot containing the winner's row.
-
-    Neither path depends on a schema change, so this needs no migration and
-    no partial unique index.
+    It depends on no schema change, so this needs no migration and no
+    partial unique index.
     """
-    from django.db import connection
-
-    if not connection.features.has_select_for_update:
-        return
-
     from uploads.models import UploadedMedia
 
     UploadedMedia.objects.select_for_update().filter(pk=media.pk).first()

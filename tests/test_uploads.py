@@ -91,6 +91,26 @@ class TestTC07AcceptedUploads:
         assert os.path.exists(media.file.path)
         assert f'uploads/{auth_client.user.user_id}/' in media.file.name
 
+    def test_an_overlong_filename_is_stored_truncated_not_rejected(
+            self, auth_client, sample_files):
+        """
+        A 300-character client filename uploads fine and is stored as 255.
+
+        PostgreSQL enforces ``filename``'s ``max_length=255`` (SQLite never
+        did), so this pins the reason it can never overflow: Django's
+        ``UploadedFile`` truncates the client-supplied name to 255
+        characters, keeping the extension, before any of our code sees it.
+        """
+        long_name = ('n' * 296) + '.jpg'
+        response = upload_file(auth_client, long_name, sample_files['jpg'],
+                               'image/jpeg')
+
+        assert response.status_code == 201, response.data
+        media = UploadedMedia.objects.get(media_id=response.data['media_id'])
+        assert len(media.filename) == 255
+        assert media.filename.endswith('.jpg')
+        assert os.path.exists(media.file.path)
+
     def test_valid_png_is_accepted(self, auth_client, sample_files):
         response = upload_file(auth_client, 'photo.png', sample_files['png'], 'image/png')
 

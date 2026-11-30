@@ -32,6 +32,66 @@ DEFAULT_TEST_PASSWORD = 'Testpass@12345'
 
 
 # ---------------------------------------------------------------------------
+# Database: PostgreSQL, checked once
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope='session')
+def django_db_modify_db_settings(django_db_modify_db_settings_parallel_suffix,
+                                 django_db_blocker):
+    """
+    Stop the run once, with the URL and the fix, when PostgreSQL is down.
+
+    The suite runs on PostgreSQL (``config.settings``; Django creates
+    ``test_<database>`` on that server).  Without this, an unreachable server
+    surfaces as the same ``OperationalError`` traceback repeated in every
+    database test.  This overrides pytest-django's hook of the same name —
+    which ``django_db_setup`` calls before it creates the test database —
+    and keeps its parallel-suffix behaviour by depending on it.
+    """
+    with django_db_blocker.unblock():
+        _require_reachable_postgres()
+
+
+def _require_reachable_postgres():
+    import psycopg
+    from django.conf import settings as django_settings
+
+    from tools.dev_db import build_url, classify, redact
+
+    db = django_settings.DATABASES['default']
+    params = {
+        'host': db['HOST'] or 'localhost', 'port': int(db['PORT'] or 5432),
+        'user': db['USER'] or None, 'password': db['PASSWORD'] or None,
+        'connect_timeout': 5,
+    }
+    params = {key: value for key, value in params.items() if value is not None}
+    # Django's own test-database creation connects to the maintenance
+    # database 'postgres' and falls back to the configured one.
+    error = None
+    for dbname in ('postgres', db['NAME']):
+        try:
+            psycopg.connect(dbname=dbname, **params).close()
+            return
+        except psycopg.Error as exc:
+            error = exc
+            if classify(exc) != 'no_database':
+                break
+    tried = redact(build_url(params.get('user', ''), params.get('password', ''),
+                             params['host'], params['port'], db['NAME']))
+    pytest.exit(
+        'PostgreSQL is not reachable, so the test suite cannot run.\n'
+        f'  tried: {tried}\n'
+        f'  error: {str(error).strip().splitlines()[0] if error else "?"}\n'
+        'The tests run on PostgreSQL: Django creates test_<database> on the '
+        'server DATABASE_URL points at (environment, then backend/.env, then '
+        'the development default), so that role needs CREATEDB. Start the '
+        'server — `python start.py --backend-only --check` finds or starts '
+        'one and records it in backend/.env — or set DATABASE_URL.',
+        returncode=3,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Isolation
 # ---------------------------------------------------------------------------
 

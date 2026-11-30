@@ -565,7 +565,13 @@ class TestEdgeCases:
         assert report.page_count > 0
 
     def test_extremely_long_filename_does_not_crash(self, auth_client):
-        long_name = ('x' * 300) + '.jpg'
+        # 255 characters: the longest name the column holds, and the longest
+        # an upload can ever produce (Django's UploadedFile truncates client
+        # names to 255; see test_uploads' long-filename test).  It used to be
+        # 304, which only SQLite — which ignores VARCHAR lengths — accepted;
+        # PostgreSQL rejects the INSERT, a row the app can never create.
+        long_name = ('x' * 251) + '.jpg'
+        assert len(long_name) == UploadedMedia._meta.get_field('filename').max_length
         media = _make_media(auth_client.user, filename=long_name, kind='image')
         analysis = _make_analysis(auth_client.user, media=media)
         _populate_vehicles(analysis, 1)

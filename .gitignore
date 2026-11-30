@@ -10,17 +10,15 @@ venv/
 env/
 
 # --- django ----------------------------------------------------------------
+# The pre-PostgreSQL SQLite database (and its WAL sidecars) is no longer
+# used, but existing checkouts still have one: the launcher imports it into
+# PostgreSQL once and records that in db.sqlite3.imported, next to it.
 db.sqlite3
 db.sqlite3-journal
-# WAL sidecars — the SQLite branch of settings.py runs in journal_mode=WAL,
-# which keeps a '-wal' log and a '-shm' index next to the database file.
 db.sqlite3-wal
 db.sqlite3-shm
-# Local test databases (settings.DATABASES['default']['TEST']['NAME'] normally
-# lives in the OS temp dir, but ASG_TEST_DB_NAME can point it here).
-test_db*.sqlite3
-test_db*.sqlite3-wal
-test_db*.sqlite3-shm
+*.sqlite3.imported
+db.sqlite3.backup*
 /staticfiles/
 /media/
 /logs/

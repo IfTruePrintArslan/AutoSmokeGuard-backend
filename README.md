@@ -11,6 +11,16 @@ For the one-command launcher (`start.py` / `START.command` / `START.bat`),
 see [`backend/scripts/README.md`](scripts/README.md) — it is not repeated
 here.
 
+**Database: PostgreSQL, in every environment** — development, tests, CI and
+Docker. `DATABASE_URL` selects the server; with `DEBUG=True` and no
+`DATABASE_URL` the settings fall back to the local development database
+`postgresql://asg:asg-local-dev@127.0.0.1:5432/autosmokeguard`. The launcher
+finds a local PostgreSQL server (creating that role and database), or starts
+a `postgres:16-alpine` container on `127.0.0.1:55432`, and writes the URL it
+chose into `backend/.env` so `manage.py` and `pytest` use it too. An old
+`backend/db.sqlite3` from before the switch is imported once
+(`manage.py import_sqlite`, see below) and then ignored.
+
 ## Architecture
 
 ```
@@ -23,7 +33,7 @@ reports/         GeneratedReport, the ReportLab PDF builder, download
 system_config/   SystemSetting singleton (app label "sysconfig" — see below)
 health/          liveness probe
 mlcore/          the ML layer — see mlcore/README.md
-tools/           dev_runner.py (the launcher), seed.py, make_samples.py
+tools/           dev_runner.py (the launcher), dev_db.py (its PostgreSQL finder/provisioner), seed.py, make_samples.py
 tests/           TC-01..TC-15 plus supporting unit/integration tests
 ```
 
@@ -157,8 +167,8 @@ lives directly on `AnalysisResult` and the `job_id` the API returns from
 `UPDATE` is the entire concurrency story: exactly one caller's statement
 matches the predicate and gets rows-affected `1`; every other caller
 (a retried submission, a queue replay, a double `enqueue`) sees `0` and
-declines. This works without `SELECT ... FOR UPDATE`, which SQLite does not
-support, and it is why `run_analysis` is safe to call twice with the same id.
+declines. It needs no separate `SELECT ... FOR UPDATE` round trip, and it is
+why `run_analysis` is safe to call twice with the same id.
 
 **Progress throttling.** A 300-frame video would otherwise emit hundreds of
 progress writes. `_ProgressReporter` throttles writes to one per 0.4 s
@@ -176,16 +186,25 @@ The *synchronous* path (worker disabled, or a test forcing inline execution)
 deliberately does **not** close the connection, because there it belongs to
 the caller (a request, or a pytest-django test transaction).
 
-**Write contention under SQLite.** The worker thread and a web request can
-write to the same tables at the same moment, and SQLite serialises writers
-across the whole database file. `analysis/services.py`'s `retry_on_lock`
-wraps every statement that can lose that race (creating the analysis row,
-claiming it, saving its result, reading `SystemSetting`, deleting it) in up
-to 6 attempts with jittered exponential back-off (`DB_RETRY_ATTEMPTS = 6`,
-starting at `DB_RETRY_BACKOFF = 0.05`s, doubling each retry). Only genuine
-"database/table is locked" errors are retried (`is_lock_error`); every other
-`OperationalError` propagates untouched, so this can never mask a real bug by
-silently repeating it.
+**Write contention.** The worker threads and web requests write to the same
+tables at the same moment. On PostgreSQL that is routine: readers never wait
+for writers, and writers only queue behind a lock on the *same row*. The one
+lock failure PostgreSQL can still raise is a deadlock, which aborts the
+losing transaction. `analysis/services.py`'s `retry_on_lock` therefore wraps
+every statement that can race (creating the analysis row, claiming it,
+saving its result, reading `SystemSetting`, deleting it) in up to 6 attempts
+with jittered exponential back-off (`DB_RETRY_ATTEMPTS = 6`, starting at
+`DB_RETRY_BACKOFF = 0.05`s, doubling each retry). Only lock errors are retried
+(`is_lock_error`); every other `OperationalError` propagates untouched, so
+this can never mask a real bug by silently repeating it.
+`tests/test_dev_database.py` holds the 10-concurrent-users requirement
+(NFR) to this on the real server: ten threads writing at once, zero lock
+errors.
+
+(Until the move to PostgreSQL the default was a single SQLite file, which
+serialises writers across the whole database; WAL mode, a 20 s busy timeout
+and `BEGIN IMMEDIATE` were what kept that workable. None of it applies any
+more and it has been removed.)
 
 **The process-wide inference lock, and why MPS made it necessary.** `mlcore`
 caches one Ultralytics YOLO model and one `SmokeUNet` per (weights, device)
@@ -303,8 +322,10 @@ reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 | `ASG_THROTTLE_LOGIN` | `10/min` | per client address, `POST /api/login` |
 | `ASG_THROTTLE_REGISTER` | `20/hour` | per client address, `POST /api/register` |
 | `ASG_THROTTLE_PASSWORD_RESET` | `5/hour` | per client address, `POST /api/password-reset` |
-| `DATABASE_URL` | unset (→ SQLite at `backend/db.sqlite3`) | a `postgres://`/`postgresql://` URL switches to PostgreSQL |
-| `DB_CONN_MAX_AGE` | `60` | PostgreSQL connection reuse, seconds |
+| `DATABASE_URL` | unset → `postgresql://asg:asg-local-dev@127.0.0.1:5432/autosmokeguard` with `DEBUG=True`; **required** with `DEBUG=False` | must be `postgres://`/`postgresql://` (anything else, `sqlite://` included, refuses to boot). Query parameters (`?sslmode=require`) go to psycopg; `connect_timeout` defaults to 10 s. With `DEBUG=False` the `.env.example` placeholder and the development password both refuse to boot. The launcher writes the URL it provisions into `backend/.env` |
+| `DB_CONN_MAX_AGE` | `60` | PostgreSQL connection reuse, seconds (health-checked before reuse) |
+| `ASG_TEST_DB_NAME` | `test_<database name>` | name of the database the test runner creates on the same server |
+| `ASG_DEV_PG_PORT`, `ASG_DEV_DOCKER_PORT`, `ASG_DEV_DB_NAME`, … | see `tools/dev_db.py` | launcher-only overrides for where it looks for / provisions the development database |
 | `ASG_WORKER_THREADS` | `2` | analysis worker pool size |
 | `ASG_WORKER_ENABLED` | `True` | `False` accepts uploads but never processes them (used by CI/tests) |
 | `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets |
@@ -355,6 +376,13 @@ makemigrations sysconfig`. Only the Python **import path** differs
 
 ## Running tests
 
+The suite runs on PostgreSQL — the same server `DATABASE_URL` (or
+`backend/.env`, or the development default) points at. Django's test runner
+creates and drops `test_<database name>` on it, so the role needs `CREATEDB`
+(the launcher's `asg` role has it). If the server cannot be reached the run
+stops at once with the URL it tried (password redacted) instead of erroring
+in every test.
+
 ```bash
 cd backend
 source .venv/bin/activate        # or backend\.venv\Scripts\activate on Windows
@@ -372,6 +400,23 @@ payloads), and an autouse `tmp_media` fixture that points `MEDIA_ROOT` at a
 throwaway per-test directory. `tests/test_*.py` map onto the project's TC-01
 through TC-15 test-design IDs; see `docs/TRACEABILITY.md` for the exact
 function names and pass/fail status.
+
+### Importing an old SQLite database
+
+```bash
+python manage.py migrate
+python manage.py import_sqlite db.sqlite3     # any path to a pre-PostgreSQL db.sqlite3
+```
+
+The file is only read (opened read-only and copied through SQLite's backup
+API), the target must be migrated and hold no users yet, and everything is
+loaded in one transaction with a per-model row check inside it — on any
+failure PostgreSQL is left exactly as it was. Success writes
+`db.sqlite3.imported` next to the file; the launcher runs the same command
+with `--auto` and skips files that already have that marker. `contenttypes`,
+`auth.permission` (both recreated by `migrate`), `admin.logentry` and
+`sessions` are not copied. Media files need no migration: stored paths are
+relative to `MEDIA_ROOT`.
 
 `python -m mlcore.selftest` is a separate, non-pytest end-to-end check that
 exercises the real pipeline against `backend/sample_media/` and asserts the
