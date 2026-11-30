@@ -208,8 +208,8 @@ class AnalyzeView(APIView):
         payload.is_valid(raise_exception=True)
         data = payload.validated_data
 
-        # Lock-tolerant: this read shares a SQLite file with two worker
-        # threads that are writing results. See services.retry_on_lock.
+        # Lock-tolerant: this read runs while worker threads are writing
+        # results. See services.retry_on_lock.
         media = services.retry_on_lock(
             lambda: UploadedMedia.objects.filter(
                 media_id=data['media_id'], user=request.user,

@@ -13,7 +13,7 @@
 #   web      Django, DRF and the middleware/schema layer around them
 #   ml       the vision stack the analysis pipeline runs on
 #   pdf      report rendering
-#   db       the PostgreSQL driver (SQLite needs nothing — stdlib)
+#   db       the PostgreSQL driver
 #   tooling  the test runner
 #
 # This is the *complete* runtime set: a clean `pip install -r requirements.txt`
@@ -47,12 +47,11 @@ pillow==13.0.0                         # image decode/encode + upload probing
 reportlab==5.0.1
 
 # --- database --------------------------------------------------------------
-# SQLite (the zero-configuration default) needs no driver.  Setting
-# DATABASE_URL to a postgres:// URL switches config/settings.py over to
-# django.db.backends.postgresql, which imports psycopg 3 — without this line
-# that documented path fails at runtime with ImproperlyConfigured.  The
-# [binary] extra ships prebuilt libpq wheels, so no local PostgreSQL client
-# libraries or build toolchain are required.
+# PostgreSQL is the only supported database (config/settings.py always uses
+# django.db.backends.postgresql), which imports psycopg 3; the developer
+# launcher's tools/dev_db.py uses it directly too.  The [binary] extra ships
+# prebuilt libpq wheels, so no local PostgreSQL client libraries or build
+# toolchain are required.
 psycopg[binary]==3.3.6
 
 # --- tooling / tests -------------------------------------------------------

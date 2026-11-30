@@ -16,7 +16,9 @@ Responsibilities, in order:
   2. Backend venv     create ``backend/.venv``, install ``requirements.txt``
   3. Frontend deps    ``npm ci`` / ``npm install`` in ``frontend/``
   4. ML assets        fetch YOLO weights, train the smoke U-Net on first run
-  5. Database         ``manage.py migrate`` + ``tools/seed.py``
+  5. Database         find/provision/start PostgreSQL (``tools/dev_db.py``),
+                     ``manage.py migrate``, a one-time import of an old
+                     ``db.sqlite3``, then ``tools/seed.py``
   6. Sample media     ``tools/make_samples.py`` when ``sample_media/`` is empty
   7. Start servers    Django + Vite as supervised children with prefixed output
   8. Readiness        poll the API health endpoint and the Vite dev server
@@ -50,6 +52,15 @@ import webbrowser
 from collections import deque
 from pathlib import Path, PureWindowsPath
 
+# The PostgreSQL helpers live in a sibling module that is also standard
+# library only at import time.  ``tools.dev_db`` when this file is imported as
+# ``tools.dev_runner`` (start.py, the tests); plain ``dev_db`` when it is run
+# as a script, where only tools/ itself is on sys.path.
+try:
+    from tools import dev_db
+except ImportError:                                   # pragma: no cover
+    import dev_db
+
 # ---------------------------------------------------------------------------
 # Locations.  dev_runner.py lives at <repo>/backend/tools/dev_runner.py, so the
 # backend root is two parents up and the repo root is three.  Everything else
@@ -67,7 +78,12 @@ MANAGE_PY = BACKEND_DIR / 'manage.py'
 ML_ASSETS_DIR = BACKEND_DIR / 'ml_assets'
 SAMPLE_MEDIA_DIR = BACKEND_DIR / 'sample_media'
 LOG_DIR = BACKEND_DIR / 'logs'
-DB_FILE = BACKEND_DIR / 'db.sqlite3'
+#: The pre-PostgreSQL SQLite database.  Never served any more and never
+#: deleted by the launcher: if it exists it is imported into PostgreSQL once
+#: (see Launcher._import_sqlite_once), and a marker next to it remembers that.
+LEGACY_SQLITE_FILE = BACKEND_DIR / 'db.sqlite3'
+ENV_FILE = BACKEND_DIR / '.env'
+DEV_DB_SCRIPT = TOOLS_DIR / 'dev_db.py'
 SEED_SCRIPT = TOOLS_DIR / 'seed.py'
 SAMPLES_SCRIPT = TOOLS_DIR / 'make_samples.py'
 CREDENTIALS_FILE = TOOLS_DIR / 'seed_credentials.json'
@@ -427,6 +443,19 @@ def free_port(preferred, host='127.0.0.1', attempts=PORT_SCAN_ATTEMPTS):
         hint='Something is occupying a large block of ports. Pass an explicit '
              'free port with --api-port / --web-port, or reboot.',
     )
+
+
+def tcp_reachable(host, port, timeout=1.5):
+    """True when something accepts a TCP connection at *host*:*port*.
+
+    Only a cheap "is anything listening" test, used before the (slower)
+    PostgreSQL login attempts in tools/dev_db.py.
+    """
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def probe_python(cmd, timeout=25):
@@ -1133,6 +1162,7 @@ class Launcher:
         self.npm = None
         self.node_version = None
         self.npm_version = None
+        self.database_url = None         # chosen in phase_database
         self.api_port = int(args.api_port or DEFAULT_API_PORT)
         self.web_port = int(args.web_port or DEFAULT_WEB_PORT)
         self.processes = []
@@ -1159,6 +1189,10 @@ class Launcher:
         env = os.environ.copy()
         env['PYTHONUNBUFFERED'] = '1'
         env.setdefault('PYTHONIOENCODING', 'utf-8')
+        if self.database_url:
+            # Every child (migrate, seed, pytest, runserver) gets the database
+            # phase 5 chose, whatever backend/.env or the shell says.
+            env['DATABASE_URL'] = self.database_url
         if extra:
             env.update({str(k): str(v) for k, v in extra.items()})
         return env
@@ -1205,7 +1239,8 @@ class Launcher:
         if self.wants_backend:
             plan.append(('ML assets — detector weights + smoke model',
                          self.phase_ml_assets))
-            plan.append(('Database — migrate and seed', self.phase_database))
+            plan.append(('Database — PostgreSQL, migrate and seed',
+                         self.phase_database))
             plan.append(('Sample media', self.phase_sample_media))
         if self.args.check:
             plan.append(('Test suites', self.phase_tests))
@@ -1560,10 +1595,39 @@ class Launcher:
 
     # ------------------------------------------------------------------
     # Phase 5 — database
+    #
+    # PostgreSQL in every environment.  The database is chosen in this order:
+    #
+    #   a. DATABASE_URL from the environment or backend/.env — used as given,
+    #      after a connection check (a stopped dev container of ours is
+    #      started; a missing database on a server we can administer is
+    #      created).
+    #   b. A local server on 127.0.0.1:5432 — the development role and
+    #      database are created if missing, with whatever administrator login
+    #      the machine offers (Homebrew/Postgres.app superuser, Linux peer
+    #      auth, or PGPASSWORD for a password-protected `postgres`).
+    #   c. A dedicated Docker container (postgres:16-alpine) on
+    #      127.0.0.1:55432 with a named volume — started or reused.
+    #   d. Otherwise: stop with instructions.
+    #
+    # A URL found by (b) or (c) is written to backend/.env so later runs and
+    # plain `manage.py` / `pytest` use the same database.
     # ------------------------------------------------------------------
     def phase_database(self, step):
+        choice = self._resolve_database()
+        self.database_url = choice['url']
+        info('%-10s %s' % ('database:', dev_db.redact(choice['url'])))
+        note('           %s' % choice['description'])
+        if choice.get('persist'):
+            self._persist_database_url(choice['url'])
+        if choice.get('can_create_db') is False:
+            self.warn('the database role cannot create databases, so the test '
+                      'suite (which creates test_<name>) will fail; grant it '
+                      'with: ALTER ROLE <role> CREATEDB;')
+
+        flush_after_migrate = False
         if self.args.reset_db:
-            self._reset_database()
+            flush_after_migrate = self._reset_database(choice['url'])
 
         env = self.base_env()
         self.run(
@@ -1574,7 +1638,17 @@ class Launcher:
                  'dependency means the venv is stale (--reinstall), and a '
                  'schema conflict is usually fixed with --reset-db.',
         )
-        info('migrations applied (%s)' % rel(DB_FILE))
+        info('migrations applied (%s)' % dev_db.describe_server(choice['url']))
+
+        if flush_after_migrate:
+            self.run(
+                self.python_cmd('manage.py', 'flush', '--no-input'),
+                cwd=BACKEND_DIR, env=env, what='manage.py flush', timeout=900,
+                hint='Emptying the database failed; read the output above.',
+            )
+            info('every table emptied (manage.py flush)')
+
+        self._import_sqlite_once(env)
 
         if SEED_SCRIPT.is_file():
             self.run(
@@ -1587,9 +1661,362 @@ class Launcher:
         else:
             self.warn('%s not found — skipping the demo data seed'
                       % rel(SEED_SCRIPT))
-        step.done('database ready')
+        step.done('database ready — %s' % choice['summary'])
 
-    def _reset_database(self):
+    # -- database: helpers -------------------------------------------------
+    def dev_db_call(self, operation, request, timeout=120):
+        """Run ``tools/dev_db.py <operation>`` in the backend venv.
+
+        The request goes in on stdin (it can hold a password, which must not
+        appear on a command line) and the JSON result comes back on the last
+        line of stdout.  A helper that cannot run at all is a LauncherError;
+        a helper that ran and said no is just ``{'ok': False, ...}``.
+        """
+        cmd = self.python_cmd(str(DEV_DB_SCRIPT), operation)
+        if self.verbose:
+            note('$ %s  (request on stdin)' % format_cmd(cmd))
+        try:
+            proc = subprocess.run(
+                cmd, cwd=str(BACKEND_DIR), env=self.base_env(),
+                input=json.dumps(request), capture_output=True, text=True,
+                errors='replace', timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise LauncherError(
+                'the PostgreSQL helper (%s) timed out after %ds' % (operation, timeout),
+                cmd=cmd, hint='Re-run with --verbose; a firewall that drops '
+                              'packets instead of refusing them can cause this.',
+            ) from exc
+        except OSError as exc:
+            raise LauncherError(
+                'the PostgreSQL helper could not be started', detail=str(exc),
+                cmd=cmd, hint='Re-run with --reinstall to rebuild the virtualenv.',
+            ) from exc
+        lines = [line for line in (proc.stdout or '').splitlines() if line.strip()]
+        try:
+            result = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            result = None
+        if not isinstance(result, dict):
+            raise LauncherError(
+                'the PostgreSQL helper (%s) failed' % operation,
+                cmd=cmd, output=(proc.stdout or '') + (proc.stderr or ''),
+                hint='Re-run with --reinstall; psycopg must be importable in '
+                     'the backend virtualenv.',
+            )
+        if self.verbose:
+            note('  -> %s' % json.dumps({k: v for k, v in result.items()
+                                         if k != 'attempts'}))
+        return result
+
+    def _configured_database_url(self):
+        """``(url, origin)`` from the environment or backend/.env, else Nones."""
+        from_env = (os.environ.get('DATABASE_URL') or '').strip()
+        if from_env:
+            return from_env, 'the DATABASE_URL environment variable'
+        from_file = dev_db.read_env_value(ENV_FILE, 'DATABASE_URL')
+        if from_file:
+            return from_file, rel(ENV_FILE)
+        return None, None
+
+    def _resolve_database(self):
+        url, origin = self._configured_database_url()
+        if url:
+            return self._use_configured_database(url, origin)
+        try:
+            cfg = dev_db.dev_config()
+        except ValueError as exc:
+            raise LauncherError('invalid launcher database override',
+                                detail=str(exc),
+                                hint='Fix or unset the ASG_DEV_* variable.') from exc
+        notes = []
+        for attempt in (self._try_local_server, self._try_docker):
+            choice = attempt(cfg, notes)
+            if choice:
+                return choice
+        example = 'postgresql://<user>:<password>@127.0.0.1:5432/%s' % cfg['name']
+        raise LauncherError(
+            'no PostgreSQL database is available',
+            detail='\n'.join(notes),
+            hint='AutoSmokeGuard needs PostgreSQL (16 recommended). Any one of '
+                 'these fixes it: (1) install PostgreSQL 16 '
+                 '(macOS: brew install postgresql@16 && brew services start '
+                 'postgresql@16; Windows: the EDB installer from '
+                 'https://www.postgresql.org/download/; Ubuntu: sudo apt '
+                 'install postgresql) and re-run — on Windows also set '
+                 'PGPASSWORD to the postgres password you chose, for this one '
+                 'run, so the launcher can create its role; (2) install and '
+                 'start Docker Desktop and re-run; or (3) point the launcher '
+                 'at an existing database by adding this line to %s: '
+                 'DATABASE_URL=%s' % (rel(ENV_FILE), example),
+        )
+
+    def _use_configured_database(self, url, origin):
+        """Path (a): DATABASE_URL was given — check it, never replace it."""
+        if not dev_db.is_postgres_url(url):
+            raise LauncherError(
+                'DATABASE_URL in %s is not a PostgreSQL URL' % origin,
+                detail='got: %s' % dev_db.redact(url),
+                hint='PostgreSQL is the only supported database. Use a '
+                     'postgresql://user:password@host:5432/dbname URL, or '
+                     'delete the DATABASE_URL line from backend/.env and the '
+                     'launcher will set up a local database for you. Data in '
+                     'an old SQLite file is imported automatically when it '
+                     'sits at backend/db.sqlite3, or by hand with: python '
+                     'manage.py import_sqlite <path>.',
+            )
+        result = self.dev_db_call('probe', {'url': url})
+        how = 'DATABASE_URL from %s' % origin
+
+        if not result['ok'] and result['kind'] in dev_db.TRANSIENT_KINDS:
+            container = self._our_container_for(url)
+            if container:
+                info('starting the %s container that %s points at'
+                     % (container, rel(ENV_FILE)))
+                self._docker_bring_up(container)
+                result = self.dev_db_call('wait', {'url': url, 'timeout': 120},
+                                          timeout=180)
+                how += ' (container %s)' % container
+
+        if not result['ok'] and result['kind'] == 'no_database':
+            params = dev_db.parse_url(url)
+            info('database %s does not exist yet — creating it' % params['dbname'])
+            provisioned = self.dev_db_call('provision', {
+                'host': params['host'], 'port': params['port'],
+                'user': params['user'], 'password': params['password'],
+                'dbname': params['dbname']})
+            if provisioned['ok']:
+                result = provisioned
+
+        if not result['ok']:
+            raise LauncherError(
+                'cannot use the PostgreSQL database in %s' % how,
+                detail='%s\n%s' % (dev_db.redact(url), result.get('message', '')),
+                hint=self._database_hint(result['kind'], origin),
+            )
+        return {
+            'url': url, 'persist': False,
+            'can_create_db': result.get('can_create_db'),
+            'description': 'PostgreSQL %s, %s'
+                           % (result.get('server_version', '?'), how),
+            'summary': 'PostgreSQL %s (%s)'
+                       % (result.get('server_version', '?'), dev_db.describe_server(url)),
+        }
+
+    @staticmethod
+    def _database_hint(kind, origin):
+        if kind in ('unreachable', 'timeout'):
+            return ('Nothing answered at that host and port. Start the '
+                    'PostgreSQL server (or its Docker container), or fix the '
+                    'host/port in %s.' % origin)
+        if kind == 'starting':
+            return 'The server is still starting up; wait a moment and re-run.'
+        if kind in ('auth', 'no_role'):
+            return ('The server refused the user name or password. Fix them in '
+                    '%s, or delete that DATABASE_URL line and let the launcher '
+                    'provision its own development database.' % origin)
+        if kind == 'no_database':
+            return ('The database does not exist and this role may not create '
+                    'it. Create it (CREATE DATABASE ... OWNER ...) or point '
+                    'DATABASE_URL at one that exists.')
+        if kind == 'too_old':
+            return 'Upgrade to PostgreSQL 16 (Django 6 needs at least 14).'
+        return 'Re-run with --verbose for the full error.'
+
+    def _try_local_server(self, cfg, notes):
+        """Path (b): a PostgreSQL server already running on this machine."""
+        host, port = cfg['local_host'], cfg['local_port']
+        if not tcp_reachable(host, port):
+            notes.append('local server: nothing is listening on %s:%d'
+                         % (host, port))
+            return None
+        info('found a server on %s:%d — checking the %s role and %s database'
+             % (host, port, cfg['user'], cfg['name']))
+        result = self.dev_db_call('provision', {
+            'host': host, 'port': port, 'user': cfg['user'],
+            'password': cfg['password'], 'dbname': cfg['name']})
+        if not result['ok']:
+            notes.append('local server on %s:%d: %s' % (
+                host, port, result.get('message', result['kind'])))
+            for attempt in result.get('attempts') or []:
+                notes.append('    tried %s' % attempt)
+            note('the local server on %s:%d is not usable (%s) — trying Docker'
+                 % (host, port, result['kind']))
+            return None
+        made = [what for what, flag in (
+            ('created role %s' % cfg['user'], result.get('created_role')),
+            ('created database %s' % cfg['name'], result.get('created_db')),
+            ('granted CREATEDB', result.get('granted_createdb'))) if flag]
+        if made:
+            info('%s (as %s)' % (', '.join(made), result.get('admin')))
+        url = dev_db.build_url(cfg['user'], cfg['password'], host, port, cfg['name'])
+        version = result.get('server_version', '?')
+        return {
+            'url': url, 'persist': True,
+            'can_create_db': result.get('can_create_db'),
+            'description': 'local PostgreSQL %s on %s:%d%s'
+                           % (version, host, port,
+                              ' — ' + ', '.join(made) if made else ''),
+            'summary': 'local PostgreSQL %s (%s)'
+                       % (version, dev_db.describe_server(url)),
+        }
+
+    # -- database: Docker --------------------------------------------------
+    def _docker(self):
+        """The docker CLI path when the engine is up, else ``(None, reason)``."""
+        docker = shutil.which('docker')
+        if not docker:
+            return None, 'Docker is not installed (or not on PATH)'
+        code, out = run_cmd([docker, 'info', '--format', '{{.ServerVersion}}'],
+                            check=False, timeout=45)
+        if code != 0:
+            return None, ('Docker is installed but its engine is not running '
+                          '(start Docker Desktop)')
+        return docker, None
+
+    def _docker_state(self, docker, name):
+        """``'running'``, another container state, or ``None`` if absent."""
+        code, out = run_cmd(
+            [docker, 'container', 'inspect', '--format', '{{.State.Status}}', name],
+            check=False, timeout=45)
+        if code != 0:
+            return None
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        return lines[-1] if lines else None
+
+    def _docker_host_port(self, docker, name):
+        code, out = run_cmd([docker, 'port', name, '5432/tcp'], check=False,
+                            timeout=45)
+        for line in out.splitlines():
+            match = re.search(r':(\d+)\s*$', line.strip())
+            if code == 0 and match:
+                return int(match.group(1))
+        return None
+
+    def _our_container_for(self, url):
+        """Name of our dev container if ``url`` points at its published port."""
+        try:
+            params = dev_db.parse_url(url)
+            cfg = dev_db.dev_config()
+        except ValueError:
+            return None
+        if params['host'] not in dev_db.LOOPBACK_HOSTS:
+            return None
+        docker, _ = self._docker()
+        if not docker or self._docker_state(docker, cfg['docker_container']) is None:
+            return None
+        port = self._docker_host_port(docker, cfg['docker_container'])
+        if port is None:
+            # A stopped container reports no live mapping; read the config.
+            code, out = run_cmd(
+                [docker, 'container', 'inspect', '--format',
+                 '{{json .HostConfig.PortBindings}}', cfg['docker_container']],
+                check=False, timeout=45)
+            match = re.search(r'"HostPort"\s*:\s*"(\d+)"', out or '')
+            port = int(match.group(1)) if code == 0 and match else None
+        return cfg['docker_container'] if port == int(params['port']) else None
+
+    def _docker_bring_up(self, name):
+        docker, why = self._docker()
+        if not docker:
+            raise LauncherError('cannot start the %s container' % name,
+                                detail=why, hint='Start Docker Desktop and re-run.')
+        if self._docker_state(docker, name) != 'running':
+            self.run([docker, 'start', name], what='docker start', timeout=180,
+                     hint='Read the Docker output above.')
+
+    def _try_docker(self, cfg, notes):
+        """Path (c): a dedicated PostgreSQL 16 container, started or reused."""
+        docker, why = self._docker()
+        if not docker:
+            notes.append('Docker: %s' % why)
+            return None
+        name = cfg['docker_container']
+        state = self._docker_state(docker, name)
+        if state is None:
+            port = cfg['docker_port']
+            if not port_is_free(port):
+                port = free_port(port + 1)
+            info('starting a PostgreSQL container: %s (%s, volume %s, '
+                 '127.0.0.1:%d) — the first run downloads the image'
+                 % (name, cfg['docker_image'], cfg['docker_volume'], port))
+            self.run(
+                [docker, 'run', '--detach', '--name', name,
+                 '--restart', 'unless-stopped',
+                 '--label', dev_db.DOCKER_LABEL,
+                 '--env', 'POSTGRES_USER=%s' % cfg['user'],
+                 '--env', 'POSTGRES_PASSWORD=%s' % cfg['password'],
+                 '--env', 'POSTGRES_DB=%s' % cfg['name'],
+                 '--publish', '127.0.0.1:%d:5432' % port,
+                 '--volume', '%s:/var/lib/postgresql/data' % cfg['docker_volume'],
+                 cfg['docker_image']],
+                what='docker run %s' % cfg['docker_image'], timeout=1800,
+                hint='Docker could not start the container. Check the output '
+                     'above (no network to pull the image? port taken?), or set '
+                     'DATABASE_URL in backend/.env to use another database.',
+            )
+            started = 'created'
+        elif state != 'running':
+            info('starting the existing %s container' % name)
+            self.run([docker, 'start', name], what='docker start', timeout=180,
+                     hint='Read the Docker output above.')
+            started = 'restarted'
+        else:
+            started = 'reused'
+
+        port = self._docker_host_port(docker, name)
+        if port is None:
+            raise LauncherError(
+                'the %s container does not publish PostgreSQL to the host' % name,
+                hint='It was not created by this launcher. Remove it (docker rm '
+                     '-f %s) or set ASG_DEV_DOCKER_CONTAINER to another name.'
+                     % name)
+        url = dev_db.build_url(cfg['user'], cfg['password'], '127.0.0.1', port,
+                               cfg['name'])
+        info('waiting for PostgreSQL in %s to accept connections' % name)
+        result = self.dev_db_call('wait', {'url': url, 'timeout': 120}, timeout=180)
+        if not result['ok'] and result['kind'] == 'no_database':
+            result = self.dev_db_call('provision', {
+                'host': '127.0.0.1', 'port': port, 'user': cfg['user'],
+                'password': cfg['password'], 'dbname': cfg['name']})
+        if not result['ok']:
+            raise LauncherError(
+                'the %s container is running but refused the development login'
+                % name,
+                detail='%s\n%s' % (dev_db.redact(url), result.get('message', '')),
+                hint='The container was probably created with other '
+                     'credentials. Either set DATABASE_URL in backend/.env to '
+                     'match them, or recreate it — this DELETES its data: '
+                     'docker rm -f %s && docker volume rm %s'
+                     % (name, cfg['docker_volume']),
+            )
+        version = result.get('server_version', '?')
+        return {
+            'url': url, 'persist': True,
+            'can_create_db': result.get('can_create_db'),
+            'description': 'PostgreSQL %s in Docker container %s (%s), '
+                           '127.0.0.1:%d' % (version, name, started, port),
+            'summary': 'PostgreSQL %s in Docker (%s)'
+                       % (version, dev_db.describe_server(url)),
+        }
+
+    # -- database: persistence, reset, import --------------------------------
+    def _persist_database_url(self, url):
+        try:
+            status = dev_db.set_env_value(ENV_FILE, 'DATABASE_URL', url)
+        except OSError as exc:
+            self.warn('could not save DATABASE_URL to %s (%s) — plain manage.py '
+                      'will not find this database' % (rel(ENV_FILE), exc))
+            return
+        if status == 'unchanged':
+            note('           DATABASE_URL already saved in %s' % rel(ENV_FILE))
+        else:
+            info('saved DATABASE_URL in %s (%s) — manage.py and pytest use it '
+                 'too' % (rel(ENV_FILE), status))
+
+    def _reset_database(self, url):
+        """Drop and recreate the database. True means "flush after migrate"."""
+        target = dev_db.redact(url)
         if not self.args.yes:
             if not sys.stdin or not sys.stdin.isatty():
                 raise LauncherError(
@@ -1597,8 +2024,11 @@ class Launcher:
                     hint='Re-run as: python start.py --reset-db --yes',
                 )
             emit('')
-            emit(style('    --reset-db will DELETE %s and every uploaded record '
-                       'in it.' % rel(DB_FILE), 'bold', 'yellow'))
+            emit(style('    --reset-db will DROP and recreate the database', 'bold',
+                       'yellow'))
+            emit(style('      %s' % target, 'bold', 'yellow'))
+            emit(style('    and every user, upload and analysis record in it. '
+                       'Files under backend/media/ are left alone.', 'yellow'))
             try:
                 answer = input('    Type "yes" to continue: ').strip().lower()
             except (EOFError, KeyboardInterrupt):
@@ -1608,18 +2038,54 @@ class Launcher:
                     'database reset cancelled',
                     hint='Re-run without --reset-db to keep the existing data.',
                 )
-        if DB_FILE.exists():
-            try:
-                DB_FILE.unlink()
-                info('deleted %s' % rel(DB_FILE))
-            except OSError as exc:
-                raise LauncherError(
-                    'could not delete %s' % rel(DB_FILE), detail=str(exc),
-                    hint='Stop any running Django server (it holds the file '
-                         'open on Windows) and try again.',
-                ) from exc
-        else:
-            info('%s did not exist — nothing to delete' % rel(DB_FILE))
+        result = self.dev_db_call('reset', {'url': url})
+        if result['ok']:
+            info('dropped and recreated %s' % dev_db.describe_server(url))
+            return False
+        if result['kind'] == 'permission':
+            self.warn('%s — emptying it with manage.py flush instead'
+                      % result.get('message'))
+            return True
+        raise LauncherError(
+            'could not reset the database', detail='%s\n%s' % (
+                target, result.get('message', '')),
+            hint='Re-run with --verbose. If the role lacks rights, reset it as '
+                 'an administrator: DROP DATABASE ... ; CREATE DATABASE ... '
+                 'OWNER ...;',
+        )
+
+    def _import_sqlite_once(self, env):
+        """Copy backend/db.sqlite3 into PostgreSQL the first time it is seen.
+
+        The file itself is only ever read.  ``manage.py import_sqlite --auto``
+        does the work and decides whether to: it skips quietly when the
+        marker next to the file says it was imported already, or when the
+        target database already holds users.  Any failure inside it is rolled
+        back, so PostgreSQL is left migrated and empty — and the launcher
+        stops here rather than seeding demo users into it, which would make
+        the next run skip the import for good.
+        """
+        if not LEGACY_SQLITE_FILE.is_file():
+            return
+        marker = dev_db.sqlite_import_marker(LEGACY_SQLITE_FILE)
+        if marker.exists():
+            note('           %s was imported before (%s) — not importing again'
+                 % (rel(LEGACY_SQLITE_FILE), marker.name))
+            return
+        info('found %s from before the move to PostgreSQL — importing it once '
+             '(the file itself is left untouched)' % rel(LEGACY_SQLITE_FILE))
+        self.run(
+            self.python_cmd('manage.py', 'import_sqlite',
+                            str(LEGACY_SQLITE_FILE), '--auto'),
+            cwd=BACKEND_DIR, env=env, what='manage.py import_sqlite',
+            stream=True, timeout=3600,
+            hint='The import was rolled back: PostgreSQL is migrated and empty, '
+                 'and %s is unchanged. Fix the cause shown above and re-run. To '
+                 'start without the old data instead, move %s out of backend/ '
+                 '(or import it later by hand with: python manage.py '
+                 'import_sqlite <path>).'
+                 % (rel(LEGACY_SQLITE_FILE), LEGACY_SQLITE_FILE.name),
+        )
 
     # ------------------------------------------------------------------
     # Phase 6 — sample media
@@ -2059,6 +2525,29 @@ class Launcher:
         info(('%-22s %d %s' % ('web:', web_port,
               '' if web_free else '(%d was busy)' % self.web_port)).rstrip())
 
+        head('database (PostgreSQL)')
+        cfg = dev_db.dev_config()
+        info('%-22s %s' % ('a. configured:',
+                           'DATABASE_URL from the environment, else %s'
+                           % prof.display(ENV_FILE)))
+        info('%-22s %s' % ('b. local server:',
+                           '%s:%d — create role %s / database %s if missing'
+                           % (cfg['local_host'], cfg['local_port'], cfg['user'],
+                              cfg['name'])))
+        info('%-22s %s' % ('c. docker:',
+                           'container %s (%s), volume %s, 127.0.0.1:%d'
+                           % (cfg['docker_container'], cfg['docker_image'],
+                              cfg['docker_volume'], cfg['docker_port'])))
+        info('%-22s %s' % ('d. otherwise:',
+                           'stop: install PostgreSQL 16 or Docker Desktop, or '
+                           'set DATABASE_URL'))
+        info('%-22s %s' % ('default URL:', dev_db.redact(dev_db.DEFAULT_DEV_DATABASE_URL)))
+        info('%-22s %s' % ('persisted to:', prof.display(ENV_FILE)))
+        info('%-22s %s' % ('sqlite import:',
+                           '%s, once (marker %s)'
+                           % (prof.display(LEGACY_SQLITE_FILE),
+                              dev_db.sqlite_import_marker(LEGACY_SQLITE_FILE).name)))
+
         head('commands per phase')
         host = '<selected-python>'
         rows = [
@@ -2070,7 +2559,17 @@ class Launcher:
             ('4 yolo', 'GET ' + YOLO_URL),
             ('4 synth', self._sim([vpy, '-m', SYNTH_MODULE])),
             ('4 train', self._sim([vpy, '-m', TRAIN_MODULE])),
+            ('5 pg probe', self._sim([vpy, DEV_DB_SCRIPT, 'provision'])
+                + '   (request as JSON on stdin)'),
+            ('5 docker', self._sim([
+                'docker', 'run', '--detach', '--name', cfg['docker_container'],
+                '--publish', '127.0.0.1:%d:5432' % cfg['docker_port'],
+                '--volume', '%s:/var/lib/postgresql/data' % cfg['docker_volume'],
+                cfg['docker_image']]) + '   (only if b. fails)'),
             ('5 migrate', self._sim([vpy, MANAGE_PY.name, 'migrate', '--noinput'])),
+            ('5 import', self._sim([vpy, MANAGE_PY.name, 'import_sqlite',
+                                    LEGACY_SQLITE_FILE, '--auto'])
+                + '   (only if the file exists)'),
             ('5 seed', self._sim([vpy, SEED_SCRIPT])),
             ('6 samples', self._sim([vpy, SAMPLES_SCRIPT])),
             ('7 api', self._sim([vpy, MANAGE_PY.name, 'runserver',
@@ -2098,7 +2597,8 @@ examples
   python start.py --no-browser         same, without opening a browser
   python start.py --check --skip-ml    CI-style: set up + run the tests, exit
   python start.py --backend-only -v    just the Django API, verbose
-  python start.py --reset-db --yes     wipe the SQLite DB, re-migrate, re-seed
+  python start.py --reset-db --yes     drop + recreate the PostgreSQL dev
+                                       database, re-migrate, re-seed
   python start.py --api-port 8100      pin the API port (busy ports auto-scan)
 
 double-click entry points
@@ -2141,8 +2641,10 @@ def build_parser():
                         help='run setup plus the test suites and exit without '
                              'starting servers (non-zero exit on any failure)')
     parser.add_argument('--reset-db', action='store_true',
-                        help='delete backend/db.sqlite3, then migrate and seed '
-                             'again (asks for confirmation unless --yes)')
+                        help='drop and recreate the PostgreSQL database (every '
+                             'user, upload and analysis record), then migrate '
+                             'and seed again; files in backend/media/ are kept '
+                             '(asks for confirmation unless --yes)')
     parser.add_argument('-y', '--yes', action='store_true',
                         help='answer yes to confirmation prompts')
     parser.add_argument('-v', '--verbose', action='store_true',

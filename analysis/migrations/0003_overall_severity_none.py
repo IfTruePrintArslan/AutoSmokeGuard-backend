@@ -6,8 +6,11 @@ from django.db import migrations, models
 def clean_done_rows_to_none(apps, schema_editor):
     """Completed runs that stored '' (no smoke) now carry the 'none' verdict."""
     AnalysisResult = apps.get_model('analysis', 'AnalysisResult')
-    AnalysisResult.objects.filter(status='done', overall_severity='').update(
-        overall_severity='none')
+    # The database being migrated, not 'default': `manage.py import_sqlite`
+    # migrates a SQLite snapshot through a second connection alias.
+    db = schema_editor.connection.alias
+    AnalysisResult.objects.using(db).filter(
+        status='done', overall_severity='').update(overall_severity='none')
 
 
 class Migration(migrations.Migration):

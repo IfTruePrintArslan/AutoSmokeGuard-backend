@@ -8,7 +8,9 @@ every filter here is written with the query plan in mind:
 * ``severity``, ``status`` and the date range hit indexed columns on
   ``analysis_result`` directly — no joins at all.
 * ``search`` joins ``uploads_media`` on an indexed foreign key, one row to one
-  row, so the join cannot multiply the result set.
+  row, so the join cannot multiply the result set.  It upper-cases through
+  ICU, not the database's C library locale, so it folds Unicode the same way
+  on every server — see :meth:`AnalysisFilter.filter_search`.
 * ``vehicle_type`` is the awkward one.  ``.filter(vehicles__vehicle_type=...)``
   joins a *to-many* relation, which returns one row per matching detection —
   a truck seen in forty frames would appear forty times — and the usual fix,
@@ -26,13 +28,32 @@ from datetime import datetime, time, timedelta, timezone as dt_timezone
 
 import django_filters
 from django import forms
-from django.db import connection
-from django.db.models import CharField, F, Func
+from django.db import connections
+from django.db.models import F
+from django.db.models.functions import Collate, Upper
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 
-from .apps import CASEFOLD_FUNCTION
 from .models import STATUS_CHOICES, AnalysisResult, DetectedVehicle
+
+#: ICU's root-locale collation.  initdb creates it on every PostgreSQL built
+#: with ICU, which is the default from PostgreSQL 16 on (and what the
+#: postgres:16 images, Homebrew, the EDB Windows installer and the PGDG
+#: packages ship).
+ICU_COLLATION = 'und-x-icu'
+
+
+def icu_collation_available(connection):
+    """Whether ``connection``'s server has :data:`ICU_COLLATION` (cached)."""
+    known = getattr(connection, '_asg_has_icu_collation', None)
+    if known is None:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                'SELECT EXISTS (SELECT 1 FROM pg_collation WHERE collname = %s)',
+                [ICU_COLLATION])
+            known = bool(cursor.fetchone()[0])
+        connection._asg_has_icu_collation = known
+    return known
 
 #: Sort keys the client may ask for, ascending and descending.
 ORDERING_FIELDS = (
@@ -153,19 +174,23 @@ class AnalysisFilterSet(django_filters.FilterSet):
         """
         Case-insensitive substring match on the source filename.
 
-        PostgreSQL keeps plain ``icontains``.  SQLite's ``LIKE`` only folds
-        ASCII, so there both sides are Unicode-casefolded instead (see
-        :func:`analysis.apps.register_sqlite_casefold`).
+        Plain ``icontains`` compiles to ``UPPER(...) LIKE UPPER(...)``, and
+        PostgreSQL's ``UPPER`` follows the database's C-library locale: in a
+        cluster initialised with ``--locale=C`` it folds ASCII only, and no
+        libc locale maps "ß" to "SS".  So both sides are upper-cased
+        with Unicode's full case mapping instead — the column through the ICU
+        collation, the search term with Python's ``str.upper()``, which
+        implement the same Unicode rules ("Straße" -> "STRASSE",
+        "ünicode" -> "ÜNICODE").  A server built without ICU keeps the plain
+        ``icontains`` behaviour.
         """
         if not value:
             return queryset
-        if connection.vendor != 'sqlite':
+        if not icu_collation_available(connections[queryset.db]):
             return queryset.filter(media__filename__icontains=value)
         return queryset.annotate(
-            _filename_fold=Func(F('media__filename'),
-                                function=CASEFOLD_FUNCTION,
-                                output_field=CharField()),
-        ).filter(_filename_fold__contains=value.casefold())
+            _filename_upper=Upper(Collate(F('media__filename'), ICU_COLLATION)),
+        ).filter(_filename_upper__contains=value.upper())
 
     def filter_vehicle_type(self, queryset, name, value):
         """

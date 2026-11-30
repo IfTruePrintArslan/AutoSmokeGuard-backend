@@ -17,6 +17,10 @@ env:
   # worker logic directly/synchronously, and a live background thread would
   # just be a source of flaky, racy test runs.
   ASG_WORKER_ENABLED: "False"
+  # PostgreSQL is the only supported database, so every job below runs
+  # against a real server. HOMEBREW_* only speed up `brew install` on macOS.
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
 
 jobs:
   test:
@@ -35,8 +39,81 @@ jobs:
         # has more than one version and catches newer-Python breakage early.
         python-version: ["3.12", "3.13"]
 
+    env:
+      # The server the next steps start on every leg. The role is a
+      # superuser on Linux (the image's POSTGRES_USER) and has CREATEDB on
+      # Windows: Django's test runner creates test_autosmokeguard on it.
+      DATABASE_URL: postgresql://asg:asg-ci-only@127.0.0.1:5432/autosmokeguard
+
     steps:
       - uses: actions/checkout@v4
+
+      # --- PostgreSQL --------------------------------------------------------
+      #
+      # The suite runs on PostgreSQL on every leg. Why steps and not a
+      # `services:` container: services are declared per *job*, container
+      # features exist only on Linux runners, and this job's matrix also
+      # covers windows-latest. Splitting the job in two would duplicate every
+      # step below (the contract guard included) to move just this one. The
+      # Linux step runs the same official image a service container would;
+      # the `docker` job further down does use `services:`.
+      #
+      # Both steps check themselves: they fail loudly, with the server log,
+      # if PostgreSQL does not come up, and "Check the PostgreSQL connection"
+      # below logs in with DATABASE_URL and prints the server version before
+      # anything else touches the database.
+      - name: Start PostgreSQL 16 (Linux — postgres:16 container)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The image's own PostgreSQL service is normally disabled; make sure.
+          sudo systemctl stop postgresql 2>/dev/null || true
+          docker run --detach --name asg-ci-postgres \
+            --env POSTGRES_USER=asg --env POSTGRES_PASSWORD=asg-ci-only \
+            --env POSTGRES_DB=autosmokeguard \
+            --publish 127.0.0.1:5432:5432 postgres:16
+          # -h 127.0.0.1: the image's first-boot init runs a socket-only
+          # server; only the final server listens on TCP.
+          for i in $(seq 1 60); do
+            if docker exec asg-ci-postgres pg_isready -h 127.0.0.1 -U asg -d autosmokeguard >/dev/null 2>&1; then
+              echo "PostgreSQL is accepting connections (attempt $i)"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs asg-ci-postgres
+          echo "::error::PostgreSQL did not start within 60s"
+          exit 1
+
+      - name: Start PostgreSQL (Windows — the runner's preinstalled binaries)
+        # The Windows image ships PostgreSQL (stopped) and points PGBIN at its
+        # bin directory; the step throws if that ever stops being true. A
+        # fresh cluster in RUNNER_TEMP, rather than the image's service and
+        # data directory, means nothing here depends on the image's
+        # superuser password or service state. Its major version is whatever
+        # the image ships (printed below; Django 6 needs >= 14).
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = $env:PGBIN
+          if (-not $bin -or -not (Test-Path (Join-Path $bin 'initdb.exe'))) {
+            throw "PGBIN ('$bin') does not point at a PostgreSQL installation on this runner image."
+          }
+          & (Join-Path $bin 'postgres.exe') --version
+          $data = Join-Path $env:RUNNER_TEMP 'asg-pgdata'
+          $log = Join-Path $env:RUNNER_TEMP 'asg-pg.log'
+          $pwfile = Join-Path $env:RUNNER_TEMP 'asg-pg-superuser.txt'
+          Set-Content -Path $pwfile -Value 'asg-ci-superuser' -NoNewline -Encoding ascii
+          & (Join-Path $bin 'initdb.exe') -D $data -U postgres --pwfile=$pwfile --auth=scram-sha-256 -E UTF8
+          if ($LASTEXITCODE -ne 0) { throw "initdb failed (exit $LASTEXITCODE)" }
+          & (Join-Path $bin 'pg_ctl.exe') -D $data -l $log -o "-p 5432" -w -t 120 start
+          if ($LASTEXITCODE -ne 0) { Get-Content $log; throw "pg_ctl start failed (exit $LASTEXITCODE)" }
+          $env:PGPASSWORD = 'asg-ci-superuser'
+          & (Join-Path $bin 'psql.exe') -h 127.0.0.1 -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 `
+            -c "CREATE ROLE asg LOGIN CREATEDB PASSWORD 'asg-ci-only'" `
+            -c "CREATE DATABASE autosmokeguard OWNER asg"
+          if ($LASTEXITCODE -ne 0) { Get-Content $log; throw "creating the asg role/database failed (exit $LASTEXITCODE)" }
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -69,6 +146,24 @@ jobs:
         # torch/torchvision are already satisfied by the previous step, so
         # this only resolves the rest of requirements.txt.
         run: pip install -r requirements.txt
+
+      - name: Check the PostgreSQL connection
+        # Self-check: log in exactly as Django will, print what we got, and
+        # refuse a server older than Django 6 supports.
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg
+          with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=10) as conn:
+              print(conn.execute("select version()").fetchone()[0])
+              major = conn.info.server_version // 10000
+              assert major >= 14, f"PostgreSQL {major} is older than Django 6 supports"
+              can_create = conn.execute(
+                  "select rolsuper or rolcreatedb from pg_roles where rolname = current_user"
+              ).fetchone()[0]
+              assert can_create, "the CI role needs CREATEDB for the test database"
+          PY
 
       - name: Django system checks
         run: python manage.py check
@@ -168,6 +263,23 @@ jobs:
     # legs they expand into.
     runs-on: ubuntu-latest
     needs: test
+    services:
+      # The image must boot against PostgreSQL, the only database it
+      # supports: the entrypoint waits for it, migrates, then starts
+      # gunicorn, and the container only turns healthy after all of that.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: asg
+          POSTGRES_PASSWORD: asg-ci-only
+          POSTGRES_DB: autosmokeguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U asg -d autosmokeguard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
 
@@ -175,10 +287,13 @@ jobs:
         run: docker build -t asg-backend:ci .
 
       - name: Run container
-        # No DATABASE_URL set => settings.py falls back to SQLite, so this
-        # needs no Postgres service container to boot and reach a healthy
-        # state.
-        run: docker run -d --name asg-backend-ci -p 8000:8000 asg-backend:ci
+        # --network host: the service's published port is on the runner's
+        # loopback, so the container shares the host network to reach it at
+        # 127.0.0.1:5432 (and gunicorn's :8000 is then the host's :8000).
+        run: |
+          docker run -d --name asg-backend-ci --network host \
+            -e DATABASE_URL=postgresql://asg:asg-ci-only@127.0.0.1:5432/autosmokeguard \
+            asg-backend:ci
 
       - name: Wait for container healthcheck to pass
         # ubuntu-latest only (see runs-on above), so the POSIX-isms here
@@ -197,6 +312,13 @@ jobs:
           echo "Container never became healthy" >&2
           docker logs asg-backend-ci
           exit 1
+
+      - name: Confirm the container migrated PostgreSQL
+        # migrate --check exits non-zero if any migration is unapplied, and
+        # the engine line proves which database that was.
+        run: |
+          docker exec asg-backend-ci python -c "from django.conf import settings; print(settings.DATABASES['default']['ENGINE'])" | tee /dev/stderr | grep -q postgresql
+          docker exec asg-backend-ci python manage.py migrate --check
 
       - name: Dump logs on failure
         if: failure()
@@ -235,8 +357,20 @@ jobs:
     #     python.exe on Windows / .../bin/python elsewhere) and real pip /
     #     manage.py / pytest subprocess invocations made *through* that
     #     resolved interpreter
-    #   - manage.py migrate + tools/seed.py, and the pytest suite, run via
-    #     the real per-OS venv python
+    #   - the database phase for real, one provisioning path per OS — no
+    #     DATABASE_URL is given, so the launcher has to find the database
+    #     itself (each leg checks afterwards that it chose the right one):
+    #       macOS   a Homebrew postgresql@16 cluster whose superuser is the
+    #               runner account (the Homebrew/Postgres.app situation):
+    #               the launcher creates role asg + database autosmokeguard
+    #       Windows a password-protected `postgres` superuser (the EDB
+    #               installer's situation), usable because PGPASSWORD is
+    #               set for the launcher step only
+    #       Linux   no local server at all: the launcher falls back to Docker
+    #               and starts asg-dev-postgres (postgres:16-alpine) on
+    #               127.0.0.1:55432
+    #     then manage.py migrate + tools/seed.py, and the pytest suite, run
+    #     via the real per-OS venv python against that database
     #   - the --simulate-os windows/darwin dry-run report itself: on
     #     windows-latest, --simulate-os windows has the same OS name as the
     #     host, so npm_display() and the port probe fall through to their
@@ -273,7 +407,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     env:
       # Same rationale as the `test` job above: no live background worker
@@ -336,6 +470,54 @@ jobs:
           mkdir -p sample_media
           echo "placeholder for launcher-smoke-test (see ci.yml)" > sample_media/ci-placeholder.txt
 
+      # --- PostgreSQL, one provisioning path per OS (see the job comment) ---
+      - name: Start PostgreSQL 16 (macOS — Homebrew, runner account is superuser)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install postgresql@16
+          PGBIN="$(brew --prefix postgresql@16)/bin"
+          "$PGBIN/postgres" --version
+          # Our own cluster, like Homebrew's: the OS account is the superuser
+          # and local connections are trusted. (Homebrew's post-install
+          # initdb is not relied on.)
+          "$PGBIN/initdb" -D "$RUNNER_TEMP/asg-pgdata" --auth=trust -E UTF8 --locale=en_US.UTF-8
+          "$PGBIN/pg_ctl" -D "$RUNNER_TEMP/asg-pgdata" -l "$RUNNER_TEMP/asg-pg.log" -o "-p 5432" -w -t 120 start \
+            || { cat "$RUNNER_TEMP/asg-pg.log"; exit 1; }
+          "$PGBIN/psql" -h 127.0.0.1 -d postgres -Atc "select current_user, version()"
+
+      - name: Start PostgreSQL (Windows — postgres superuser behind a password)
+        # Same fresh-cluster approach as the `test` job, but the launcher
+        # creates the asg role and database itself.
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = $env:PGBIN
+          if (-not $bin -or -not (Test-Path (Join-Path $bin 'initdb.exe'))) {
+            throw "PGBIN ('$bin') does not point at a PostgreSQL installation on this runner image."
+          }
+          & (Join-Path $bin 'postgres.exe') --version
+          $data = Join-Path $env:RUNNER_TEMP 'asg-pgdata'
+          $log = Join-Path $env:RUNNER_TEMP 'asg-pg.log'
+          $pwfile = Join-Path $env:RUNNER_TEMP 'asg-pg-superuser.txt'
+          Set-Content -Path $pwfile -Value 'asg-ci-superuser' -NoNewline -Encoding ascii
+          & (Join-Path $bin 'initdb.exe') -D $data -U postgres --pwfile=$pwfile --auth=scram-sha-256 -E UTF8
+          if ($LASTEXITCODE -ne 0) { throw "initdb failed (exit $LASTEXITCODE)" }
+          & (Join-Path $bin 'pg_ctl.exe') -D $data -l $log -o "-p 5432" -w -t 120 start
+          if ($LASTEXITCODE -ne 0) { Get-Content $log; throw "pg_ctl start failed (exit $LASTEXITCODE)" }
+
+      - name: Make sure no local PostgreSQL is running (Linux — Docker path)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo systemctl stop postgresql 2>/dev/null || true
+          if python -c "import socket,sys; socket.create_connection(('127.0.0.1', 5432), 2); sys.exit(0)" 2>/dev/null; then
+            echo "::error::something still listens on 127.0.0.1:5432, so the Docker fallback would not be exercised"
+            exit 1
+          fi
+          docker info --format 'Docker {{.ServerVersion}} is running'
+
       - name: Launcher dry run report — simulate Windows
         # See the job-level comment: on windows-latest this exercises real
         # npm.cmd resolution and a real port probe, not just synthetic text.
@@ -348,4 +530,31 @@ jobs:
         # The valuable step: no --simulate-os, so this is the launcher's
         # real, non-simulated code path on the real OS. See the job-level
         # comment for exactly which phases this does and does not cover.
+        # No DATABASE_URL: the launcher must find the database itself.
+        # PGPASSWORD only matters on Windows, where it is the one way the
+        # launcher can log in as the password-protected `postgres`.
+        env:
+          PGPASSWORD: ${{ runner.os == 'Windows' && 'asg-ci-superuser' || '' }}
         run: python tools/dev_runner.py --check --backend-only --skip-ml --no-browser
+
+      - name: Verify the database the launcher chose and persisted
+        # The launcher must have written DATABASE_URL to backend/.env (the
+        # checkout root here), and plain manage.py — no DATABASE_URL in the
+        # environment — must reach that same, fully migrated database.
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) expected='@127.0.0.1:55432/autosmokeguard' ;;
+            *)     expected='@127.0.0.1:5432/autosmokeguard' ;;
+          esac
+          url="$(grep '^DATABASE_URL=' .env || true)"
+          echo "backend/.env: ${url%%:asg-local-dev@*}:***@${url#*@}"
+          case "$url" in
+            *"$expected") ;;
+            *) echo "::error::expected DATABASE_URL ending in $expected"; exit 1 ;;
+          esac
+          if [ -f .venv/Scripts/python.exe ]; then VENV_PY=.venv/Scripts/python.exe; else VENV_PY=.venv/bin/python; fi
+          env -u DATABASE_URL "$VENV_PY" manage.py migrate --check
+          if [ "$RUNNER_OS" = Linux ]; then
+            docker ps --filter name=asg-dev-postgres --format '{{.Names}} {{.Image}} {{.Ports}}' | grep 'postgres:16-alpine'
+          fi

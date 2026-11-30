@@ -731,11 +731,13 @@ def test_tc14_concurrent_submissions_all_produce_their_reports(
     else in this module ``analyze()`` turns ``auto_generate_pdf`` off to keep
     the suite fast, which means nothing else here exercises the one thing the
     worker does *after* an analysis commits: a second, synchronous write from
-    the same pool thread, racing every other thread's writes.  With SQLite in
-    its stock rollback-journal mode that reliably lost PDFs — and lost them
-    *silently*, because ``_maybe_generate_report`` swallows every exception by
-    design so a bad render cannot fail a good analysis.  So the symptom was
-    never a red test, just a missing report.
+    the same pool thread, racing every other thread's writes.  On the SQLite
+    database the project used to default to, in its stock rollback-journal
+    mode, that reliably lost PDFs — and lost them *silently*, because
+    ``_maybe_generate_report`` swallows every exception by design so a bad
+    render cannot fail a good analysis.  So the symptom was never a red test,
+    just a missing report.  It stays as a regression test on PostgreSQL: any
+    future lock contention on the report write shows up here first.
 
     Five analyses in, five reports out.  Nothing less passes.
     """
@@ -763,8 +765,8 @@ def test_tc14_concurrent_submissions_all_produce_their_reports(
         reports = GeneratedReport.objects.filter(analysis__in=rows)
         assert reports.count() == 5, (
             f'{reports.count()}/5 reports survived five concurrent runs — '
-            'the report write is losing races for the database lock again; '
-            "check DATABASES['default']['OPTIONS'] in config/settings.py"
+            'the report write is losing races for a database lock; look for '
+            'lock-retry warnings from analysis.services.retry_on_lock'
         )
         for report in reports:
             assert report.page_count >= 1
@@ -1155,9 +1157,14 @@ def test_migration_maps_done_empty_rows_to_none(auth_client, media_factory):
                          overall_severity='')
     run = make_analysis(user, media_factory(user, filename='b.mp4'),
                         status=STATUS_RUNNING, overall_severity='', end_time=None)
+    from django.db import connection
+
     mod = importlib.import_module(
         'analysis.migrations.0003_overall_severity_none')
-    mod.clean_done_rows_to_none(django_apps, None)
+    # What RunPython passes: a schema editor for the database being migrated
+    # (the migration reads its alias, so it also works on the SQLite
+    # snapshot `manage.py import_sqlite` migrates).
+    mod.clean_done_rows_to_none(django_apps, connection.schema_editor())
     done.refresh_from_db()
     run.refresh_from_db()
     assert done.overall_severity == 'none'
@@ -1751,7 +1758,11 @@ def test_history_searches_the_filename(auth_client, history_rows):
 ])
 def test_history_search_is_unicode_case_insensitive(
         auth_client, media_factory, stored, query):
-    """Search folds Unicode case the same way on SQLite and PostgreSQL."""
+    """Search folds Unicode case on PostgreSQL whatever the server locale.
+
+    Including "ß" <-> "SS", which no C-library locale maps — that pair needs
+    the ICU upper-casing ``analysis.filters`` uses.
+    """
     hit = make_analysis(auth_client.user,
                         media_factory(auth_client.user, filename=stored))
     make_analysis(auth_client.user,
@@ -1812,8 +1823,8 @@ def test_history_has_no_n_plus_one(auth_client, history_rows,
     """
     The query count must not grow with the number of rows.
 
-    Four: authenticate the bearer token, count for the paginator, fetch the
-    page (media and report joined in), and SQLite's savepoint bookkeeping.
+    Three: authenticate the bearer token, count for the paginator, and fetch
+    the page (media and report joined in).
     If this assertion ever fails after adding a field to the row serializer,
     the fix is another ``select_related`` — not a bigger number.
     """

@@ -1,9 +1,8 @@
 #!/bin/bash
 # AutoSmokeGuard backend container entrypoint.
 #
-# Order of operations: wait for the database (only meaningful for Postgres —
-# SQLite is a local file and is always "ready"), apply migrations, collect
-# static files, optionally seed baseline data, then hand off to gunicorn.
+# Order of operations: wait for PostgreSQL, apply migrations, collect static
+# files, optionally seed baseline data, then hand off to gunicorn.
 set -euo pipefail
 
 cd /app
@@ -11,30 +10,38 @@ cd /app
 # ---------------------------------------------------------------------------
 # Wait for the database.
 #
-# Only relevant when DATABASE_URL points at PostgreSQL (config/settings.py
-# switches engines based on that same prefix check). SQLite is a file on the
-# container's own filesystem, so there is nothing to wait for.
+# PostgreSQL is the only supported database, so this always runs.  The host
+# and port come from Django's own settings rather than a second parse of
+# DATABASE_URL, so the wait targets exactly what migrate will connect to —
+# and a missing or non-PostgreSQL DATABASE_URL is reported here, once,
+# with settings.py's own explanation, instead of as a migrate traceback.
 #
 # This is a bounded retry loop, not a fixed `sleep 10`: a fixed sleep either
 # wastes time when the DB is already up, or isn't long enough when it isn't
 # (e.g. Postgres running its own first-boot initdb behind `pg_isready`'s own
 # healthcheck). We poll a plain TCP connect to host:port — cheap, needs no
-# extra client tool, and works before Django/psycopg are even asked to
-# authenticate — and give up loudly after a fixed number of attempts instead
-# of hanging forever.
+# extra client tool — and give up loudly after a fixed number of attempts
+# instead of hanging forever.
 # ---------------------------------------------------------------------------
-if [[ "${DATABASE_URL:-}" == postgres* ]]; then
-    echo "entrypoint: DATABASE_URL is PostgreSQL — waiting for the database to accept connections..."
-    python - <<'PY'
-import os
+echo "entrypoint: waiting for PostgreSQL to accept connections..."
+python - <<'PY'
 import socket
 import sys
 import time
-from urllib.parse import urlparse
 
-url = urlparse(os.environ["DATABASE_URL"])
-host = url.hostname or "localhost"
-port = url.port or 5432
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+
+try:
+    # Imports config.settings only (DJANGO_SETTINGS_MODULE is set in the
+    # Dockerfile); no app is loaded and nothing connects yet.
+    db = settings.DATABASES["default"]
+except ImproperlyConfigured as exc:
+    print(f"entrypoint: configuration error: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+host = db["HOST"] or "localhost"
+port = int(db["PORT"] or 5432)
 
 MAX_ATTEMPTS = 30
 DELAY_SECONDS = 2
@@ -54,7 +61,6 @@ print(f"entrypoint: database at {host}:{port} did not become reachable "
       f"after {MAX_ATTEMPTS * DELAY_SECONDS}s", file=sys.stderr)
 sys.exit(1)
 PY
-fi
 
 echo "entrypoint: applying database migrations..."
 python manage.py migrate --noinput

@@ -26,7 +26,11 @@ def backfill(apps, schema_editor):
     except ImportError:
         return
     Media = apps.get_model('uploads', 'UploadedMedia')
-    for media in Media.objects.filter(media_type='video', frame_count__isnull=True).iterator():
+    # The database being migrated, not 'default': `manage.py import_sqlite`
+    # migrates a SQLite snapshot through a second connection alias.  (save()
+    # below follows the row's own database.)
+    rows = Media.objects.using(schema_editor.connection.alias)
+    for media in rows.filter(media_type='video', frame_count__isnull=True).iterator():
         try:
             path = media.file.path if media.file else None
             if not path:
