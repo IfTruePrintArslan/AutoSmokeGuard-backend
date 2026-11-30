@@ -698,8 +698,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     try:
-        request = json.loads(sys.stdin.read() or '{}')
-    except ValueError as exc:
+        # Bytes, decoded as UTF-8 explicitly: a text-mode stdin would use the
+        # locale encoding (cp1252 on Windows).
+        raw = sys.stdin.buffer.read() if hasattr(sys.stdin, 'buffer') \
+            else sys.stdin.read().encode('utf-8')
+        request = json.loads(raw.decode('utf-8') or '{}')
+    except ValueError as exc:                  # UnicodeDecodeError included
         result = {'ok': False, 'kind': 'bad_request', 'message': str(exc)}
     else:
         try:
@@ -715,8 +719,16 @@ def main(argv=None):
                 result = {'ok': False, 'kind': 'error',
                           'message': '%s: %s' % (exc.__class__.__name__,
                                                  _first_lines(exc))}
-    sys.stdout.write(json.dumps(result) + '\n')
-    sys.stdout.flush()
+    # The answer is ASCII anyway (json.dumps escapes non-ASCII), but written
+    # as UTF-8 bytes so the protocol never depends on the locale.
+    payload = (json.dumps(result) + '\n').encode('utf-8')
+    if hasattr(sys.stdout, 'buffer'):
+        sys.stdout.flush()
+        sys.stdout.buffer.write(payload)
+        sys.stdout.buffer.flush()
+    else:                                                 # pragma: no cover
+        sys.stdout.write(payload.decode('utf-8'))
+        sys.stdout.flush()
     return 0 if result.get('ok') else 1
 
 

@@ -152,17 +152,33 @@ class Command(BaseCommand):
     # ------------------------------------------------------------------
     def _import(self, snapshot, fixture, source):
         self._check_source_migrations(source)
-        call_command('migrate', database=SOURCE_ALIAS, interactive=False,
-                     verbosity=0)
-        call_command('dumpdata', database=SOURCE_ALIAS, exclude=list(EXCLUDED),
-                     use_natural_foreign_keys=True, use_base_manager=True,
-                     output=str(fixture), verbosity=0)
+        try:
+            call_command('migrate', database=SOURCE_ALIAS, interactive=False,
+                         verbosity=0)
+            # The fixture is opened here, explicitly as UTF-8, and handed to
+            # dumpdata as its stdout.  dumpdata's own --output opens the file
+            # with open(path, "wt") — the *locale* encoding (cp1252 on
+            # Windows, ASCII under LC_ALL=C) — while loaddata reads fixtures
+            # as bytes and decodes them as UTF-8 whatever the locale.  With
+            # --output, the first "ß" broke every Windows import.
+            with open(fixture, 'w', encoding='utf-8', newline='') as handle:
+                call_command('dumpdata', database=SOURCE_ALIAS,
+                             exclude=list(EXCLUDED),
+                             use_natural_foreign_keys=True,
+                             use_base_manager=True, stdout=handle, verbosity=0)
+        except Exception as exc:
+            raise CommandError(
+                'could not read %s (nothing was imported; PostgreSQL and the '
+                'file are unchanged). Cause: %s: %s'
+                % (source.name, exc.__class__.__name__, exc)) from exc
         source_pks = _primary_keys(SOURCE_ALIAS)
         self.stdout.write('  dumped %d row(s) from the snapshot'
                           % sum(len(pks) for pks in source_pks.values()))
         try:
             with transaction.atomic(using=DEFAULT_DB_ALIAS):
                 before = _primary_keys(DEFAULT_DB_ALIAS)
+                # loaddata opens the file in binary and decodes it as UTF-8,
+                # independent of the locale — matching the writer above.
                 call_command('loaddata', str(fixture),
                              database=DEFAULT_DB_ALIAS, verbosity=0)
                 after = _primary_keys(DEFAULT_DB_ALIAS)

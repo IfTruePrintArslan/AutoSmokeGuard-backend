@@ -472,17 +472,62 @@ def test_ten_concurrent_users_write_without_a_single_lock_error(
 
 def test_an_unreachable_server_stops_pytest_once_with_the_fix():
     """The suite fails fast with the URL it tried, not 900 tracebacks."""
-    env = dict(os.environ,
+    env = dict(os.environ, PYTHONIOENCODING='utf-8',
                DATABASE_URL='postgresql://asg:topsecret@127.0.0.1:9/nowhere')
     env.pop('PYTEST_ADDOPTS', None)
     result = subprocess.run(
         [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
          'tests/test_dev_database.py::test_the_suite_runs_on_postgresql'],
-        cwd=str(BACKEND_DIR), env=env, capture_output=True, text=True,
-        timeout=180)
+        cwd=str(BACKEND_DIR), env=env, capture_output=True,
+        encoding='utf-8', errors='replace', timeout=180)
 
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
     assert 'PostgreSQL is not reachable' in output, output
     assert 'postgresql://asg:***@127.0.0.1:9/nowhere' in output
     assert 'topsecret' not in output
+
+
+#: Child interpreter settings that force a non-UTF-8 default text encoding:
+#: no UTF-8 mode (on Windows that leaves the ANSI code page, cp1252) and no
+#: C.UTF-8 locale coercion on POSIX (so LC_ALL=C means ASCII).
+NON_UTF8_ENV = {'PYTHONUTF8': '0', 'PYTHONCOERCECLOCALE': '0',
+                'LC_ALL': 'C', 'LANG': 'C'}
+
+
+def test_child_output_is_decoded_as_utf8_whatever_the_locale(tmp_path):
+    """
+    The launcher decodes what its children print as UTF-8, not the locale.
+
+    Children are told to write UTF-8 (``PYTHONIOENCODING`` in ``base_env``),
+    but ``run_cmd`` used to decode their pipes in the locale encoding, so on
+    Windows every "—" in pytest's or a management command's output reached
+    the console and the logs as "â€”".  Here the real ``run_cmd`` runs in an
+    interpreter forced off UTF-8 and captures a child printing
+    "Straße — 煙" in UTF-8.
+    """
+    script = tmp_path / 'capture.py'
+    script.write_text(
+        'import os, sys\n'
+        'sys.path.insert(0, sys.argv[1])\n'
+        'from tools.dev_runner import run_cmd\n'
+        'child = [sys.executable, "-c", '
+        '"print(chr(0x53)+\'tra\'+chr(0xdf)+\'e \'+chr(0x2014)+\' \'+chr(0x7159))"]\n'
+        'env = dict(os.environ, PYTHONIOENCODING="utf-8")\n'
+        'code, out = run_cmd(child, env=env)\n'
+        'sys.stdout.write(ascii(out.strip()))\n', encoding='utf-8')
+    env = dict(os.environ, **NON_UTF8_ENV)
+    probe = subprocess.run(
+        [sys.executable, '-c',
+         'import locale; print(locale.getpreferredencoding(False))'],
+        env=env, capture_output=True, encoding='utf-8', check=True)
+    if probe.stdout.strip().lower().replace('-', '') in ('utf8',):
+        pytest.skip('cannot force a non-UTF-8 default encoding on this platform')
+
+    result = subprocess.run(
+        [sys.executable, str(script), str(BACKEND_DIR)], env=env,
+        capture_output=True, encoding='utf-8', errors='replace', timeout=60)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ascii('Stra\u00dfe \u2014 \u7159'), (
+        f'default encoding {probe.stdout.strip()}: {result.stdout}')

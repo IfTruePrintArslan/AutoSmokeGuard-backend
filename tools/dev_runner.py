@@ -463,7 +463,8 @@ def probe_python(cmd, timeout=25):
     argv = list(cmd) + ['-c', VERSION_PROBE]
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True, errors='replace', timeout=timeout,
+            argv, capture_output=True, encoding='utf-8', errors='replace',
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -821,7 +822,8 @@ class OSProfile:
                 if hard:
                     subprocess.run(
                         ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
-                        capture_output=True, text=True, errors='replace', timeout=20,
+                        capture_output=True, encoding='utf-8', errors='replace',
+                        timeout=20,
                     )
                 else:
                     proc.send_signal(getattr(signal, 'CTRL_BREAK_EVENT', signal.SIGTERM))
@@ -858,7 +860,12 @@ def run_cmd(cmd, *, cwd=None, env=None, what=None, hint='', stream=False,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            # UTF-8, not the locale encoding: the Python children are told to
+            # write UTF-8 (PYTHONIOENCODING in base_env) and node/npm/docker
+            # write UTF-8 anyway.  Decoding with cp1252 on Windows is what
+            # turned every "—" in their output into "â€”".  errors='replace'
+            # because this is log capture, never data.
+            encoding='utf-8',
             errors='replace',
             bufsize=1,
         )
@@ -996,7 +1003,7 @@ class ManagedProcess:
                 env=self.env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
+                encoding='utf-8',             # see run_cmd: log capture
                 errors='replace',
                 bufsize=1,
                 **self.profile.popen_kwargs()
@@ -1188,7 +1195,10 @@ class Launcher:
     def base_env(self, extra=None):
         env = os.environ.copy()
         env['PYTHONUNBUFFERED'] = '1'
-        env.setdefault('PYTHONIOENCODING', 'utf-8')
+        # Forced, not defaulted: every pipe from a child is decoded as UTF-8
+        # (run_cmd, ManagedProcess, dev_db_call), so Python children must
+        # write UTF-8 whatever the user's PYTHONIOENCODING or locale says.
+        env['PYTHONIOENCODING'] = 'utf-8'
         if self.database_url:
             # Every child (migrate, seed, pytest, runserver) gets the database
             # phase 5 chose, whatever backend/.env or the shell says.
@@ -1676,10 +1686,12 @@ class Launcher:
         if self.verbose:
             note('$ %s  (request on stdin)' % format_cmd(cmd))
         try:
+            # Bytes on the wire with explicit UTF-8 both ways, never the
+            # locale encoding (cp1252 on Windows).
             proc = subprocess.run(
                 cmd, cwd=str(BACKEND_DIR), env=self.base_env(),
-                input=json.dumps(request), capture_output=True, text=True,
-                errors='replace', timeout=timeout,
+                input=json.dumps(request).encode('utf-8'), capture_output=True,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
             raise LauncherError(
@@ -1692,15 +1704,20 @@ class Launcher:
                 'the PostgreSQL helper could not be started', detail=str(exc),
                 cmd=cmd, hint='Re-run with --reinstall to rebuild the virtualenv.',
             ) from exc
-        lines = [line for line in (proc.stdout or '').splitlines() if line.strip()]
+        # stdout is the protocol: strict UTF-8, and anything else counts as
+        # a helper failure.  stderr is only diagnostics: decoded leniently.
+        diagnostics = (proc.stderr or b'').decode('utf-8', errors='replace')
         try:
+            stdout = (proc.stdout or b'').decode('utf-8')
+            lines = [line for line in stdout.splitlines() if line.strip()]
             result = json.loads(lines[-1]) if lines else None
-        except ValueError:
+        except ValueError:                 # UnicodeDecodeError included
+            stdout = (proc.stdout or b'').decode('utf-8', errors='replace')
             result = None
         if not isinstance(result, dict):
             raise LauncherError(
                 'the PostgreSQL helper (%s) failed' % operation,
-                cmd=cmd, output=(proc.stdout or '') + (proc.stderr or ''),
+                cmd=cmd, output=stdout + diagnostics,
                 hint='Re-run with --reinstall; psycopg must be importable in '
                      'the backend virtualenv.',
             )

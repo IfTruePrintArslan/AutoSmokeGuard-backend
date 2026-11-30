@@ -13,22 +13,30 @@ What is pinned:
 * the SQLite file is byte-for-byte unchanged and gains no sidecar files;
 * a load PostgreSQL rejects (a value SQLite let through) is rolled back
   completely, with the reason — never half an import;
-* it happens once: the marker, and the "target already has users" rule.
+* it happens once: the marker, and the "target already has users" rule;
+* it does not depend on the machine's default text encoding.
 """
+import codecs
 import hashlib
+import os
 import shutil
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.management import CommandError, call_command
-from django.db import connections
+from django.db import connection, connections
 
 from analysis.models import AnalysisResult, DetectedVehicle
 from common.management.commands import import_sqlite
 from system_config.models import SystemSetting
-from tools.dev_db import sqlite_import_marker
+from tools.dev_db import build_url, sqlite_import_marker
 from uploads.models import UploadedMedia
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 ALIAS = import_sqlite.SOURCE_ALIAS
 PASSWORD = 'Legacy@12345'
@@ -236,3 +244,46 @@ def test_an_older_file_is_migrated_before_it_is_copied(tmp_path):
     run(path)
 
     assert AnalysisResult.objects.get().overall_severity == 'none'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_import_does_not_depend_on_the_locale_encoding(legacy):
+    """
+    "Straße" survives an import run under a non-UTF-8 default encoding.
+
+    Regression for the Windows CI failure: ``dumpdata --output`` writes its
+    file with ``open(path, "wt")`` — the locale encoding, cp1252 on Windows —
+    while ``loaddata`` decodes fixtures as UTF-8, so the first non-ASCII
+    character ("ß" = 0xDF) aborted the whole import.
+
+    Reproduced on every OS by running the real command in a child process
+    whose default text encoding is forced off UTF-8: ``PYTHONUTF8=0`` (no
+    UTF-8 mode, which on Windows leaves the ANSI code page),
+    ``PYTHONCOERCECLOCALE=0`` and ``LC_ALL=C`` (no C.UTF-8 coercion on
+    POSIX) — ASCII on Linux and macOS, cp1252 on Windows.  Stdio stays UTF-8
+    (``PYTHONIOENCODING``) so only the file encoding is under test.
+    ``transaction=True``: the child commits through its own connection.
+    """
+    env = dict(os.environ, PYTHONUTF8='0', PYTHONCOERCECLOCALE='0',
+               LC_ALL='C', LANG='C', PYTHONIOENCODING='utf-8')
+    probe = subprocess.run(
+        [sys.executable, '-c',
+         'import locale; print(locale.getpreferredencoding(False))'],
+        env=env, capture_output=True, encoding='utf-8', check=True)
+    default_encoding = probe.stdout.strip()
+    if codecs.lookup(default_encoding).name == 'utf-8':
+        pytest.skip('cannot force a non-UTF-8 default encoding on this '
+                    'platform; the Windows CI legs cover this case')
+
+    db = connection.settings_dict                     # the test database
+    env['DATABASE_URL'] = build_url(db['USER'], db['PASSWORD'],
+                                    db['HOST'] or 'localhost',
+                                    db['PORT'] or 5432, db['NAME'])
+    result = subprocess.run(
+        [sys.executable, 'manage.py', 'import_sqlite', str(legacy)],
+        cwd=str(BACKEND_DIR), env=env, capture_output=True,
+        encoding='utf-8', errors='replace', timeout=300)
+
+    assert result.returncode == 0, (
+        f'default encoding {default_encoding}:\n{result.stdout}{result.stderr}')
+    assert UploadedMedia.objects.get().filename == 'Straße-clip.mp4'
