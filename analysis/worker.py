@@ -193,7 +193,8 @@ INTERRUPTED_MESSAGE = 'interrupted by server restart'
 NON_SERVING_COMMANDS = frozenset({
     'check', 'collectstatic', 'compilemessages', 'createcachetable',
     'createsuperuser', 'dbshell', 'diffsettings', 'dumpdata', 'flush',
-    'inspectdb', 'loaddata', 'makemessages', 'makemigrations', 'migrate',
+    'import_sqlite', 'inspectdb', 'loaddata', 'makemessages',
+    'makemigrations', 'migrate',
     'sendtestemail', 'shell', 'showmigrations', 'spectacular', 'sqlflush',
     'sqlmigrate', 'sqlsequencereset', 'squashmigrations', 'startapp',
     'startproject', 'test', 'testserver',
