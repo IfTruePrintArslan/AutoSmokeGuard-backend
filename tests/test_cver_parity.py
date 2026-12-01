@@ -157,14 +157,21 @@ def test_product_dbnet_reproduces_the_recorded_grids(grids):
             assert np.abs(grid - recorded).max() < 2e-3
 
 
-def test_carried_regions_write_no_second_mask(grids, segmenter, monkeypatch, tmp_path):
+def test_carried_regions_reuse_the_mask_of_their_dbnet_frame(grids, segmenter, monkeypatch, tmp_path):
     video = 'sample_truck_smoking.mp4'
     result = _analyze_with_recordings(video, '2', grids, monkeypatch, tmp_path, _config(plate_enabled=False))
-    seq_of = {fi: seq for seq, (fi, _n) in enumerate(SPEC['videos'][video]['frames'])}
+    frames = SPEC['videos'][video]['frames']
+    seq_of = {fi: seq for seq, (fi, _n) in enumerate(frames)}
     smoky = [v for v in result['vehicles'] if v['smoke']]
     carried = [v for v in smoky if seq_of[v['frame_number']] % 2]
     own = [v for v in smoky if not seq_of[v['frame_number']] % 2]
     assert carried and own
-    assert all(v['smoke']['mask_path'] is None for v in carried)
     assert all(v['smoke']['mask_path'] for v in own)
+    # no second PNG: one file per DB-Net-frame record
     assert len(list((tmp_path / 'out' / 'masks').iterdir())) == len(own)
+    # each carried record points at a PNG (and its placement) written on the previous DB-Net frame
+    own_by_path = {v['smoke']['mask_path']: v for v in own}
+    for v in carried:
+        source = own_by_path[v['smoke']['mask_path']]
+        assert seq_of[source['frame_number']] == seq_of[v['frame_number']] - 1
+        assert v['smoke']['mask_box'] == source['smoke']['mask_box']

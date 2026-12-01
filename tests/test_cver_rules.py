@@ -192,7 +192,8 @@ class ScriptedSegmenter:
         self.values = list(values)
         self.crops = []
 
-    def segment_many(self, crops):
+    def segment_many(self, crops, fallback=True):
+        assert fallback is False, 'the DB-Net path must not accept the classical fallback'
         out = []
         for crop in crops:
             self.crops.append(crop.shape[:2])

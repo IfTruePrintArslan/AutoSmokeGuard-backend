@@ -521,6 +521,8 @@ video, outside the evaluated footage (mostly 854×480).
   severity measurement. Still images use it as before.
 - DB-Net adds memory per worker process: about +0.45 GB resident on CPU and
   +0.2 GB on mps (measured on an Apple M4 after loading and three frames).
+  Every gunicorn worker loads its own copy, so the Docker default
+  `GUNICORN_WORKERS=2` (`docker/entrypoint.sh`) needs about 0.9 GB more on CPU.
 - If DB-Net or its confirmation fails during a run (for example a GPU
   out-of-memory error), that frame keeps its vehicles, it and the rest of the
   run use the exhaust-ROI path, and `smoke_source` becomes a `fallback` naming

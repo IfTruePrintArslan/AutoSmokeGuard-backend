@@ -24,6 +24,8 @@ FALLBACK = ('smoke detector: SmokeUNet exhaust ROI (fallback: DB-Net weights not
 def dbnet_launcher(monkeypatch, tmp_path):
     weights = tmp_path / 'ml_assets' / 'dbnet' / 'Coarse2fine.pth'
     monkeypatch.setattr(dev_runner, 'DBNET_WEIGHTS', weights)
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', tmp_path / 'no.env')
+    monkeypatch.delenv('ASG_ML_ASSETS', raising=False)
     fetches = []
 
     def make(*argv, present=True, output=READY, raises=None, fetch_error=None):
@@ -136,3 +138,33 @@ def test_no_download_error_ever_fails_the_launch(dbnet_launcher, capsys, error):
     assert 'DB-Net weights:' in out
     assert launcher.warnings[0].startswith('DB-Net weights:')
     assert step.summary == 'shipped smoke path (fallback)' and not step.soft_failed
+
+
+
+def test_asg_ml_assets_from_backend_env_is_honoured(dbnet_launcher, monkeypatch, tmp_path):
+    assets = tmp_path / 'assets-from-env-file'
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text(f'DATABASE_URL=postgresql://x\nASG_ML_ASSETS={assets}\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    launcher = dbnet_launcher(present=False)
+    expected = assets / 'dbnet' / 'Coarse2fine.pth'
+    assert launcher.dbnet_weights() == expected
+
+    run_phase(launcher)
+    assert launcher.fetches == [expected]                      # downloaded where the server will look
+    assert launcher.warnings == []
+    (_cmd, kwargs), = launcher.calls
+    assert kwargs['env']['ASG_ML_ASSETS'] == str(assets)       # and the status child checks there too
+
+
+def test_a_relative_env_value_is_relative_to_backend_and_the_process_env_wins(dbnet_launcher, monkeypatch,
+                                                                              tmp_path):
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text('ASG_ML_ASSETS=assets\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    launcher = dbnet_launcher()
+    assert launcher.dbnet_weights() == dev_runner.BACKEND_DIR / 'assets' / 'dbnet' / 'Coarse2fine.pth'
+
+    monkeypatch.setenv('ASG_ML_ASSETS', str(tmp_path / 'from-shell'))   # like load_dotenv: no override
+    assert launcher.ml_assets_env() == {}
+    assert launcher.dbnet_weights() == dev_runner.DBNET_WEIGHTS

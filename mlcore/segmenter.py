@@ -238,7 +238,7 @@ class SmokeSegmenter:
             logger.warning("SmokeUNet inference failed (%s); falling back to classical for this ROI.", exc)
             return self._segment_classical(roi_bgr)
 
-    def segment_many(self, rois: Sequence[np.ndarray]) -> list[tuple[np.ndarray, float]]:
+    def segment_many(self, rois: Sequence[np.ndarray], *, fallback: bool = True) -> list[tuple[np.ndarray, float]]:
         """Segment several ROIs from the same frame in one forward pass.
 
         Every ROI is resized to the network's square input anyway, so they can
@@ -249,6 +249,10 @@ class SmokeSegmenter:
 
         Args:
             rois: BGR ``uint8`` crops.  Empty entries are tolerated.
+            fallback: Use the classical heuristic when the checkpoint is missing
+                or the batch fails (the default, for the exhaust-ROI path).
+                ``False`` raises instead: the DB-Net path (``mlcore.smoke_cver``)
+                was validated with the SmokeUNet as its confirmer only.
 
         Returns:
             One ``(mask, confidence)`` per input, in the same order.
@@ -263,6 +267,8 @@ class SmokeSegmenter:
             for roi in rois
         ]
         if net is None:
+            if not fallback:
+                raise RuntimeError("SmokeUNet checkpoint unavailable")
             for i in valid:
                 results[i] = self._segment_classical(rois[i])
             return results
@@ -274,6 +280,8 @@ class SmokeSegmenter:
             with torch.inference_mode():
                 probs = torch.sigmoid(net(batch))[:, 0].float().cpu().numpy()
         except Exception as exc:  # noqa: BLE001 - a bad batch must not kill the frame
+            if not fallback:
+                raise
             logger.warning("SmokeUNet batch inference failed (%s); falling back to classical.", exc)
             for i in valid:
                 results[i] = self._segment_classical(rois[i])

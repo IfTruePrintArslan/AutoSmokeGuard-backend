@@ -286,6 +286,12 @@ def test_a_dbnet_failure_during_the_run_keeps_the_vehicles_and_falls_back(monkey
     assert source['status'] == 'fallback' and source['detector'] == 'smokeunet_exhaust_roi'
     assert 'RuntimeError' in source['reason'] and f'at frame {frames[fail_from][0]};' in source['reason']
     assert '/' not in source['reason']
+    if fail_from == 0:
+        assert source['reason'].endswith('it was the first frame, so the whole run used the SmokeUNet '
+                                         'exhaust-ROI path')
+        assert 'earlier' not in source['reason']
+    else:
+        assert source['reason'].endswith(f'the {fail_from} earlier frames DB-Net')
     failures = [r for r in caplog.records if 'DB-Net smoke source failed' in r.getMessage()]
     assert len(failures) == 1 and failures[0].exc_info
 
@@ -363,3 +369,89 @@ def test_a_video_that_turns_out_to_have_one_frame_is_redone_on_the_still_path(mo
     first_frame_detections(monkeypatch)
     shipped = P.analyze_media(clip, tmp_path / 'shipped', cfg(smoke_source='unet'))
     assert smoke_view(result) == smoke_view(shipped)
+
+
+def test_a_dbnet_run_with_no_processed_frame_says_so(monkeypatch, tmp_path):
+    video = sample(TRUCK)
+    recorded_gate(monkeypatch, video, fail_from=99)
+    monkeypatch.setattr(P, 'iter_frames', lambda *a, **k: iter(()))
+    result = P.analyze_media(video, tmp_path / 'out', cfg())
+    assert result['frames_processed'] == 0
+    assert result['smoke_source'] == {'status': 'fallback', 'detector': 'none',
+                                      'reason': P.SMOKE_REASON_NO_FRAMES, 'dbnet_stride': None}
+
+
+def test_a_probe_that_under_reports_the_frames_still_gets_dbnet(monkeypatch, tmp_path):
+    """The container claims one sampled frame, the decoder yields 24: redo without the probe."""
+    from .test_cver_parity import _frames as decode
+
+    video = sample(TRUCK)
+    spec = SPEC['videos'][TRUCK]
+    with np.load(Path(__file__).parent / 'fixtures' / 'cver' / 'grids.npz') as data:
+        grids = data[Path(TRUCK).stem].astype(np.float32)
+    decoded = decode(video, cfg())
+    seq_of = {raw.tobytes(): seq for seq, (_fi, _ts, raw) in enumerate(decoded)}
+    working_seq = {}
+    dets = _detections(spec)
+    from mlcore.preprocess import enhance
+
+    for seq, (_fi, _ts, raw) in enumerate(decoded):
+        working_seq[enhance(raw).tobytes()] = seq
+    monkeypatch.setattr(P.VehicleDetector, 'detect',
+                        lambda self, frame, conf=None: [dict(d) for d in dets[working_seq[frame.tobytes()]]])
+    ready = P._SmokeGate(P.SMOKE_STATUS_DBNET, '', 1, 'cpu', lambda raw: grids[seq_of[raw.tobytes()]])
+    real_gate = P._smoke_gate
+    monkeypatch.setattr(P, '_planned_frames', lambda probe, c: 1)
+    monkeypatch.setattr(P, '_smoke_gate',
+                        lambda c, kind, planned=None: ready if planned is None else real_gate(c, kind, planned))
+    progress = []
+    result = P.analyze_media(video, tmp_path / 'out', cfg(), progress_cb=lambda p, s: progress.append(p))
+
+    assert result['frames_processed'] == len(spec['frames'])
+    assert result['smoke_source']['status'] == 'dbnet_confirmed'
+    assert result['total_smoke'] == spec['expected']['1']['confirmed_detections']
+    assert progress == sorted(progress) and progress[-1] == 100
+    written = {v['smoke']['mask_path'] for v in result['vehicles'] if v['smoke'] and v['smoke']['mask_path']}
+    assert {f'masks/{p.name}' for p in (tmp_path / 'out' / 'masks').iterdir()} == written
+    crops = {v['crop_path'] for v in result['vehicles'] if v['crop_path']}
+    assert {f'crops/{p.name}' for p in (tmp_path / 'out' / 'crops').iterdir()} == crops
+
+
+class _BrokenNet(torch.nn.Module):
+    def forward(self, x):
+        raise RuntimeError('MPS backend out of memory')
+
+
+def test_the_dbnet_path_never_takes_the_classical_fallback(monkeypatch):
+    from mlcore.segmenter import SmokeSegmenter
+
+    seg = SmokeSegmenter(cfg())
+    monkeypatch.setattr(seg, '_ensure_net', lambda: _BrokenNet())
+    crop = np.full((40, 60, 3), 90, np.uint8)
+    (mask, _conf), = seg.segment_many([crop])                 # shipped path: classical fallback
+    assert mask.shape == (40, 60)
+    with pytest.raises(RuntimeError, match='out of memory'):
+        seg.segment_many([crop], fallback=False)
+    monkeypatch.setattr(seg, '_ensure_net', lambda: None)
+    with pytest.raises(RuntimeError, match='checkpoint unavailable'):
+        seg.segment_many([crop], fallback=False)
+
+
+def test_a_smoke_unet_failure_on_the_dbnet_path_falls_back_for_the_run(monkeypatch, tmp_path):
+    from mlcore.segmenter import SmokeSegmenter
+
+    video = sample(TRUCK)
+    recorded_gate(monkeypatch, video, fail_from=99)            # DB-Net itself never fails
+    scripted_detections(monkeypatch)
+    real = SmokeSegmenter.segment_many
+
+    def segment_many(self, rois, *, fallback=True):
+        if not fallback:
+            raise RuntimeError('SmokeUNet batch failed')
+        return real(self, rois, fallback=fallback)
+
+    monkeypatch.setattr(SmokeSegmenter, 'segment_many', segment_many)
+    result = P.analyze_media(video, tmp_path / 'out', cfg())
+    assert result['total_vehicles'] == sum(n for _fi, n in SPEC['videos'][TRUCK]['frames'])
+    assert result['smoke_source']['status'] == 'fallback'
+    assert 'RuntimeError' in result['smoke_source']['reason']

@@ -52,6 +52,11 @@ USER_AGENT = "AutoSmokeGuard-setup/1.0 (+python-urllib)"
 ALLOWED_HOSTS = ("google.com", "googleusercontent.com", "googleapis.com")
 #: Whole download, confirmation page included.
 DEADLINE_SECONDS = 15 * 60
+#: Temp files of an earlier fetch that was killed (SIGKILL, power loss) are
+#: removed by the next fetch once they are this old.
+STALE_TEMP_SECONDS = 60 * 60
+#: Mode of the installed checkpoint (readable by a server running as another user).
+INSTALLED_MODE = 0o644
 #: Cap on how much of an HTML interstitial page is read.
 _MAX_PAGE_BYTES = 2_000_000
 
@@ -112,6 +117,37 @@ def confirm_url(action: str, fields: dict[str, str], base: str = DOWNLOAD_URL) -
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), ""))
 
 
+def _temp_pattern(dest: Path) -> re.Pattern[str]:
+    """Names :func:`fetch` gives its temporary files (``<dest name>.<random>.part``)."""
+    return re.compile(re.escape(dest.name) + r"\.[A-Za-z0-9_]+\.part")
+
+
+def remove_stale_temps(dest: Path, max_age_s: float = STALE_TEMP_SECONDS, now: float | None = None) -> list[Path]:
+    """Delete this fetcher's own temp files next to *dest* that are older than *max_age_s*.
+
+    Only names matching :func:`_temp_pattern` are touched -- never *dest* itself
+    or anything else in the directory.  Returns what was removed.
+    """
+    dest = Path(dest)
+    pattern = _temp_pattern(dest)
+    now = time.time() if now is None else now
+    removed = []
+    try:
+        entries = list(dest.parent.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        if entry == dest or not pattern.fullmatch(entry.name):
+            continue
+        try:
+            if entry.is_file() and now - entry.stat().st_mtime > max_age_s:
+                entry.unlink()
+                removed.append(entry)
+        except OSError:
+            pass
+    return removed
+
+
 def _open(url: str, timeout: float, opener):
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     return opener(request, timeout=timeout)
@@ -140,6 +176,7 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
     installed = False
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
+        remove_stale_temps(dest)
         response = _open(url, timeout, opener)
         if _is_html(response):
             page = response.read(_MAX_PAGE_BYTES).decode("utf-8", "replace")
@@ -178,6 +215,8 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
                              f"expected size {size}, sha256 {sha256[:12]}...); it was deleted")
         if part.stat().st_size != size or sha256_of(part) != sha256:
             raise FetchError("the downloaded file changed on disk before it was installed; it was deleted")
+        # NamedTemporaryFile creates 0600; the server may run as another user.
+        os.chmod(part, INSTALLED_MODE)
         part.replace(dest)
         installed = True
         return got

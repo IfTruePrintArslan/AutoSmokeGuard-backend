@@ -1685,25 +1685,48 @@ class Launcher:
         if self.args.skip_ml:
             step.skip('--skip-ml')
             return
+        weights = self.dbnet_weights()
         try:
-            if fetch_dbnet.verified(DBNET_WEIGHTS):
-                info('DB-Net: %s already present (sha256 verified)' % DBNET_WEIGHTS.name)
+            if fetch_dbnet.verified(weights):
+                info('DB-Net: %s already present (sha256 verified)' % weights.name)
             else:
                 info("DB-Net: downloading %s from the authors' Google Drive link"
-                     % DBNET_WEIGHTS.name)
+                     % weights.name)
                 note('  https://drive.google.com/file/d/%s' % fetch_dbnet.DBNET_DRIVE_ID)
-                fetch_dbnet.ensure(DBNET_WEIGHTS, progress=self._dbnet_progress())
+                fetch_dbnet.ensure(weights, progress=self._dbnet_progress())
                 info('DB-Net: saved %s (%s, sha256 verified)' % (
-                    rel(DBNET_WEIGHTS), human_bytes(DBNET_WEIGHTS.stat().st_size)))
+                    rel(weights), human_bytes(weights.stat().st_size)))
         except Exception as exc:  # noqa: BLE001 - this phase never fails the launch
             self.warn('DB-Net weights: %s' % (exc if isinstance(exc, (fetch_dbnet.FetchError, OSError))
                                               else '%s: %s' % (type(exc).__name__, exc)))
             note('  Re-run the launcher to retry, or download the file from the link '
                  'above and save it as %s (it is checked against a pinned sha256).'
-                 % rel(DBNET_WEIGHTS))
+                 % rel(weights))
         line = self._report_smoke_detector()
         step.done('DB-Net confirmed (video)' if line == SMOKE_STATUS_READY
                   else 'shipped smoke path (fallback)')
+
+    def ml_assets_env(self):
+        """``{'ASG_ML_ASSETS': ...}`` when it is set only in backend/.env, else ``{}``.
+
+        The server reads backend/.env (``load_dotenv``, which never overrides the
+        process environment); the launcher and its mlcore status child do not, so
+        the value is passed on explicitly to keep all three looking in one place.
+        """
+        if os.environ.get('ASG_ML_ASSETS'):
+            return {}
+        value = dev_db.read_env_value(ENV_FILE, 'ASG_ML_ASSETS')
+        return {'ASG_ML_ASSETS': value} if value else {}
+
+    def dbnet_weights(self):
+        """Where the server will look for the DB-Net checkpoint."""
+        value = self.ml_assets_env().get('ASG_ML_ASSETS')
+        if not value:
+            return DBNET_WEIGHTS
+        root = Path(value)
+        if not root.is_absolute():
+            root = BACKEND_DIR / root       # the server runs with backend/ as its cwd
+        return root / 'dbnet' / DBNET_WEIGHTS.name
 
     def _dbnet_progress(self):
         try:
@@ -1730,7 +1753,7 @@ class Launcher:
         and the configuration (``ASG_SMOKE_SOURCE``).  Informational only.
         """
         env = self.base_env({'PYTHONPATH': str(BACKEND_DIR),
-                             'ASG_WORKER_BOOTSTRAP': 'False'})
+                             'ASG_WORKER_BOOTSTRAP': 'False', **self.ml_assets_env()})
         try:
             _, output = self.run(
                 self.python_cmd('-m', SMOKE_STATUS_MODULE), cwd=BACKEND_DIR,

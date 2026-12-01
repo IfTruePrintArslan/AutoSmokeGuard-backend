@@ -251,7 +251,9 @@ class CVerSource:
         if not todo:
             return {}
         crops = [working[b[1]:b[3], b[0]:b[2]] for _o, b, _m in todo]
-        segmented = self.segmenter.segment_many(crops)
+        # No classical fallback here: a SmokeUNet failure raises into the pipeline,
+        # which switches the run to the shipped path and records why.
+        segmented = self.segmenter.segment_many(crops, fallback=False)
         best: dict[int, tuple] = {}
         for (owner, box, inside), crop, (prob, _conf) in zip(todo, crops, segmented):
             p = np.asarray(prob, np.float32)
