@@ -4,3 +4,5 @@
 # Windows runners) the YAML would otherwise arrive with CRLF line endings, fail
 # its checksum, and plate reading would report itself unavailable.
 ml_assets/anpr/** -text
+
+mlcore/training/finetune_splits.json linguist-generated=true -diff

@@ -7,4 +7,7 @@ imports them.
 
 from __future__ import annotations
 
-__all__ = ["synth_dataset", "train_unet", "evaluate", "plates_eval"]
+__all__ = [
+    "synth_dataset", "train_unet", "evaluate", "plates_eval", "finetune_data",
+    "finetune_unet", "eval_stats", "eval_clips", "eval_placebo", "eval_povsseg",
+]
