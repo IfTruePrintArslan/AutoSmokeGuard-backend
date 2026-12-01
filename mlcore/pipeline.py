@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 
 from .annotate import draw, save_frame
-from .config import MLConfig, device_string
+from .config import DBNET_SHA256, SMOKE_SOURCE_CVER, MLConfig, device_string
 from .detector import VehicleDetector
 from .intensity import (
     REFERENCE_FRAME_AREA,
@@ -413,12 +413,20 @@ def _frame_interest(vehicles: Sequence[Mapping[str, Any]]) -> tuple[int, int, in
 
 
 class _FrameAnalyzer:
-    """Holds the per-run models and turns one frame into vehicle records."""
+    """Holds the per-run models and turns one frame into vehicle records.
+
+    Smoke evidence comes from the shipped exhaust-ROI SmokeUNet path below,
+    unless :func:`_use_dbnet` has switched the analyzer to
+    :class:`mlcore.smoke_cver.CVerSource` (videos with verified DB-Net weights;
+    see :func:`_smoke_gate`).
+    """
 
     def __init__(self, config: MLConfig) -> None:
         self.config = config
         self.detector = VehicleDetector(config)
         self.segmenter = SmokeSegmenter(config)
+        #: Set by :func:`_use_dbnet`; ``None`` keeps the shipped path.
+        self.cver: Any = None
 
     def process(self, frame_bgr: np.ndarray) -> tuple[list[dict[str, Any]], np.ndarray]:
         """Detect vehicles in *frame_bgr* and segment smoke under each one.
@@ -430,6 +438,16 @@ class _FrameAnalyzer:
         """
         working = enhance(frame_bgr) if self.config.enhance else frame_bgr
         detections = self.detector.detect(working)
+
+        if getattr(self, "cver", None) is not None:
+            # Video smoke source: DB-Net regions confirmed by SmokeUNet (mlcore.smoke_cver).
+            smoke = self.cver.analyze(frame_bgr, working, detections, smoke_blob_floor(working.shape))
+            records: list[dict[str, Any]] = []
+            for i, detection in enumerate(detections):
+                record = dict(detection)
+                record["smoke"] = smoke.get(i)
+                records.append(record)
+            return records, working
 
         # Crop every exhaust ROI first, then segment them in one batched
         # forward pass -- see SmokeSegmenter.segment_many.
@@ -546,7 +564,10 @@ def analyze_media(
             kind = "video"
 
     _emit(progress_cb, 5, "loading")
+    smoke_gate = _smoke_gate(cfg, kind)
     analyzer = _FrameAnalyzer(cfg)
+    if smoke_gate.ready:
+        _use_dbnet(analyzer, cfg, smoke_gate)
 
     media_meta: dict[str, Any] = {"kind": kind, "filename": source.name, "size_bytes": source.stat().st_size}
     frames: Iterable[tuple[int, float, np.ndarray]]
@@ -788,6 +809,8 @@ def analyze_media(
         # See _read_plates for the shapes.
         "identified_vehicles": identified_vehicles,
         "plate_run": plate_run,
+        # Which smoke detector produced the evidence, and why (see _smoke_gate).
+        "smoke_source": smoke_gate.as_result(),
     }
     _emit(progress_cb, 100, "done")
     logger.info(
@@ -963,6 +986,81 @@ def _plate_gate(cfg: MLConfig) -> _PlateGate:
         logger.info("Plate reading unavailable: %s", runtime.reason)
         return _PlateGate("unavailable", runtime.reason, time.perf_counter() - started)
     return _PlateGate("ready", "", time.perf_counter() - started)
+
+
+# --------------------------------------------------------------------------- #
+# Smoke source: DB-Net-confirmed for videos, shipped path otherwise
+#
+# Videos use DB-Net smoke regions confirmed by the SmokeUNet (mlcore.smoke_cver;
+# the evaluation behind it is cited on MLConfig.smoke_source).  A single still
+# image always uses the shipped exhaust-ROI SmokeUNet path: the new path's
+# evidence is multi-frame confirmation and it has no validation on stills.  When
+# the DB-Net weights are missing or fail their sha256 pin, every media uses the
+# shipped path and ``result["smoke_source"]`` says why -- like ``plate_run``.
+# --------------------------------------------------------------------------- #
+SMOKE_STATUS_DBNET = "dbnet_confirmed"
+SMOKE_STATUS_STILL = "still_image"
+SMOKE_STATUS_OFF = "off"
+SMOKE_STATUS_FALLBACK = "fallback"
+SMOKE_REASON_STILL = ("single still image: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame "
+                      "evidence and has no validation on stills)")
+SMOKE_REASON_OFF = "smoke_source is 'unet': SmokeUNet exhaust-ROI path for all media"
+
+
+@dataclass(frozen=True)
+class _SmokeGate:
+    """Which smoke source a run uses, decided once before the scan."""
+
+    status: str
+    reason: str
+    stride: int = 0
+    device: str = ""
+    grid_fn: Callable[[np.ndarray], np.ndarray] | None = None
+
+    @property
+    def ready(self) -> bool:
+        return self.grid_fn is not None
+
+    def as_result(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "detector": "dbnet+smokeunet" if self.ready else "smokeunet_exhaust_roi",
+            "reason": self.reason,
+            "dbnet_stride": self.stride if self.ready else None,
+        }
+
+
+def _smoke_gate(cfg: MLConfig, kind: str) -> _SmokeGate:
+    """Decide the smoke source for one media; loads DB-Net once per process.  Never raises."""
+    if cfg.smoke_source != SMOKE_SOURCE_CVER:
+        return _SmokeGate(SMOKE_STATUS_OFF, SMOKE_REASON_OFF)
+    if kind == "image":
+        return _SmokeGate(SMOKE_STATUS_STILL, SMOKE_REASON_STILL)
+    try:
+        from .dbnet import load_dbnet, predict_grid  # noqa: PLC0415
+        from .smoke_cver import resolve_stride  # noqa: PLC0415
+
+        device = cfg.torch_device()
+        net, reason = load_dbnet(cfg.dbnet_weights, DBNET_SHA256, device)
+    except Exception as exc:  # noqa: BLE001 - the shipped path must still run
+        logger.warning("DB-Net check failed; using the shipped smoke path.", exc_info=True)
+        return _SmokeGate(SMOKE_STATUS_FALLBACK, f"DB-Net check failed ({type(exc).__name__})")
+    if net is None:
+        logger.info("DB-Net unavailable, shipped smoke path: %s", reason)
+        return _SmokeGate(SMOKE_STATUS_FALLBACK, reason)
+
+    def grid_fn(raw: np.ndarray) -> np.ndarray:
+        return predict_grid(net, raw, device)
+
+    return _SmokeGate(SMOKE_STATUS_DBNET, "", resolve_stride(cfg.dbnet_stride, device), device_string(device),
+                      grid_fn)
+
+
+def _use_dbnet(analyzer: Any, cfg: MLConfig, gate: _SmokeGate) -> None:
+    """Switch one run's frame analyzer to DB-Net regions confirmed by its SmokeUNet."""
+    from .smoke_cver import CVerSource  # noqa: PLC0415
+
+    analyzer.cver = CVerSource(cfg, getattr(analyzer, "segmenter", None), gate.grid_fn, gate.stride)
 
 
 def _read_plates(
@@ -1257,12 +1355,14 @@ def warmup(config: MLConfig | None = None) -> dict[str, Any]:
     segmenter = SmokeSegmenter(cfg)
     detector_ready = detector.warmup()
     segmenter_ready = segmenter.warmup()
+    smoke_gate = _smoke_gate(cfg, "video")  # loads and warms DB-Net when it is usable
 
     info = {
         "device": device_string(cfg.torch_device()),
         "detector_ready": bool(detector_ready),
         "segmenter_ready": bool(segmenter_ready),
         "segmenter_mode": segmenter.mode,
+        "smoke_source": smoke_gate.as_result(),
         "elapsed_seconds": round(time.time() - started, 3),
     }
     logger.info("Warmup complete: %s", info)

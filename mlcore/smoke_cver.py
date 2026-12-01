@@ -1,0 +1,288 @@
+"""Video smoke source: DB-Net smoke regions, assigned to vehicles, confirmed by SmokeUNet.
+
+Why
+---
+The shipped path segments a fixed exhaust ROI under every vehicle with the
+SmokeUNet.  On real footage most of its smoky catches rested on ground shadow,
+dirt or bodywork rather than the plume, and plumes rising from vertical stacks
+above the cab were never inside the ROI.  DB-Net (:mod:`mlcore.dbnet`) finds
+smoke anywhere in the frame; the SmokeUNet then has to agree on the same region.
+The two models' errors rarely coincide, which is where most of the false-alarm
+reduction comes from.  Numbers and limits: backend README, "Video smoke: DB-Net
+regions confirmed by SmokeUNet"; the configuration and its provenance are in
+:class:`mlcore.config.MLConfig` (``cver_*``, ``dbnet_*``).
+
+Scope: **videos only.**  A single still image keeps the shipped exhaust-ROI
+SmokeUNet path, because this path's evidence is multi-frame confirmation and it
+has no validation on stills (``analyze_media`` decides; see
+``mlcore.pipeline._smoke_gate``).
+
+Per frame
+---------
+1. DB-Net gives P(smoke) per 16x16 block of the raw frame.  Regions are the
+   8-connected components of blocks with P >= ``cver_block_threshold`` and at
+   least ``cver_min_blocks`` blocks, mapped to frame pixels.
+2. Each region goes to at most one vehicle (:func:`assign_regions`):
+   a. **overlap wins** -- the vehicle (any vehicle) whose box overlaps the region
+      most;
+   b. otherwise the nearest *candidate* -- a vehicle whose box centre lies above
+      the region's centroid -- measured from the box's bottom edge to the
+      region's top edge, if nearer than ``cver_match_distance_px`` (at 960x540,
+      scaled by sqrt(frame area));
+   c. otherwise a region whose lowest point lies at most ``cver_above_rise`` box
+      heights above a box (and no more than half a box height below its top),
+      horizontally overlapping the box widened by ``cver_above_side`` of its
+      width each side, goes to the vertically nearest such box (a stack plume
+      that has risen clear of the cab).
+3. The SmokeUNet runs on the region's bounding box (+10 % each side) cut from the
+   enhanced working frame; the region is **confirmed** when at least
+   ``cver_confirm_min_pixels`` of its own pixels have probability >=
+   ``cver_confirm_min_prob``.
+4. A vehicle with a confirmed region gets a smoke record in the product's usual
+   shape (below) and then goes through the unchanged persistence rule.
+
+Stride (``dbnet_stride``): on a GPU DB-Net runs on every sampled frame; on CPU on
+every other one, and a vehicle on a skipped frame inherits the previous frame's
+confirmed region when its box overlaps a confirmed vehicle's box with IoU >=
+``cver_carry_iou`` (same measurements; the region's box moves with the vehicle's
+box so the overlay is drawn where the vehicle now is; ``"carried": True``).
+
+Smoke record: ``roi`` is the region's crop box, ``mask`` the SmokeUNet
+probability inside the region (zero outside it), so the annotation overlay and
+the saved mask PNG show exactly the confirmed evidence; ``features``, ``density``,
+``intensity`` and ``severity`` come from the same functions as the shipped path
+(:mod:`mlcore.intensity`), measured on that mask and crop.  With several
+confirmed regions on one vehicle, the one with the most confirming pixels is
+reported.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+from typing import Any, Callable, Mapping, Sequence
+
+import cv2
+import numpy as np
+import torch
+
+from .dbnet import REF_H, REF_W
+from .intensity import classify_severity, extract_features, severity_score, smoke_density
+
+Box = tuple[float, float, float, float]
+GridFn = Callable[[np.ndarray], np.ndarray]
+
+
+def resolve_stride(setting: str, device: torch.device | str) -> int:
+    """DB-Net stride for a device: ``"auto"`` -> 1 on cuda/mps, 2 on cpu; ``"1"``/``"2"`` force."""
+    if str(setting) in {"1", "2"}:
+        return int(setting)
+    kind = (device.type if isinstance(device, torch.device) else str(device)).split(":")[0]
+    return 1 if kind in {"cuda", "mps"} else 2
+
+
+def block_regions(grid: np.ndarray, threshold: float, min_blocks: int, h: int, w: int) -> list[dict[str, Any]]:
+    """8-connected smoke regions of a block grid, in pixels of an ``h x w`` frame."""
+    mask = (np.asarray(grid, np.float32) >= threshold).astype(np.uint8)
+    if not mask.any():
+        return []
+    count, labels = cv2.connectedComponents(mask, connectivity=8)
+    sx, sy = w / float(grid.shape[1]), h / float(grid.shape[0])  # frame px per input block
+    out = []
+    for c in range(1, count):
+        ys, xs = np.nonzero(labels == c)
+        if len(xs) < min_blocks:
+            continue
+        x0, x1 = xs * sx, np.minimum((xs + 1) * sx, w)
+        y0, y1 = ys * sy, np.minimum((ys + 1) * sy, h)
+        tops: dict[int, int] = {}
+        for x, y in zip(xs, ys):
+            tops[int(x)] = min(tops.get(int(x), 1 << 30), int(y))
+        out.append({
+            "x0": x0, "x1": x1, "y0": y0, "y1": y1, "cy": float(((y0 + y1) / 2.0).mean()),
+            "tops": np.array([(cx * sx, min((cx + 1) * sx, w), cy * sy) for cx, cy in tops.items()], np.float32),
+        })
+    return out
+
+
+def _overlap(region: Mapping[str, Any], box: Box) -> float:
+    bx0, by0, bx1, by1 = box
+    ix = np.clip(np.minimum(region["x1"], bx1) - np.maximum(region["x0"], bx0), 0, None)
+    iy = np.clip(np.minimum(region["y1"], by1) - np.maximum(region["y0"], by0), 0, None)
+    return float((ix * iy).sum())
+
+
+def _edge_distance(region: Mapping[str, Any], box: Box) -> float:
+    """Distance from the box's bottom edge segment to the region's top edge."""
+    x0, _y0, x1, y1 = box
+    t = region["tops"]
+    dx = np.maximum(0.0, np.maximum(t[:, 0] - x1, x0 - t[:, 1]))
+    return float(np.sqrt(dx ** 2 + (t[:, 2] - y1) ** 2).min())
+
+
+def assign_regions(regions: Sequence[Mapping[str, Any]], boxes: Sequence[Box], dist_px: float,
+                   above_rise: float, above_side: float) -> list[int]:
+    """Owner vehicle index per region (``-1``: none); rule in the module docstring."""
+    owners = []
+    for c in regions:
+        overlaps = [(k, _overlap(c, b)) for k, b in enumerate(boxes)]
+        overlaps = [(k, a) for k, a in overlaps if a > 0]
+        if overlaps:
+            owners.append(max(overlaps, key=lambda t: t[1])[0])
+            continue
+        candidates = [k for k, b in enumerate(boxes) if (b[1] + b[3]) / 2.0 < c["cy"]]
+        if dist_px > 0 and candidates:
+            k, d = min(((k, _edge_distance(c, boxes[k])) for k in candidates), key=lambda t: t[1])
+            if d < dist_px:
+                owners.append(k)
+                continue
+        cx0, cx1, bottom = float(c["x0"].min()), float(c["x1"].max()), float(c["y1"].max())
+        above = []
+        for k, (x0, y0, x1, y1) in enumerate(boxes):
+            bw, bh = x1 - x0, y1 - y0
+            if (cx1 > x0 - above_side * bw and cx0 < x1 + above_side * bw
+                    and y0 - above_rise * bh <= bottom <= y0 + 0.5 * bh):
+                above.append((k, abs(y0 - bottom)))
+        owners.append(min(above, key=lambda t: t[1])[0] if above else -1)
+    return owners
+
+
+def iou(a: Box, b: Box) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _follow(roi: Mapping[str, int], before: Box, after: Box, shape: Sequence[int]) -> dict[str, int]:
+    """*roi* moved by the vehicle box's top-left displacement, kept inside the frame."""
+    h, w = int(shape[0]), int(shape[1])
+    x = int(round(roi["x"] + after[0] - before[0]))
+    y = int(round(roi["y"] + after[1] - before[1]))
+    return {"x": min(max(0, x), max(0, w - roi["w"])), "y": min(max(0, y), max(0, h - roi["h"])),
+            "w": roi["w"], "h": roi["h"]}
+
+
+def _box(detection: Mapping[str, Any]) -> Box:
+    b = detection["bbox"]
+    return (float(b["x"]), float(b["y"]), float(b["x"] + b["w"]), float(b["y"] + b["h"]))
+
+
+class CVerSource:
+    """Per-media smoke analyser for videos (holds the stride / carry-over state)."""
+
+    def __init__(self, config: Any, segmenter: Any, grid_fn: GridFn, stride: int) -> None:
+        self.config = config
+        self.segmenter = segmenter
+        self.grid_fn = grid_fn
+        self.stride = max(1, int(stride))
+        self._seen = 0
+        self._previous: list[tuple[Box, dict[str, Any]]] = []
+
+    def analyze(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
+                blob_floor: float) -> dict[int, dict[str, Any]]:
+        """``{detection index: smoke record}`` for this frame's confirmed vehicles."""
+        index, self._seen = self._seen, self._seen + 1
+        boxes = [_box(d) for d in detections]
+        if self.stride > 1 and index % self.stride:
+            carried: dict[int, dict[str, Any]] = {}
+            for k, b in enumerate(boxes):
+                for prev_box, record in self._previous:
+                    if iou(b, prev_box) >= self.config.cver_carry_iou:
+                        # Same evidence and measurements; only the region's position
+                        # follows the vehicle so the overlay lands on this frame.
+                        carried[k] = {**record, "roi": _follow(record["roi"], prev_box, b, working.shape),
+                                      "carried": True}
+                        break
+            return carried
+        out = self._confirm(raw, working, detections, boxes, blob_floor)
+        self._previous = [(boxes[k], rec) for k, rec in out.items()]
+        return out
+
+    def _confirm(self, raw, working, detections, boxes, blob_floor) -> dict[int, dict[str, Any]]:
+        del blob_floor  # the confirmation counts pixels; the persistence rule does the rest
+        if not detections:
+            return {}
+        cfg = self.config
+        h, w = working.shape[:2]
+        regions = block_regions(self.grid_fn(raw), cfg.cver_block_threshold, cfg.cver_min_blocks, h, w)
+        if not regions:
+            return {}
+        scale = math.sqrt(h * w / float(REF_W * REF_H))
+        owners = assign_regions(regions, boxes, cfg.cver_match_distance_px * scale, cfg.cver_above_rise,
+                                cfg.cver_above_side)
+        todo = []
+        for region, owner in zip(regions, owners):
+            if owner < 0:
+                continue
+            m = np.zeros((h, w), np.uint8)
+            for x0, x1, y0, y1 in zip(region["x0"], region["x1"], region["y0"], region["y1"]):
+                m[int(y0):int(np.ceil(y1)), int(x0):int(np.ceil(x1))] = 1
+            ys, xs = np.nonzero(m)
+            bx0, by0, bx1, by1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+            px, py = int(0.1 * (bx1 - bx0)), int(0.1 * (by1 - by0))
+            box = (max(0, bx0 - px), max(0, by0 - py), min(w, bx1 + px), min(h, by1 + py))
+            todo.append((owner, box, m[box[1]:box[3], box[0]:box[2]].astype(bool)))
+        if not todo:
+            return {}
+        crops = [working[b[1]:b[3], b[0]:b[2]] for _o, b, _m in todo]
+        segmented = self.segmenter.segment_many(crops)
+        best: dict[int, tuple] = {}
+        for (owner, box, inside), crop, (prob, _conf) in zip(todo, crops, segmented):
+            p = np.asarray(prob, np.float32)
+            if p.shape != inside.shape:
+                p = cv2.resize(p, (inside.shape[1], inside.shape[0]), interpolation=cv2.INTER_LINEAR)
+            values = p[inside]
+            confirming = int((values >= cfg.cver_confirm_min_prob).sum())
+            if confirming < cfg.cver_confirm_min_pixels:
+                continue
+            if owner not in best or confirming > best[owner][0]:
+                best[owner] = (confirming, box, np.where(inside, p, 0.0).astype(np.float32), crop,
+                               float(values.max()))
+        out = {}
+        for owner, (_n, box, mask, crop, peak) in best.items():
+            features = extract_features(mask, crop, binarise_at=cfg.mask_threshold)
+            intensity = severity_score(features, detections[owner].get("confidence", 0.0), working.shape)
+            out[owner] = {
+                "mask": mask,
+                "roi": {"x": box[0], "y": box[1], "w": box[2] - box[0], "h": box[3] - box[1]},
+                "intensity": intensity,
+                "severity": classify_severity(intensity, cfg.severity_low_max, cfg.severity_moderate_max),
+                "density": smoke_density(features),
+                "confidence": round(peak, 6),
+                "area_ratio": features["area_ratio"],
+                "opacity": features["mean_opacity"],
+                "features": features,
+                "source": "dbnet_confirmed",
+            }
+        return out
+
+
+#: First line printed by ``python -m mlcore.smoke_cver`` when the video path is usable.
+STATUS_READY = "smoke detector: DB-Net confirmed (video)"
+STATUS_PREFIX = "smoke detector:"
+STILLS_NOTE = ("stills: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame evidence "
+               "and has no validation on still images)")
+
+
+def status_lines(config: Any | None = None) -> list[str]:
+    """What the launcher prints: which smoke detector videos and stills will use.
+
+    The first line is exactly :data:`STATUS_READY` when DB-Net loaded and verified,
+    otherwise ``"smoke detector: SmokeUNet exhaust ROI (fallback: <reason>)"``.
+    """
+    from .config import MLConfig  # noqa: PLC0415
+    from .pipeline import _smoke_gate  # noqa: PLC0415
+
+    gate = _smoke_gate((config or MLConfig()).validate(), "video")
+    if gate.ready:
+        every = ("every sampled frame" if gate.stride == 1 else
+                 "every other sampled frame, regions carried over in between")
+        return [STATUS_READY, f"DB-Net on {gate.device}: {every}", STILLS_NOTE]
+    return [f"{STATUS_PREFIX} SmokeUNet exhaust ROI (fallback: {gate.reason})"]
+
+
+if __name__ == "__main__":  # python -m mlcore.smoke_cver  -> the launcher's status lines
+    print("\n".join(status_lines()))
+    sys.exit(0)

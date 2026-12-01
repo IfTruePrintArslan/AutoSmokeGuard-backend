@@ -96,3 +96,10 @@ ml_assets/*candidate*.pt
 !ml_assets/anpr/cct_s_v2_global.onnx
 !ml_assets/anpr/cct_s_v2_global_plate_config.yaml
 !ml_assets/anpr/SOURCE.md
+
+# DB-Net smoke detector checkpoint (video smoke path): NOT tracked and never to
+# be committed -- the authors publish it without a licence, so every install
+# downloads it from their link (tools/fetch_dbnet.py, sha256-pinned in
+# mlcore/config.py).  Provenance in ml_assets/dbnet/SOURCE.md.
+ml_assets/dbnet/*
+!ml_assets/dbnet/SOURCE.md

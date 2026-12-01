@@ -482,6 +482,8 @@ def build_ml_config(snapshot):
     kwargs = {
         'yolo_weights': yolo_weights,
         'segmenter_weights': str(settings.ASG['SEGMENTER_WEIGHTS']),
+        'dbnet_weights': (str(settings.ASG['DBNET_WEIGHTS'])
+                          if settings.ASG.get('DBNET_WEIGHTS') else None),
         'conf_threshold': snapshot.get('confidence_threshold', 0.35),
         'mask_threshold': snapshot.get('smoke_mask_threshold', 0.5),
         'frame_sample_rate': snapshot.get('frame_sample_rate', 5),

@@ -17,6 +17,9 @@ Responsibilities, in order:
   3. Frontend deps    ``npm ci`` / ``npm install`` in ``frontend/``
   4. ML assets        fetch YOLO weights, train the smoke U-Net on first run,
                      report whether number-plate reading is available
+  4b. DB-Net          fetch the video smoke detector's checkpoint from its
+                     authors (sha256-pinned) and report which smoke detector
+                     the analysis will use; never fails the launch
   5. Database         find/provision/start PostgreSQL (``tools/dev_db.py``),
                      ``manage.py migrate``, a one-time import of an old
                      ``db.sqlite3``, then ``tools/seed.py``
@@ -61,6 +64,12 @@ try:
     from tools import dev_db
 except ImportError:                                   # pragma: no cover
     import dev_db
+# The DB-Net checkpoint downloader (standard library only as well); the Docker
+# build runs the same file as a script.
+try:
+    from tools import fetch_dbnet
+except ImportError:                                   # pragma: no cover
+    import fetch_dbnet
 
 # ---------------------------------------------------------------------------
 # Locations.  dev_runner.py lives at <repo>/backend/tools/dev_runner.py, so the
@@ -132,6 +141,14 @@ TRAIN_MODULE = 'mlcore.training.train_unet'
 # the sha256 pins in mlcore/config.py); this module prints one status line.
 PLATE_STATUS_MODULE = 'mlcore.plates.runtime'
 PLATE_STATUS_PREFIX = 'plate reading:'
+# Video smoke detector: DB-Net regions confirmed by the SmokeUNet.  Its
+# checkpoint is not committed (no upstream licence) -- tools/fetch_dbnet.py
+# downloads it from the authors' Google Drive link and checks its sha256.  The
+# backend reports which detector the pipeline will actually use.
+DBNET_WEIGHTS = ML_ASSETS_DIR / 'dbnet' / 'Coarse2fine.pth'
+SMOKE_STATUS_MODULE = 'mlcore.smoke_cver'
+SMOKE_STATUS_PREFIX = 'smoke detector:'
+SMOKE_STATUS_READY = 'smoke detector: DB-Net confirmed (video)'
 
 # Fallback demo credentials.  tools/seed.py may drop a
 # tools/seed_credentials.json ({"demo": {...}, "admin": {...}}) to override
@@ -1266,6 +1283,8 @@ class Launcher:
         if self.wants_backend:
             plan.append(('ML assets — detector weights + smoke model',
                          self.phase_ml_assets))
+            plan.append(('ML assets — DB-Net video smoke detector',
+                         self.phase_dbnet))
             plan.append(('Database — PostgreSQL, migrate and seed',
                          self.phase_database))
             plan.append(('Sample media', self.phase_sample_media))
@@ -1649,6 +1668,87 @@ class Launcher:
             line = PLATE_STATUS_PREFIX + ' unavailable (the status check failed)'
         if line == PLATE_STATUS_PREFIX + ' available':
             info(line)
+        else:
+            self.warn(line)
+        return line
+
+    # ------------------------------------------------------------------
+    # Phase 4b — DB-Net (video smoke detector)
+    # ------------------------------------------------------------------
+    def phase_dbnet(self, step):
+        """Fetch the DB-Net checkpoint if needed, then say which smoke detector runs.
+
+        Never fails the launch: without a verified checkpoint the pipeline uses
+        the shipped SmokeUNet exhaust-ROI path for every media and records why.
+        """
+        if self.args.skip_ml:
+            step.skip('--skip-ml')
+            return
+        try:
+            if fetch_dbnet.verified(DBNET_WEIGHTS):
+                info('DB-Net: %s already present (sha256 verified)' % DBNET_WEIGHTS.name)
+            else:
+                info("DB-Net: downloading %s from the authors' Google Drive link"
+                     % DBNET_WEIGHTS.name)
+                note('  https://drive.google.com/file/d/%s' % fetch_dbnet.DBNET_DRIVE_ID)
+                fetch_dbnet.ensure(DBNET_WEIGHTS, progress=self._dbnet_progress())
+                info('DB-Net: saved %s (%s, sha256 verified)' % (
+                    rel(DBNET_WEIGHTS), human_bytes(DBNET_WEIGHTS.stat().st_size)))
+        except (fetch_dbnet.FetchError, OSError) as exc:
+            self.warn('DB-Net weights: %s' % exc)
+            note('  Re-run the launcher to retry, or download the file from the link '
+                 'above and save it as %s (it is checked against a pinned sha256).'
+                 % rel(DBNET_WEIGHTS))
+        line = self._report_smoke_detector()
+        step.done('DB-Net confirmed (video)' if line == SMOKE_STATUS_READY
+                  else 'shipped smoke path (fallback)')
+
+    def _dbnet_progress(self):
+        try:
+            show = style.enabled and sys.stdout.isatty()
+        except (AttributeError, ValueError):
+            show = False
+        if not show:
+            return None
+        started = time.monotonic()
+        state = {'last': 0.0}
+
+        def progress(got, total):
+            now = time.monotonic()
+            final = got >= total
+            if final or now - state['last'] >= 0.15:
+                state['last'] = now
+                _render_progress(got, total, now - started, final=final)
+        return progress
+
+    def _report_smoke_detector(self):
+        """Relay ``python -m mlcore.smoke_cver``: which smoke detector videos use.
+
+        The backend answers because it holds the sha256 pin, the device choice
+        and the configuration (``ASG_SMOKE_SOURCE``).  Informational only.
+        """
+        env = self.base_env({'PYTHONPATH': str(BACKEND_DIR),
+                             'ASG_WORKER_BOOTSTRAP': 'False'})
+        try:
+            _, output = self.run(
+                self.python_cmd('-m', SMOKE_STATUS_MODULE), cwd=BACKEND_DIR,
+                env=env, what='smoke detector check', check=False, stream=False,
+                timeout=300,
+            )
+        except LauncherError:
+            output = ''
+        lines = [raw.strip() for raw in output.splitlines()]
+        status = [i for i, raw in enumerate(lines) if raw.startswith(SMOKE_STATUS_PREFIX)]
+        if not status:
+            line = SMOKE_STATUS_PREFIX + ' unknown (the status check failed)'
+            self.warn(line)
+            return line
+        line = lines[status[-1]]
+        if line == SMOKE_STATUS_READY:
+            info(line)
+            for detail in lines[status[-1] + 1:]:
+                if detail:
+                    note('  ' + detail)
         else:
             self.warn(line)
         return line
@@ -2628,6 +2728,11 @@ class Launcher:
             ('4 train', self._sim([vpy, '-m', TRAIN_MODULE])),
             ('4 plates', self._sim([vpy, '-m', PLATE_STATUS_MODULE])
                 + '   (report only, never fails)'),
+            ('4b dbnet', 'GET https://drive.usercontent.google.com/download?id=%s'
+                         % fetch_dbnet.DBNET_DRIVE_ID
+                + '   (+ confirm form; sha256-pinned; only if missing)'),
+            ('4b smoke', self._sim([vpy, '-m', SMOKE_STATUS_MODULE])
+                + '   (report only, never fails)'),
             ('5 pg probe', self._sim([vpy, DEV_DB_SCRIPT, 'provision'])
                 + '   (request as JSON on stdin)'),
             ('5 docker', self._sim([
@@ -2696,8 +2801,9 @@ def build_parser():
     parser.add_argument('--frontend-only', action='store_true',
                         help='set up and run only the Vite dev server')
     parser.add_argument('--skip-ml', action='store_true',
-                        help='skip the ML asset phase (no weight download, no '
-                             'first-run smoke-model training)')
+                        help='skip the ML asset phases (no weight download, '
+                             'DB-Net included, no first-run smoke-model '
+                             'training)')
     parser.add_argument('--api-port', type=int, metavar='N',
                         default=DEFAULT_API_PORT,
                         help='preferred Django port (default %d; the next free '

@@ -745,6 +745,10 @@ ASG = {
     'SAMPLE_MEDIA_DIR': BASE_DIR / 'sample_media',
     'YOLO_WEIGHTS': BASE_DIR / 'ml_assets' / 'yolo11n.pt',
     'SEGMENTER_WEIGHTS': BASE_DIR / 'ml_assets' / 'smoke_unet.pt',
+    # Video smoke detector (DB-Net regions confirmed by the SmokeUNet).  Not
+    # committed: downloaded by the launcher / Docker build and sha256-pinned in
+    # mlcore/config.py; missing -> the shipped smoke path (ml_assets/dbnet/SOURCE.md).
+    'DBNET_WEIGHTS': BASE_DIR / 'ml_assets' / 'dbnet' / 'Coarse2fine.pth',
     'WORKER_THREADS': int(os.environ.get('ASG_WORKER_THREADS', '2')),
     'WORKER_ENABLED': os.environ.get('ASG_WORKER_ENABLED', 'True') == 'True',
     'ALLOWED_IMAGE_FORMATS': ['jpg', 'jpeg', 'png'],

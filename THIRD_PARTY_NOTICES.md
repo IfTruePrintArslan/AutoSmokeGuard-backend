@@ -69,6 +69,31 @@ and therefore relies on AGPL-3.0 compliance.
 - **Upstream source:** <https://github.com/ankandrew/open-image-models>,
   <https://github.com/ankandrew/fast-plate-ocr>
 
+## DB-Net smoke detector weights — not redistributed (no licence)
+
+- **What it is / where it's used:** the "Coarse-to-fine" checkpoint of
+  DB-Net, a block-wise vehicle smoke detector, used by
+  `mlcore/dbnet.py` / `mlcore/smoke_cver.py` to propose smoke regions in
+  videos.
+- **Citation:** Junyao Chen and Xiaojiang Peng, "DB-Net: Detecting Vehicle
+  Smoke with Deep Block Networks", *Applied Sciences* 13(8):4941, 2023.
+- **Upstream source:** <https://github.com/Chen-Junyao/DB-Net-Vehiclesmoke>
+  (commit `19a18d7`); weights on the authors' Google Drive, linked from that
+  README.
+- **Licence:** the upstream repository has **no licence file**. The weights
+  are therefore **not committed and not redistributed** by this project: the
+  launcher, the Docker build and `tools/fetch_dbnet.py` download them from the
+  authors' link at setup and accept them only with the pinned size and
+  sha256 (`ml_assets/dbnet/SOURCE.md`; `.gitignore` keeps the file out of
+  git). Build images you intend to publish with `--build-arg FETCH_DBNET=0`.
+  Without the file the application uses its own exhaust-ROI smoke path.
+- No upstream code is used: `mlcore/dbnet.py` declares the network on
+  torchvision's ResNet-50 and loads the downloaded `state_dict` with
+  `weights_only=True`.
+- `tests/fixtures/cver/grids.npz` holds DB-Net's block probabilities on
+  this repository's own sample videos (`sample_media/`) — model outputs used
+  as test recordings, not the weights.
+
 ## Synthetic plate fixtures — `tests/fixtures/plates/` — not third-party
 
 The plate images and scenes are drawn by this project's own

@@ -69,6 +69,22 @@ PLATE_CONFIDENCE_MAX: float = 0.99
 #: Crops kept per tracked vehicle: bounds the crop bank's memory on busy video.
 PLATE_CROPS_PER_TRACK_MAX: int = 4
 
+#: DB-Net (Chen & Peng 2023) "Coarse2fine" checkpoint -- the region proposer of the
+#: video smoke path (:mod:`mlcore.smoke_cver`).  NOT committed: the upstream
+#: repository has no licence file, so the launcher / Docker build download it from
+#: the authors' Google Drive link (``tools/fetch_dbnet.py``, which repeats these
+#: pins; a test keeps the two in step).  Missing or unverified -> shipped path.
+DBNET_DIR: Path = ML_ASSETS_DIR / "dbnet"
+DBNET_WEIGHTS: Path = DBNET_DIR / "Coarse2fine.pth"
+DBNET_SHA256: str = "5b889a47246b2e29b2a22b8bf2a034e185dbc78a414cd8a01f3ead47c9c24e4c"
+DBNET_SIZE_BYTES: int = 34_397_165
+DBNET_DRIVE_ID: str = "1M7PR7yU48SeyJWkhLPFKyk23ilbAtENb"
+
+#: Smoke sources (``MLConfig.smoke_source``).
+SMOKE_SOURCE_CVER = "cver"   # videos: DB-Net regions confirmed by SmokeUNet; stills: shipped path
+SMOKE_SOURCE_UNET = "unet"   # shipped path for everything
+SMOKE_SOURCES = frozenset({SMOKE_SOURCE_CVER, SMOKE_SOURCE_UNET})
+
 SAMPLE_MEDIA_DIR: Path = BACKEND_ROOT / "sample_media"
 
 IMAGE_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"})
@@ -187,6 +203,48 @@ class MLConfig:
     plate_ocr_weights: str = str(PLATE_OCR_WEIGHTS)
     plate_ocr_config: str = str(PLATE_OCR_CONFIG)
 
+    # -- video smoke source: DB-Net regions confirmed by SmokeUNet ---------- #
+    # Selected and measured on the real-footage evaluation protocol
+    # (``mlcore.training.protocol``: 112 tuning items in 5 scene folds, a frozen
+    # 17-item final test).  Every value below was chosen leave-one-scene-out on
+    # the tuning pool with a rule fixed in advance (one clean false alarm counts
+    # as much as one missed plume); evidence reviewed on raw/outlined crops and
+    # re-checked blind.  Tuning pool, smoky clips caught with the alarm evidence
+    # on the plume: 29/64 vs 19/64 for the exhaust-ROI SmokeUNet path; clean false
+    # alarms 3/44 vs 8/44.  Final test (scored once): catches tied 1/3 vs 1/3,
+    # clean false alarms 3/14 vs 4/14.  Backend README, "Video smoke: DB-Net
+    # regions confirmed by SmokeUNet".  Single still images always use the
+    # shipped path: the evidence here is multi-frame confirmation, and it has no
+    # validation on stills.
+    #: ``"cver"`` (videos use DB-Net + SmokeUNet confirmation) or ``"unet"``
+    #: (shipped path for everything).  ``ASG_SMOKE_SOURCE`` overrides.
+    smoke_source: str = SMOKE_SOURCE_CVER
+    #: DB-Net checkpoint (sha256-pinned, see ``DBNET_SHA256``).  ``ASG_DBNET_WEIGHTS`` overrides.
+    dbnet_weights: str = str(DBNET_WEIGHTS)
+    #: Run DB-Net on every ``N``-th sampled frame.  ``"auto"``: every frame on a
+    #: GPU (mps/cuda), every other frame on CPU, where the skipped frame carries
+    #: the previous frame's confirmed regions over (IoU >= ``cver_carry_iou``) --
+    #: keeps CPU video >= 5 processed frames/s.  ``ASG_DBNET_STRIDE`` overrides.
+    dbnet_stride: str = "auto"
+    #: DB-Net block probability at or above which a 16x16 block is smoke.
+    cver_block_threshold: float = 0.4
+    #: Smallest 8-connected smoke region considered, in blocks.
+    cver_min_blocks: int = 2
+    #: Region-to-vehicle distance limit, px at 960x540 (scaled by sqrt(frame area)).
+    cver_match_distance_px: float = 150.0
+    #: A region within this many box heights above a box, overlapping it
+    #: horizontally (box widened by ``cver_above_side`` x width each side), goes
+    #: to that vehicle -- a stack plume rising clear of the cab.
+    cver_above_rise: float = 1.0
+    cver_above_side: float = 0.25
+    #: SmokeUNet confirmation: pixels inside the region with probability >=
+    #: ``cver_confirm_min_prob`` (at least ``cver_confirm_min_pixels``).  Stricter
+    #: settings were in the grid and cost recall without removing false alarms.
+    cver_confirm_min_pixels: int = 1
+    cver_confirm_min_prob: float = 0.5
+    #: IoU for carrying a confirmed region onto a skipped frame (stride 2).
+    cver_carry_iou: float = 0.3
+
     # -- construction ------------------------------------------------------ #
 
     @classmethod
@@ -243,6 +301,25 @@ class MLConfig:
         self.plate_det_conf = float(min(max(self.plate_det_conf, 0.01), 0.99))
         self.plate_crops_per_track = min(max(1, int(self.plate_crops_per_track)),
                                          PLATE_CROPS_PER_TRACK_MAX)
+        env_source = os.environ.get("ASG_SMOKE_SOURCE", "").strip().lower()
+        if env_source in SMOKE_SOURCES:
+            self.smoke_source = env_source
+        self.smoke_source = str(self.smoke_source or "").strip().lower()
+        if self.smoke_source not in SMOKE_SOURCES:
+            logger.warning("Unknown smoke_source %r; using %r.", self.smoke_source, SMOKE_SOURCE_CVER)
+            self.smoke_source = SMOKE_SOURCE_CVER
+        self.dbnet_weights = os.environ.get("ASG_DBNET_WEIGHTS", "").strip() or str(self.dbnet_weights)
+        self.dbnet_stride = (os.environ.get("ASG_DBNET_STRIDE", "").strip() or str(self.dbnet_stride)).lower()
+        if self.dbnet_stride not in {"auto", "1", "2"}:
+            self.dbnet_stride = "auto"
+        self.cver_block_threshold = float(min(max(self.cver_block_threshold, 0.01), 0.99))
+        self.cver_min_blocks = max(1, int(self.cver_min_blocks))
+        self.cver_match_distance_px = max(0.0, float(self.cver_match_distance_px))
+        self.cver_above_rise = max(0.0, float(self.cver_above_rise))
+        self.cver_above_side = max(0.0, float(self.cver_above_side))
+        self.cver_confirm_min_pixels = max(1, int(self.cver_confirm_min_pixels))
+        self.cver_confirm_min_prob = float(min(max(self.cver_confirm_min_prob, 0.01), 0.99))
+        self.cver_carry_iou = float(min(max(self.cver_carry_iou, 0.0), 1.0))
         return self
 
 

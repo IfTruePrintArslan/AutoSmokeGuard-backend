@@ -49,6 +49,14 @@ CLEAN_SMOKE_TOLERANCE = 0.10
 MAX_IMAGE_SECONDS = 10.0
 MIN_VIDEO_FPS = 5.0
 
+#: What the smoke-source line says about still images.  Videos use DB-Net regions
+#: confirmed by the SmokeUNet (mlcore.smoke_cver) when its weights verified; a
+#: single still image always uses the shipped exhaust-ROI SmokeUNet path, because
+#: the DB-Net path's evidence is multi-frame confirmation and it has no
+#: validation on stills.
+STILLS_LINE = ("stills  : SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame evidence "
+               "and has no validation on still images)")
+
 #: ``plate_run["status"]`` values and per-vehicle plate statuses, in report order.
 PLATE_RUN_STATUSES = ("ran", "off", "unavailable", "failed")
 PLATE_STATUSES = ("read", "uncertain", "unreadable", "not_found", "skipped")
@@ -91,6 +99,7 @@ def check_sample(
     output_root: Path,
     config: MLConfig,
     enforce_smoke: bool = True,
+    expected_video_source: str | None = None,
 ) -> CheckResult:
     """Analyse one sample and assert the expected outcome.
 
@@ -102,6 +111,9 @@ def check_sample(
             ``False`` when the segmenter fell back to the classical heuristic,
             whose measured recall is far too low to gate a build on -- the
             expectations are then reported as warnings instead.
+        expected_video_source: ``smoke_source["status"]`` a video must report
+            (what warm-up announced); ``None`` skips that check.  Stills must
+            always report the shipped path.
 
     Returns:
         A :class:`CheckResult`.
@@ -153,6 +165,10 @@ def check_sample(
                     f"{CLEAN_SMOKE_TOLERANCE:.0%} tolerance ({smoke}/{vehicles} judgements)"
                 )
 
+    # -- smoke source ------------------------------------------------------ #
+    # Stills never use the DB-Net path; videos use the source warm-up announced.
+    _check_smoke_source(check, result, expected_video_source)
+
     # -- artifacts --------------------------------------------------------- #
     out_dir = output_root / path.stem
     if result["preview_path"]:
@@ -193,6 +209,32 @@ def check_sample(
             check.fail(f"processed only {fps:.2f} frames/s (NFR: >= {MIN_VIDEO_FPS:.0f} fps)")
 
     return check
+
+
+def _check_smoke_source(check: CheckResult, result: dict[str, Any], expected_video: str | None = None) -> None:
+    """Stills must report the shipped path; videos the source warm-up announced."""
+    source = result.get("smoke_source")
+    if not isinstance(source, dict) or not source.get("status"):
+        check.fail("result has no smoke_source")
+        return
+    status = source["status"]
+    if check.kind == "image" and status not in ("still_image", "off"):
+        check.fail(f"still image analysed with smoke source {status!r}; stills must use the shipped path")
+    if check.kind == "video" and expected_video and status != expected_video:
+        check.fail(f"video analysed with smoke source {status!r}, warm-up announced {expected_video!r}"
+                   f" ({source.get('reason') or 'no reason given'})")
+
+
+def smoke_source_line(source: dict[str, Any] | None) -> str:
+    """``smoke   : ...`` -- the video smoke detector the run will use, or why not."""
+    source = source or {}
+    if source.get("status") == "dbnet_confirmed":
+        stride = source.get("dbnet_stride") or 1
+        every = "every sampled frame" if stride == 1 else "every other sampled frame, regions carried over"
+        return f"smoke   : videos -- DB-Net regions confirmed by SmokeUNet (DB-Net on {every})"
+    if source.get("status") == "off":
+        return "smoke   : SmokeUNet exhaust-ROI path for all media (smoke_source = 'unet')"
+    return f"smoke   : SmokeUNet exhaust-ROI path for all media -- fallback: {source.get('reason') or 'unknown reason'}"
 
 
 def _check_plates(
@@ -361,7 +403,11 @@ def run(
             "           smoke expectations are reported as warnings, not failures.\n"
         )
 
-    checks = [check_sample(sample, root, cfg, enforce_smoke=enforce_smoke) for sample in samples]
+    source = warm.get("smoke_source") or {}
+    print(f"  {smoke_source_line(source)}\n  {STILLS_LINE}\n")
+    expected_video = source.get("status") or None
+    checks = [check_sample(sample, root, cfg, enforce_smoke=enforce_smoke, expected_video_source=expected_video)
+              for sample in samples]
 
     print(_format_table(checks))
     print()
