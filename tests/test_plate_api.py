@@ -481,3 +481,45 @@ def test_patch_body_is_required_in_openapi(api):
     plate = schema['components']['schemas']['Plate']
     assert 'PlateStatusEnum' in str(plate['properties']['status'])
     assert 'PlateSourceEnum' in str(plate['properties']['source'])
+
+
+# ---------------------------------------------------------------------------
+# Strict officer input
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bad', [
+    123, 12.5, True, ['LEA1234'], {'a': 1},
+    'ÄÖÜ12', 'LEA_1234', 'LEA/1234', 'LEA.1234', 'LEA 1234', '١٢٣٤',
+])
+def test_patch_plate_rejects_non_strings_and_foreign_characters(
+        auth_client, seeded, bad):
+    analysis, ident = seeded
+    r = _patch(auth_client, analysis, ident, bad)
+    assert r.status_code == 400, r.content
+    assert r.json()['errors']['plate_text'] == [
+        'Enter 2–10 letters and digits, e.g. LEA-1234.']
+    ident.refresh_from_db()
+    assert ident.plate_source == 'auto' and ident.plate_text == 'LEA1234'
+
+
+@pytest.mark.django_db
+def test_patch_plate_null_or_missing_is_400(auth_client, seeded):
+    analysis, ident = seeded
+    assert _patch(auth_client, analysis, ident, None).status_code == 400
+    url = (f'/api/analysis/{analysis.analysis_id}/identified-vehicles/'
+           f'{ident.id}/plate')
+    assert auth_client.patch(url, {}, format='json').status_code == 400
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('good,text', [
+    ('lea 1234', 'LEA1234'), ('LEA-1234', 'LEA1234'),
+    ('LEM 16 A 6660', 'LEMA6660'), ('  lea-1234  ', 'LEA1234'),
+])
+def test_patch_plate_accepts_ascii_letters_digits_spaces_hyphens(
+        auth_client, seeded, good, text):
+    analysis, ident = seeded
+    r = _patch(auth_client, analysis, ident, good)
+    assert r.status_code == 200, r.content
+    assert r.json()['plate']['text'] == text
