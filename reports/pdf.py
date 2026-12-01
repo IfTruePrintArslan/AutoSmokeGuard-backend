@@ -60,6 +60,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape as _xml_escape
 
 from django.conf import settings as django_settings
+from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
 from reportlab.graphics.shapes import Drawing, Rect, String
@@ -84,7 +85,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from analysis.models import public_severity
+from analysis.models import IdentifiedVehicle, SmokeRegion, public_severity
 from common.storage import analysis_artifact_dir, from_media_relative
 
 logger = logging.getLogger('asg.reports')
@@ -613,6 +614,10 @@ def _styles():
             'caption', fontName='Helvetica', fontSize=8,
             textColor=MUTED, leading=10.5,
         ),
+        'caption_warn': ParagraphStyle(
+            'caption_warn', fontName='Helvetica-Bold', fontSize=8,
+            textColor=colors.HexColor('#b45309'), leading=10.5,
+        ),
         'muted': ParagraphStyle(
             'muted', fontName='Helvetica-Oblique', fontSize=9,
             textColor=MUTED, leading=12.5,
@@ -1080,7 +1085,7 @@ def _detections_section(analysis):
         rows.append([
             str(index),
             _esc((vehicle.vehicle_type or '').title()),
-            _plate_cell(vehicle.identified_vehicle),
+            Paragraph(_plate_cell(vehicle.identified_vehicle), styles['cell']),
             str(vehicle.frame_number) if vehicle.frame_number is not None else '—',
             _fmt_seconds(vehicle.timestamp_seconds) if vehicle.timestamp_seconds is not None else '—',
             _fmt_pct(vehicle.confidence),
@@ -1160,7 +1165,7 @@ def _plate_display(text):
 def _plate_cell(identified):
     """Plate text + marker for the detections table; ``—`` when nothing usable."""
     if identified is None:
-        return '—'
+        return '\u2014'
     marker = None
     if identified.plate_source == 'officer' and identified.plate_text:
         marker = 'officer'
@@ -1169,8 +1174,8 @@ def _plate_cell(identified):
     elif identified.plate_status == 'uncertain':
         marker = 'uncertain'
     if marker is None or not identified.plate_text:
-        return '—'
-    return f'{_esc(_plate_display(identified.plate_text))} ({marker})'
+        return '\u2014'
+    return f'{_esc(_plate_display(identified.plate_text))}<br/>({marker})'
 
 
 def _plate_status_label(identified):
@@ -1202,9 +1207,9 @@ def _artifact_image(analysis, relative_path, max_width_pt, max_edge_px):
         return None
     try:
         absolute = from_media_relative(relative_path)
-        folder = os.path.normpath(os.path.abspath(
-            str(analysis_artifact_dir(analysis.analysis_id, create=False))))
-        if not str(absolute).startswith(folder + os.sep):
+        folder = os.path.realpath(
+            str(analysis_artifact_dir(analysis.analysis_id, create=False)))
+        if not os.path.realpath(str(absolute)).startswith(folder + os.sep):
             logger.warning('Plate artifact outside analysis folder for analysis %s; skipped.',
                            analysis.analysis_id)
             return None
@@ -1236,10 +1241,6 @@ def _identified_vehicles_section(analysis):
             Paragraph(_esc(line), styles['muted']),
         ])
 
-    from analysis.models import IdentifiedVehicle
-    from django.db.models import Exists, OuterRef
-    from analysis.models import SmokeRegion
-
     smoking = IdentifiedVehicle.objects.filter(analysis=analysis).filter(
         Exists(SmokeRegion.objects.filter(vehicle__identified_vehicle=OuterRef('pk')))
     ).select_related('plate_corrected_by')
@@ -1266,12 +1267,24 @@ def _identified_vehicles_section(analysis):
     for ident in smoking.order_by('track_index')[:MAX_IDENTIFIED_VEHICLES]:
         plate_img = _artifact_image(analysis, ident.plate_image_path, plate_w, 400)
         crop_img = _artifact_image(analysis, ident.crop_path, crop_w, 300)
-        text = _esc(_plate_display(ident.plate_text)) if ident.plate_text else '\u2014'
-        info = [
-            Paragraph(f'<b>{text}</b>', styles['body']),
-            Paragraph(_esc(_plate_status_label(ident)), styles['caption']),
-        ]
-        if ident.plate_confidence is not None:
+        shown = _esc(_plate_display(ident.plate_text)) if ident.plate_text else '\u2014'
+        officer = ident.plate_source == 'officer'
+        uncertain = ident.plate_status == 'uncertain' and not officer
+        if uncertain:
+            head = Paragraph(f'{shown} (unverified)', styles['body'])
+            caption_style = styles['caption_warn']
+        else:
+            head = Paragraph(f'<b>{shown}</b>', styles['body'])
+            caption_style = styles['caption']
+        info = [head, Paragraph(_esc(_plate_status_label(ident)), caption_style)]
+        if officer:
+            if ident.plate_text_auto:
+                conf = (f' ({_fmt_pct(ident.plate_confidence)})'
+                        if ident.plate_confidence is not None else '')
+                info.append(Paragraph(
+                    f'Automatic reading: {_esc(_plate_display(ident.plate_text_auto))}{conf}',
+                    styles['caption']))
+        elif ident.plate_confidence is not None:
             info.append(Paragraph(f'Confidence {_fmt_pct(ident.plate_confidence)}', styles['caption']))
         info.append(Paragraph(_esc((ident.vehicle_type or '').title()), styles['caption']))
         row = [

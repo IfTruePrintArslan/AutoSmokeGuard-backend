@@ -1478,3 +1478,42 @@ class TestPlatesInPdf:
                         plate_text='', plate_text_auto='', plate_confidence=None)
         text = _report_text(analysis)
         assert 'Unreadable' in text
+
+    def test_uncertain_plate_never_looks_like_a_read_one(self, auth_client):
+        analysis = _make_analysis(auth_client.user, plate_run_status='ran')
+        _add_identified(analysis, 0, 'LEA1234', plate_status='uncertain')
+        text = _report_text(analysis)
+        assert '(unverified)' in text
+        assert 'Uncertain' in text
+        read = _make_analysis(auth_client.user, plate_run_status='ran')
+        _add_identified(read, 0, 'LEA1234')
+        assert '(unverified)' not in _report_text(read)
+
+    def test_officer_plate_shows_auto_reading_not_confidence(self, auth_client):
+        user = auth_client.user
+        analysis = _make_analysis(user, plate_run_status='ran')
+        _add_identified(
+            analysis, 0, 'ABC567', plate_text_auto='LEA1234', plate_source='officer',
+            plate_corrected_by=user, plate_corrected_at=timezone.now())
+        text = _report_text(analysis)
+        assert 'Automatic reading: LEA-1234 (91%)' in text
+        assert 'Confidence 91%' not in text
+
+    def test_symlink_escaping_analysis_folder_is_not_embedded(self, auth_client, tmp_path):
+        analysis = _make_analysis(auth_client.user, plate_run_status='ran')
+        outside = tmp_path / 'outside.jpg'
+        Image.new('RGB', (100, 40), (1, 2, 3)).save(outside, format='JPEG')
+        link = analysis_artifact_dir(analysis.analysis_id, 'plates') / 'evil.jpg'
+        link.symlink_to(outside)
+        _add_identified(analysis, 0, 'LEA1234', plate_image_path=to_media_relative(link))
+        assert 'No plate image' in _report_text(analysis)
+
+    @pytest.mark.parametrize('status,reason,expected', [
+        ('unavailable', '', 'Plate reading was not available for this analysis.'),
+        ('failed', '', 'Plate reading failed for this analysis.'),
+        ('failed', 'Model crashed.', 'Model crashed.'),
+    ])
+    def test_plate_run_unavailable_and_failed_wording(self, auth_client, status, reason, expected):
+        analysis = _make_analysis(auth_client.user, plate_run_status=status,
+                                  plate_run_reason=reason)
+        assert expected in _report_text(analysis)
