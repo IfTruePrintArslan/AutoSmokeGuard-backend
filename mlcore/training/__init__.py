@@ -6,4 +6,7 @@ inference package never imports them.
 
 from __future__ import annotations
 
-__all__ = ["synth_dataset", "train_unet", "evaluate"]
+__all__ = [
+    "synth_dataset", "train_unet", "evaluate", "finetune_data", "finetune_unet",
+    "eval_stats", "eval_clips", "eval_placebo", "eval_povsseg",
+]
