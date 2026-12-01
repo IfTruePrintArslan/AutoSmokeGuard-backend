@@ -14,6 +14,9 @@ from __future__ import annotations
 import logging
 import os
 import time
+import traceback
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -32,6 +35,11 @@ from .intensity import (
     severity_score,
     smoke_density,
 )
+# Only the crop bank here: the plate runtime and the ONNX wrappers are
+# imported inside the functions that use them (_plate_gate, _run_plate_reader),
+# so importing this module -- and with it ``mlcore`` -- never loads
+# ``mlcore.plates.runtime``.
+from .plates.crops import CropBank, crop_quality
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .tracking import VehicleTracker, persistent_tracks
@@ -328,6 +336,39 @@ MAX_SMOKE_CROP_ARTIFACTS = 150
 #: Crop JPEGs written to ``crops/`` for clean vehicles.
 MAX_CLEAN_CROP_ARTIFACTS = 80
 
+# --------------------------------------------------------------------------- #
+# Number-plate reading
+#
+# Before the scan, the setting and the plate runtime are checked once; if
+# either says no, no crop is ever kept.  During the scan every detection with
+# a smoke response offers a crop of its vehicle, cut from the *raw* frame, to
+# a per-track CropBank (at most MLConfig.plate_crops_per_track crops per
+# vehicle, each at most crops.MAX_CROP_SIDE px on its long side).  After the
+# persistence decision, every tracked vehicle that ends up with a smoke region in the
+# result -- including one that failed the rule itself but kept its regions
+# because another vehicle passed it -- has its plate read from those crops.
+# Every other vehicle is "skipped".  Plate reading never changes or fails the
+# smoke analysis: any problem becomes plate_run {"status": "unavailable" |
+# "failed", "reason": ...} with every plate "skipped".
+#
+# It runs inside analyze_media, so the worker's _INFERENCE_LOCK (held for the
+# whole call) serialises it with every other forward pass, as it does the
+# detector and segmenter.  Progress: one PLATE_STAGE tick per vehicle read,
+# between 75 "aggregating" and 90 "writing artifacts" (76-88); each tick is a
+# cancellation point like any other.  Plate text is never logged.
+# --------------------------------------------------------------------------- #
+#: Progress stage reported while plates are read.
+PLATE_STAGE = "reading plates"
+#: Saved plate images are upscaled to at least this height, for legibility.
+PLATE_IMAGE_MIN_HEIGHT = 96
+#: ``plate_run["reason"]`` when the setting is off.
+PLATE_REASON_OFF = "plate reading is switched off"
+#: The ``plate`` mapping of every vehicle that is not read.
+_SKIPPED_PLATE: dict[str, Any] = {
+    "status": "skipped", "text": "", "year": None, "confidence": None,
+    "frames_read": 0, "box": None, "image_path": None,
+}
+
 
 def _emit(progress_cb: ProgressCallback | None, percent: int, stage: str) -> None:
     """Invoke *progress_cb* defensively -- a broken callback must not abort a run.
@@ -457,18 +498,24 @@ def analyze_media(
     Args:
         media_path: Image or video to analyse.
         output_dir: Directory for artifacts.  ``frames/``, ``masks/`` and
-            ``crops/`` subdirectories are created inside it.
+            ``crops/`` subdirectories are created inside it, and ``plates/``
+            when a plate image is written.
         config: Pipeline configuration; defaults are used when omitted.
         progress_cb: Optional ``(percent, stage)`` callback.  It is invoked at
             least at 5 ``loading``, 15 ``detecting``, 40 ``segmenting``,
-            75 ``aggregating``, 90 ``writing artifacts`` and 100 ``done``.
-            An ``Exception`` raised by the callback is logged and
+            75 ``aggregating``, 90 ``writing artifacts`` and 100 ``done``;
+            in between 75 and 90, once per vehicle whose plate is read, with
+            the stage ``reading plates`` (76-88).  Percentages never go
+            backwards.  An ``Exception`` raised by the callback is logged and
             swallowed; a ``BaseException`` propagates and ends the run,
             which is how a host cancels one.
 
     Returns:
         A JSON-serialisable result dict (see the module docstring of the
-        project spec).  All paths are relative to *output_dir*.
+        project spec).  All paths are relative to *output_dir*.  Plate
+        reading adds ``vehicles[i]["track_index"]``, ``identified_vehicles``
+        (one entry per tracked vehicle) and ``plate_run``; see
+        :func:`_read_plates`.
 
     Raises:
         MLPipelineError: The media could not be opened/decoded, or the output
@@ -546,6 +593,11 @@ def analyze_media(
     segmenting_announced = False
     budget = _ArtifactBudget()
     tracker = VehicleTracker()
+    # Plate reading is decided once, before the scan: when it is switched off
+    # or its runtime is unavailable, no crop is ever cut or kept.  Otherwise
+    # the bank collects raw crops of vehicles seen with a smoke response.
+    plate_gate = _plate_gate(cfg)
+    plate_bank = CropBank(cfg.plate_crops_per_track) if plate_gate.ready else None
 
     for frame_index, timestamp, raw_frame in frames:
         try:
@@ -557,16 +609,19 @@ def analyze_media(
         frames_processed += 1
         # Persistence evidence.  Fed before the per-vehicle bookkeeping below
         # so the tracker sees exactly the detections the frame produced, in
-        # detector order, and never sees a frame twice.
-        tracker.update(frame_index, vehicles)
+        # detector order, and never sees a frame twice.  The returned ids
+        # (one per detection, same order) become each record's track_index,
+        # which is what lets the plate result be stored once per vehicle.
+        track_ids = tracker.update(frame_index, vehicles)
 
-        for vehicle in vehicles:
+        for vehicle, track_index in zip(vehicles, track_ids, strict=True):
             record: dict[str, Any] = {
                 "vehicle_type": vehicle["vehicle_type"],
                 "bounding_box": vehicle["bbox"],
                 "confidence": vehicle["confidence"],
                 "frame_number": int(frame_index),
                 "timestamp_seconds": float(timestamp),
+                "track_index": int(track_index),
                 "crop_path": None,
                 "smoke": None,
             }
@@ -583,6 +638,9 @@ def analyze_media(
                     "mask_box": None,
                 }
                 smoke_regions.append(record["smoke"])
+                if plate_bank is not None:
+                    # The raw frame, not `working`: enhancement smears plate characters.
+                    _offer_plate_crop(plate_bank, int(track_index), raw_frame, vehicle["bbox"])
             _write_vehicle_artifacts(record, vehicle, working, out_root, len(all_vehicles), budget)
             all_vehicles.append(record)
 
@@ -638,6 +696,11 @@ def analyze_media(
         smoke_regions = []
 
     summary = aggregate(smoke_regions)
+
+    # -- number plates ------------------------------------------------------ #
+    # After the verdict, so only vehicles that keep a smoke region are read.
+    identified_vehicles, plate_run = _read_plates(all_vehicles, plate_bank, plate_gate, cfg, out_root, progress_cb)
+    del plate_bank  # release the crops before the artifact pass
 
     # -- artifacts --------------------------------------------------------- #
     _emit(progress_cb, 90, "writing artifacts")
@@ -721,6 +784,10 @@ def analyze_media(
             "discarded_regions": discarded_regions,
             "confirmed": [track.as_dict() for track in confirmed],
         },
+        # One entry per tracked vehicle, and whether/why plates were read.
+        # See _read_plates for the shapes.
+        "identified_vehicles": identified_vehicles,
+        "plate_run": plate_run,
     }
     _emit(progress_cb, 100, "done")
     logger.info(
@@ -813,6 +880,277 @@ def _discard_transient_smoke(
         for vehicle in entry[4]:
             vehicle["smoke"] = None
     return discarded
+
+
+# --------------------------------------------------------------------------- #
+# Number-plate stage (see the "Number-plate reading" block at the top)
+# --------------------------------------------------------------------------- #
+def _offer_plate_crop(bank: CropBank, track_index: int, raw_frame: np.ndarray, bbox: Mapping[str, Any]) -> None:
+    """Offer the raw crop of one smoking detection to the plate crop bank.
+
+    Best effort: a crop that cannot be cut only costs the plate reader one
+    candidate appearance, never the frame.
+    """
+    try:
+        patch = crop_region(raw_frame, bbox)
+        if patch.size:
+            bank.offer(track_index, patch, crop_quality(patch))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not keep a plate crop for track %s: %s", track_index, type(exc).__name__)
+
+
+def _rows_by_track(records: Sequence[Mapping[str, Any]]) -> dict[int, list[int]]:
+    """``{track_index: [row indices]}`` in ascending track order (= first appearance)."""
+    rows: dict[int, list[int]] = {}
+    for index, record in enumerate(records):
+        track = record.get("track_index")
+        if track is None:
+            continue
+        rows.setdefault(int(track), []).append(index)
+    return dict(sorted(rows.items()))
+
+
+def _has_smoke(record: Mapping[str, Any]) -> bool:
+    return isinstance(record.get("smoke"), Mapping)
+
+
+def _where(exc: BaseException) -> str:
+    """``file:line in function`` of the innermost frame of *exc* -- no message.
+
+    Exception messages raised while a plate is in hand could carry its text,
+    so the plate stage logs where it failed and the exception type only.
+    """
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "?"
+    last = frames[-1]
+    return f"{Path(last.filename).name}:{last.lineno} in {last.name}"
+
+
+@dataclass(frozen=True)
+class _PlateGate:
+    """Whether the plate stage can run, decided once before the scan."""
+
+    #: ``"ready"``, or the ``plate_run`` status it will report: ``"off"``,
+    #: ``"unavailable"`` or ``"failed"``.
+    status: str
+    reason: str
+    #: Time the check took; counted in ``plate_run["elapsed_s"]``.
+    seconds: float
+
+    @property
+    def ready(self) -> bool:
+        return self.status == "ready"
+
+
+def _plate_gate(cfg: MLConfig) -> _PlateGate:
+    """Check the plate setting and runtime once; never raises an ``Exception``."""
+    if not cfg.plate_enabled:
+        return _PlateGate("off", PLATE_REASON_OFF, 0.0)
+    started = time.perf_counter()
+    # Imported here, not at module level: importing mlcore must not load
+    # mlcore.plates.runtime (``python -m mlcore.plates.runtime`` would then
+    # find itself already in sys.modules and warn).
+    try:
+        from .plates.runtime import plate_runtime_status
+
+        runtime = plate_runtime_status(cfg)
+    except Exception as exc:  # noqa: BLE001 - no plate is in hand yet
+        logger.warning("Plate runtime check failed; plates skipped, smoke results unaffected.", exc_info=True)
+        return _PlateGate("failed", f"plate runtime check failed ({type(exc).__name__})",
+                          time.perf_counter() - started)
+    if not runtime.available:
+        logger.info("Plate reading unavailable: %s", runtime.reason)
+        return _PlateGate("unavailable", runtime.reason, time.perf_counter() - started)
+    return _PlateGate("ready", "", time.perf_counter() - started)
+
+
+def _read_plates(
+    records: Sequence[dict[str, Any]],
+    bank: CropBank | None,
+    gate: _PlateGate,
+    cfg: MLConfig,
+    out_root: Path,
+    progress_cb: ProgressCallback | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read the plates of the vehicles that ended up with smoke.
+
+    Returns ``(identified_vehicles, plate_run)``:
+
+    * ``identified_vehicles`` -- one entry per tracked vehicle, ascending
+      ``track_index``: ``{"track_index", "vehicle_type" (most frequent over
+      its rows), "representative" (index into ``vehicles``: the most
+      confident row with a crop, smoking rows first), "crop_path" (the
+      representative's), "plate": {"status", "text", "year", "confidence",
+      "frames_read", "box", "image_path"}}``.  ``box`` is ``[x1, y1, x2, y2]``
+      in pixels of the banked crop the plate was read from: the raw vehicle
+      crop (origin = that detection's vehicle box), downscaled only if its
+      longest side exceeded ``crops.MAX_CROP_SIDE``; ``image_path`` is
+      ``plates/p<track>.jpg``.
+      Vehicles with no smoke region, and every vehicle when the stage did not
+      run, are ``"skipped"``.
+    * ``plate_run`` -- ``{"status": "ran" | "off" | "unavailable" | "failed",
+      "reason": str ("" when it ran), "elapsed_s": float}``.
+
+    Whatever goes wrong in the plate code -- runtime check, model loading,
+    reading, a malformed reading, writing the images -- is reported as
+    ``failed`` (or a missing image), never raised, and the smoke results are
+    untouched.  A ``BaseException`` from the progress callback (a cancel)
+    propagates.
+    """
+    started = time.perf_counter()
+    tracks = _rows_by_track(records)
+    smoky = [track for track, rows in tracks.items() if any(_has_smoke(records[i]) for i in rows)]
+
+    plates: dict[int, dict[str, Any]] = {}
+    if gate.ready:
+        status, reason, plates = _run_plate_reader(smoky, bank, cfg, out_root, progress_cb)
+    else:
+        status, reason = gate.status, gate.reason
+
+    identified = [_identified_vehicle(track, rows, records, plates.get(track)) for track, rows in tracks.items()]
+    elapsed = time.perf_counter() - started + gate.seconds
+    plate_run = {"status": status, "reason": reason, "elapsed_s": round(elapsed, 3)}
+
+    counts = Counter(entry["plate"]["status"] for entry in identified)
+    logger.info(
+        "Plate stage %s in %.2fs: %d vehicle(s), %d with smoke; %s.",
+        status, elapsed, len(identified), len(smoky),
+        ", ".join(f"{name} {counts[name]}" for name in sorted(counts)) or "none",
+    )
+    return identified, plate_run
+
+
+def _run_plate_reader(
+    smoky: Sequence[int],
+    bank: CropBank | None,
+    cfg: MLConfig,
+    out_root: Path,
+    progress_cb: ProgressCallback | None,
+) -> tuple[str, str, dict[int, dict[str, Any]]]:
+    """``(status, reason, {track: plate})`` once :func:`_plate_gate` said ready."""
+    if not smoky:
+        return "ran", "", {}
+
+    # Imported lazily for the same reason as the runtime (see _plate_gate),
+    # and the ONNX wrappers are only needed when there is something to read.
+    try:
+        from .plates.reader import PlateReader
+
+        reader = PlateReader(cfg)
+    except Exception as exc:  # noqa: BLE001 - no plate is in hand yet
+        logger.warning("Plate models failed to load; plates skipped, smoke results unaffected.", exc_info=True)
+        return "failed", f"plate models failed to load ({type(exc).__name__})", {}
+
+    results: dict[int, Any] = {}
+    plates: dict[int, dict[str, Any]] = {}
+    try:
+        for position, track in enumerate(smoky):
+            # One tick per vehicle: progress for the UI and a cancellation
+            # point (a cancel is a BaseException and passes straight through).
+            _emit(progress_cb, 76 + (13 * position) // len(smoky), PLATE_STAGE)
+            crops = bank.crops(track) if bank is not None else []
+            results[track] = reader.read_vehicle(crops)
+            if bank is not None:
+                bank.drop(track)
+        # Images only once every vehicle is read, so a failed or cancelled
+        # read leaves none behind.
+        for track, result in results.items():
+            plates[track] = _plate_entry(track, result, out_root)
+    except Exception as exc:  # noqa: BLE001 - plate reading must never fail the analysis
+        # Type and location only: the message could carry plate text.
+        logger.warning(
+            "Plate reading failed (%s at %s); plates skipped, smoke results unaffected.",
+            type(exc).__name__, _where(exc),
+        )
+        for entry in plates.values():
+            _unlink_artifact(out_root, entry.get("image_path"))
+        return "failed", f"plate reading failed ({type(exc).__name__})", {}
+    return "ran", "", plates
+
+
+#: Statuses a reader may return (``skipped`` is the pipeline's own).
+_READ_STATUSES = frozenset({"read", "uncertain", "unreadable", "not_found"})
+
+
+def _plate_entry(track: int, result: Any, out_root: Path) -> dict[str, Any]:
+    """The result-dict ``plate`` mapping for one read vehicle (writes its image).
+
+    Everything is converted before the image is written, so a malformed
+    result raises without leaving a file behind.
+    """
+    status = str(result.status)
+    if status not in _READ_STATUSES:
+        raise ValueError("unexpected plate status")
+    has_text = status in ("read", "uncertain")
+    year = result.year if has_text else None
+    entry: dict[str, Any] = {
+        "status": status,
+        "text": str(result.text) if has_text else "",
+        "year": str(year) if year is not None else None,
+        "confidence": round(float(result.confidence), 6) if has_text else None,
+        "frames_read": int(result.frames_read),
+        "box": [int(v) for v in result.box] if result.box is not None else None,
+        "image_path": None,
+    }
+    if result.plate_image is not None:
+        entry["image_path"] = _write_plate_image(track, result.plate_image, out_root)
+    return entry
+
+
+def _unlink_artifact(out_root: Path, relative: str | None) -> None:
+    """Best-effort removal of one artifact written by this run."""
+    if not relative:
+        return
+    try:
+        (out_root / relative).unlink()
+    except OSError as exc:
+        logger.warning("Could not remove plate image %s: %s", relative, type(exc).__name__)
+
+
+def _write_plate_image(track: int, image: np.ndarray, out_root: Path) -> str | None:
+    """Write ``plates/p<track>.jpg``, upscaled to at least PLATE_IMAGE_MIN_HEIGHT px tall."""
+    target = out_root / "plates" / f"p{int(track)}.jpg"
+    try:
+        height, width = image.shape[:2]
+        if 0 < height < PLATE_IMAGE_MIN_HEIGHT:
+            scale = PLATE_IMAGE_MIN_HEIGHT / float(height)
+            image = cv2.resize(
+                image, (max(1, int(round(width * scale))), PLATE_IMAGE_MIN_HEIGHT),
+                interpolation=cv2.INTER_CUBIC,
+            )
+        save_frame(image, target, quality=92)
+    except (OSError, ValueError, cv2.error) as exc:
+        logger.warning("Could not write plate image for track %s: %s", track, type(exc).__name__)
+        return None
+    return _relative(target, out_root)
+
+
+def _identified_vehicle(
+    track: int,
+    rows: Sequence[int],
+    records: Sequence[Mapping[str, Any]],
+    plate: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """One ``identified_vehicles`` entry (see :func:`_read_plates`)."""
+    representative = max(
+        rows,
+        key=lambda i: (
+            records[i].get("crop_path") is not None,
+            _has_smoke(records[i]),
+            float(records[i].get("confidence") or 0.0),
+            -i,
+        ),
+    )
+    # Most frequent label over the track; ties go to the first one seen.
+    vehicle_type = Counter(str(records[i].get("vehicle_type")) for i in rows).most_common(1)[0][0]
+    return {
+        "track_index": int(track),
+        "vehicle_type": vehicle_type,
+        "representative": int(representative),
+        "crop_path": records[representative].get("crop_path"),
+        "plate": dict(plate) if plate is not None else dict(_SKIPPED_PLATE),
+    }
 
 
 class _ArtifactBudget:

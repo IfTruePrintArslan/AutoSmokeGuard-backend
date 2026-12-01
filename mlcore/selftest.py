@@ -49,6 +49,10 @@ CLEAN_SMOKE_TOLERANCE = 0.10
 MAX_IMAGE_SECONDS = 10.0
 MIN_VIDEO_FPS = 5.0
 
+#: ``plate_run["status"]`` values and per-vehicle plate statuses, in report order.
+PLATE_RUN_STATUSES = ("ran", "off", "unavailable", "failed")
+PLATE_STATUSES = ("read", "uncertain", "unreadable", "not_found", "skipped")
+
 
 @dataclass
 class CheckResult:
@@ -169,6 +173,13 @@ def check_sample(
                 check.fail(f"smoke mask {smoke_info['mask_path']!r} does not exist on disk")
                 break
 
+    # -- number plates ----------------------------------------------------- #
+    # The synthetic samples carry no legible plate, so no reading is expected
+    # and none is asserted.  What is checked: the stage reported itself, it did
+    # not crash, it read exactly the vehicles with smoke, and every plate image
+    # it claims exists.  An unavailable runtime is reported, never failed.
+    _check_plates(check, result, out_dir)
+
     # -- performance NFRs -------------------------------------------------- #
     if kind == "image":
         if check.seconds > MAX_IMAGE_SECONDS:
@@ -179,6 +190,53 @@ def check_sample(
             check.fail(f"processed only {fps:.2f} frames/s (NFR: >= {MIN_VIDEO_FPS:.0f} fps)")
 
     return check
+
+
+def _check_plates(check: CheckResult, result: dict[str, Any], out_dir: Path) -> None:
+    """Assert the plate stage's bookkeeping (see the comment in check_sample)."""
+    plate_run = result.get("plate_run")
+    identified = result.get("identified_vehicles")
+    if not isinstance(plate_run, dict) or plate_run.get("status") not in PLATE_RUN_STATUSES \
+            or not isinstance(identified, list):
+        check.fail("result has no valid plate_run / identified_vehicles")
+        return
+    if plate_run["status"] == "failed":
+        check.fail(f"plate stage failed: {plate_run.get('reason')}")
+    smoky = {v.get("track_index") for v in result["vehicles"] if v.get("smoke")}
+    if {entry.get("track_index") for entry in identified} != {v.get("track_index") for v in result["vehicles"]}:
+        check.fail("identified_vehicles does not have one entry per tracked vehicle")
+    for entry in identified:
+        plate = entry.get("plate") or {}
+        status = plate.get("status")
+        if status not in PLATE_STATUSES:
+            check.fail(f"track {entry.get('track_index')}: unknown plate status {status!r}")
+            return
+        if plate_run["status"] == "ran" and (status != "skipped") != (entry.get("track_index") in smoky):
+            check.fail(f"track {entry.get('track_index')}: plate {status!r} but smoke="
+                       f"{entry.get('track_index') in smoky}")
+            return
+        if plate.get("image_path") and not (out_dir / plate["image_path"]).is_file():
+            check.fail(f"plate image {plate['image_path']!r} does not exist on disk")
+            return
+
+
+def _plates_line(checks: Sequence[CheckResult]) -> str:
+    """One summary line: why plates were skipped, or per-vehicle status counts."""
+    runs = [c.result.get("plate_run") or {} for c in checks if c.result]
+    for status, label in (("unavailable", "runtime unavailable"), ("failed", "plate stage failed")):
+        hit = next((r for r in runs if r.get("status") == status), None)
+        if hit is not None:
+            return f"plates  : skipped ({label}: {hit.get('reason') or '?'})"
+    if runs and all(r.get("status") == "off" for r in runs):
+        return "plates  : skipped (switched off)"
+    counts: dict[str, int] = {name: 0 for name in PLATE_STATUSES}
+    for check in checks:
+        for entry in check.result.get("identified_vehicles") or []:
+            name = (entry.get("plate") or {}).get("status")
+            counts[name] = counts.get(name, 0) + 1
+    elapsed = sum(float(r.get("elapsed_s") or 0.0) for r in runs)
+    detail = ", ".join(f"{name} {count}" for name, count in counts.items())
+    return f"plates  : ran in {elapsed:.2f}s -- {detail} (per tracked vehicle)"
 
 
 def _format_table(checks: Sequence[CheckResult]) -> str:
@@ -289,6 +347,10 @@ def run(
         fps = check.result.get("frames_processed", 0) / max(check.seconds, 1e-6)
         verdict = "ok" if fps >= MIN_VIDEO_FPS else "UNDER BUDGET"
         print(f"  {check.name:<28} {check.seconds:6.2f}s  {fps:5.2f} fps  [{verdict}]")
+
+    # Number plates: the samples have no legible plate, so only the stage's
+    # health and counts are reported (the timings above include it).
+    print(f"\n{_plates_line(checks)}")
 
     if dump_json:
         print("\nRaw results")

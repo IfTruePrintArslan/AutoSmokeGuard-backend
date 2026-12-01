@@ -15,7 +15,8 @@ Responsibilities, in order:
   1. Preflight        OS / arch / python / node / npm / disk checks
   2. Backend venv     create ``backend/.venv``, install ``requirements.txt``
   3. Frontend deps    ``npm ci`` / ``npm install`` in ``frontend/``
-  4. ML assets        fetch YOLO weights, train the smoke U-Net on first run
+  4. ML assets        fetch YOLO weights, train the smoke U-Net on first run,
+                     report whether number-plate reading is available
   5. Database         find/provision/start PostgreSQL (``tools/dev_db.py``),
                      ``manage.py migrate``, a one-time import of an old
                      ``db.sqlite3``, then ``tools/seed.py``
@@ -127,6 +128,10 @@ YOLO_URL = (
 UNET_WEIGHTS = ML_ASSETS_DIR / 'smoke_unet.pt'
 SYNTH_MODULE = 'mlcore.training.synth_dataset'
 TRAIN_MODULE = 'mlcore.training.train_unet'
+# Number-plate reading is checked by the backend itself (onnxruntime import +
+# the sha256 pins in mlcore/config.py); this module prints one status line.
+PLATE_STATUS_MODULE = 'mlcore.plates.runtime'
+PLATE_STATUS_PREFIX = 'plate reading:'
 
 # Fallback demo credentials.  tools/seed.py may drop a
 # tools/seed_credentials.json ({"demo": {...}, "admin": {...}}) to override
@@ -1572,6 +1577,7 @@ class Launcher:
         if UNET_WEIGHTS.is_file() and UNET_WEIGHTS.stat().st_size > 0:
             info('segmenter: %s already present (%s)' % (
                 UNET_WEIGHTS.name, human_bytes(UNET_WEIGHTS.stat().st_size)))
+            self._report_plate_reading()
             step.done('ML assets ready')
             return
 
@@ -1613,7 +1619,39 @@ class Launcher:
                 hint='Check the output path in backend/mlcore/training/train_unet.py.',
             )
         info('segmenter: trained and saved %s' % rel(UNET_WEIGHTS))
+        self._report_plate_reading()
         step.done('ML assets ready')
+
+    def _report_plate_reading(self):
+        """Relay whether number-plate reading can run.  Never fails the phase.
+
+        The backend interpreter answers (``python -m mlcore.plates.runtime``):
+        it can import onnxruntime and it holds the model checksums, which this
+        standard-library-only launcher deliberately does not duplicate.  Plate
+        reading being unavailable (e.g. no onnxruntime wheel on an Intel Mac)
+        only means analyses report plates as unavailable.
+        """
+        env = self.base_env({'PYTHONPATH': str(BACKEND_DIR),
+                             'ASG_WORKER_BOOTSTRAP': 'False'})
+        line = None
+        try:
+            _, output = self.run(
+                self.python_cmd('-m', PLATE_STATUS_MODULE), cwd=BACKEND_DIR,
+                env=env, what='plate reading check', check=False, stream=False,
+                timeout=180,
+            )
+        except LauncherError:
+            output = ''
+        for raw in output.splitlines():
+            if raw.strip().startswith(PLATE_STATUS_PREFIX):
+                line = raw.strip()
+        if line is None:
+            line = PLATE_STATUS_PREFIX + ' unavailable (the status check failed)'
+        if line == PLATE_STATUS_PREFIX + ' available':
+            info(line)
+        else:
+            self.warn(line)
+        return line
 
     # ------------------------------------------------------------------
     # Phase 5 — database
@@ -2588,6 +2626,8 @@ class Launcher:
             ('4 yolo', 'GET ' + YOLO_URL),
             ('4 synth', self._sim([vpy, '-m', SYNTH_MODULE])),
             ('4 train', self._sim([vpy, '-m', TRAIN_MODULE])),
+            ('4 plates', self._sim([vpy, '-m', PLATE_STATUS_MODULE])
+                + '   (report only, never fails)'),
             ('5 pg probe', self._sim([vpy, DEV_DB_SCRIPT, 'provision'])
                 + '   (request as JSON on stdin)'),
             ('5 docker', self._sim([

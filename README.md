@@ -300,11 +300,36 @@ and darkness; bands from `SystemSetting.severity_low_max` /
 `severity_moderate_max`, edges inclusive) → write annotated
 artifacts (crops, masks, up to 12 annotated frames, one preview image).
 Progress is reported at 5 (loading), 15 (detecting), 40→72 (segmenting,
-scaled across the frame loop), 90 (writing artifacts), 100 (done). See
+scaled across the frame loop), 75 (aggregating), 76→88 (reading plates, one
+tick per vehicle with smoke), 90 (writing artifacts), 100 (done). See
 [`mlcore/README.md`](mlcore/README.md) for the full technical detail —
 architecture, dataset generation, training recipe, the four fixes that
 reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 `largest_blob_ratio` calibration gate.
+
+**Number-plate reading (`mlcore/plates/`).** Two committed MIT models in
+`ml_assets/anpr/` — the open-image-models YOLOv9-t plate detector and the
+fast-plate-ocr `cct_s_v2_global` recogniser plus its plate config (URLs,
+sizes, sha256 and licence in `ml_assets/anpr/SOURCE.md`) — run through
+`onnxruntime` on the CPU. `PlateDetector` and `PlateOCR` are thin wrappers
+that reproduce the two upstream libraries' pre/post-processing (neither
+library is installed; `tests/test_plate_runtime.py` checks the wrappers
+against their recorded outputs in `tests/fixtures/plates/golden.json`).
+Each session uses at most 4 intra-op threads and no inter-op pool so it does
+not fight torch for cores. Nothing is downloaded at runtime: every file is
+pinned by sha256 in `mlcore/config.py` (`PLATE_ASSET_SHA256`, the only copy),
+and `plate_runtime_status()` reports plate reading *unavailable* — with the
+reason `onnxruntime is not installed`, `model file missing: <name>` or
+`model checksum mismatch: <name>` — instead of failing an analysis.
+`onnxruntime` has no wheel for Intel macOS, so `requirements.txt` skips it
+there and plate reading is simply unavailable on that platform.
+`python -m mlcore.plates.runtime` prints that status as one line
+(`plate reading: available` / `plate reading: unavailable (<reason>)`); the
+launcher's ML phase relays it and never fails because of it. Knobs live on
+`MLConfig` (`plate_enabled`, `plate_confidence_threshold` 0.70 clamped to
+0.30–0.99, `plate_det_conf` 0.40, `plate_crops_per_track` 4 at most, and the
+three file paths, whose defaults follow `ASG_ML_ASSETS`). Plate text is
+personal data and is never logged.
 
 ## Configuration reference
 
@@ -328,7 +353,7 @@ reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 | `ASG_DEV_PG_PORT`, `ASG_DEV_DOCKER_PORT`, `ASG_DEV_DB_NAME`, … | see `tools/dev_db.py` | launcher-only overrides for where it looks for / provisions the development database |
 | `ASG_WORKER_THREADS` | `2` | analysis worker pool size |
 | `ASG_WORKER_ENABLED` | `True` | `False` accepts uploads but never processes them (used by CI/tests) |
-| `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets |
+| `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets, including the plate-reading models in `anpr/` (copy them with their names unchanged: they are checked against sha256 pins) |
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely. The launcher's setup steps (`migrate`, `import_sqlite`, `tools/seed.py`, sample media) always set it, so only the servers start the worker |
 | `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |
