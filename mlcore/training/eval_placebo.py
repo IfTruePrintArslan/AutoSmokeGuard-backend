@@ -238,7 +238,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     s = sub.add_parser("score", help="placebo table")
     s.add_argument("--rows", required=True)
     s.add_argument("--subset", choices=("untouched", "source_clean", "all"), default="source_clean")
-    s.add_argument("--expect-published", default=None, help="model that must reproduce HANDOFF's cell exactly")
+    s.add_argument("--expect-published", default=None,
+                   help="model that must reproduce HANDOFF's cell exactly (requires --subset untouched)")
     s.add_argument("--splits", default=str(FD.DEFAULT_SPLITS_PATH))
     s.add_argument("--out", default=None)
     args = ap.parse_args(argv)
@@ -250,8 +251,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(res))
         return 0
+    if args.expect_published and args.subset != "untouched":
+        ap.error("--expect-published compares against HANDOFF's published population: use --subset untouched")
     collected = json.loads(Path(args.rows).read_text())
-    table = score(collected, args.subset, splits["eval_exclusion"]["allowed_sources"])
+    table = score(collected, args.subset, sorted(FD.possibly_trained_sources(splits)))
     for n, m in table["models"].items():
         print(f"{n}: subset={args.subset} rows={m['n_rows']} clips={m['n_clips']} pass={m['pass']}")
         for k, c in m["cells"].items():

@@ -28,9 +28,9 @@ shipped model's intervals reproduce too.
 Usage::
 
     python -m mlcore.training.eval_clips run --name shipped --weights ml_assets/smoke_unet.pt \\
-        --out runs/clips_shipped.json --device cpu
-    python -m mlcore.training.eval_clips score --results shipped=runs/clips_shipped.json \\
-        cand=runs/clips_cand.json --reference shipped --expect-shipped shipped --out runs/clips_table.json
+        --out ml_assets/runs/clips_shipped.json --device cpu
+    python -m mlcore.training.eval_clips score --results shipped=ml_assets/runs/clips_shipped.json \\
+        cand=ml_assets/runs/clips_cand.json --reference shipped --expect-shipped shipped --out ml_assets/runs/clips_table.json
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ import logging
 import sys
 import tempfile
 import time
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -67,12 +68,21 @@ def product_rules() -> dict[str, Any]:
     names = ("MIN_SMOKE_AREA_RATIO", "MIN_SMOKE_BLOB_RATIO", "MIN_SMOKE_BLOB_PIXELS", "SMOKE_BLOB_FLOOR_PIXELS",
              "REFERENCE_FRAME_AREA", "MIN_SMOKE_DENSITY", "MIN_MEASURABLE_ROI_SIDE", "MIN_SMOKE_TRACK_HITS",
              "MIN_SMOKE_TRACK_RUN", "MIN_SMOKE_TRACK_FRACTION")
-    return {n: getattr(P, n) for n in names if hasattr(P, n)}
+    # getattr without a default: a renamed or removed product constant must
+    # fail loudly here, not silently drop out of the recorded rules.
+    return {n: getattr(P, n) for n in names}
+
+
+#: ``MLConfig`` fields the harness overrides away from the product default:
+#: the segmenter under test, the device, and plate reading (OCR has no bearing on
+#: smoke scoring and only costs time; the field exists once plates are merged).
+OVERRIDDEN_FIELDS = ("segmenter_weights", "device", "plate_enabled")
 
 
 def product_config(weights: Path | str, device: str = "cpu", yolo: Path | str | None = None) -> MLConfig:
     """The product's configuration with only the segmenter (and device) swapped."""
-    cfg = MLConfig(segmenter_weights=str(weights), device=device)
+    extra = {"plate_enabled": False} if "plate_enabled" in {f.name for f in fields(MLConfig)} else {}
+    cfg = MLConfig(segmenter_weights=str(weights), device=device, **extra)
     if yolo:
         cfg.yolo_weights = str(yolo)
     return cfg.validate()
@@ -198,7 +208,7 @@ def _plain(obj: Any) -> Any:
     return json.loads(json.dumps(obj, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
 
 
-def _print_table(res: Mapping[str, Any]) -> None:
+def _print_table(res: Mapping[str, Any], reference: str | None = None) -> None:
     names = list(next(iter(res["table"].values())))
     print(f"{'group':<9}" + "".join(f"{n:>34}" for n in names))
     for g in GROUPS:
@@ -207,7 +217,7 @@ def _print_table(res: Mapping[str, Any]) -> None:
         for n in names:
             c = cells[n]
             s = f"{c['n']} ({c['point']:.3f}) [{c['ci'][0]:.3f},{c['ci'][1]:.3f}]"
-            if "delta_ci" in c and c.get("delta_vs_" + names[0]) is not None and n != names[0]:
+            if reference is not None and n != reference and "delta_ci" in c:
                 s += f" d[{c['delta_ci'][0]:+.2f},{c['delta_ci'][1]:+.2f}]"
             row.append(f"{s:>34}")
         print(f"{g:<9}" + "".join(row))
@@ -246,7 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         n, _, p = spec.partition("=")
         results[n] = json.loads(Path(p).read_text())
     res = score(results, splits, args.reference)
-    _print_table(res)
+    _print_table(res, args.reference)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(res, indent=1))

@@ -1,12 +1,30 @@
 # Fine-tuning the shipped SmokeUNet on real smoke — experiment plan (phase 2)
 
-Status: **round 1 run (2026-12-01); no setting survived, so Stage 3 was not run** — results in the
-phase-1/2 report. The plan below is kept as the record of what was run and how.
-Original status: **planned, not run.** Phase 1 delivered `finetune_unet.py`, `finetune_data.py`,
-`finetune_splits.json`, the evaluation harnesses (`eval_clips.py`, `eval_placebo.py`,
-`eval_povsseg.py`, `eval_stats.py`) and their tests, a CPU dry run, and a parity run of the
-harnesses on the shipped model (see "Stage 0"). Nothing below has been trained yet; every time is
-an estimate (basis given in "Cost").
+Status (2026-12-01): **Stages 0–2 were run. No candidate beat the shipped model, so Stage 3
+(PoVSSeg cross-validation) was not run.** The shipped `smoke_unet.pt` is unchanged. The sections
+below are the plan exactly as it was executed; times in "Cost" are estimates, except where
+marked measured. The full write-up lives under the data root at
+`uni-out/finetune/REPORT_phase1_phase2.md`, with per-run outputs in `uni-out/finetune/runs/`.
+
+## Results (round 1, `--fold all`, held-out clips through the product)
+
+Clip columns are held-out smoky clips caught (gate a) and false alarms on clean / busy-traffic /
+close-up clips. Placebo is vertical-down `pd|squash|area` on the 74 source-clean pairs (5 clips;
+pass = p_clip < 0.05). Selftest is the behavioural checks plus `sample_car_clean.mp4` = 0.
+
+| model | smoky | clean | busy traffic | close-up | placebo AUC | selftest | verdict |
+|---|---|---|---|---|---|---|---|
+| **shipped** | **5/18** | **4/20** | **3/8** | 1/12 | **0.817** (p 0.033) | pass | reference |
+| C0 ×3, synthetic only | — | — | — | — | — | — | no candidate: no epoch beat shipped |
+| R1 ×3, LR 1e-4 | 3, 3, 3 /18 | 3, 4, 3 | 0, 0, 0 | 3, 4, 3 | 0.766, 0.752, 0.803 | 2 of 3 | fails (a) |
+| R2 ×3, LR 3e-5 | 3, 3, 3 /18 | 5, 4, 2 | 1, 1, 0 | 4, 3, 2 | 0.732, 0.753, 0.734 | 2 of 3 | fails (a) |
+| RF ×3, + Roboflow | 3, 3, 3 /18 | 5, 6, 4 | 2, 2, 1 | 3, 4, 3 | 0.773, 0.782, 0.813 | 0 of 3 | fails (a), (c) |
+| SCR ×1, from scratch, **95.3 min measured** | 3/18 | 4 | 2 | 2 | 0.767 (p 0.068) | fail | fails (a), (b), (c) |
+
+Every candidate loses the same two vertical-stack clips, both from one source video
+(`src_ia_dieselpull`). Busy-traffic false alarms fall while close-up false alarms rise. The paired
+smoky delta vs shipped is [−0.21, 0.00] for all of them. SCR seeds 2 and 7 were not run (it was
+not close). The Kamonyi (Rwanda) sanity photo: no model, shipped included, flags the emitting car.
 
 ## What is being tested
 
@@ -111,9 +129,9 @@ non-inner-val images.
 ## Commands
 
 ```bash
-BE=/Users/arslan/Desktop/FYP/backend                 # durable: base weights, smoke_synth, candidates
-ASSETS=/Users/arslan/Desktop/FYP-ml-assets
-CODE=$BE                                             # or the feat/smoke-finetune worktree until merged
+BE=<backend checkout>                                # base weights, smoke_synth, candidates (gitignored)
+ASSETS=${ASG_ML_DATA_ROOT}                           # the out-of-repo corpus (HANDOFF section 4)
+CODE=$BE
 RUNS=$ASSETS/uni-out/finetune/runs                   # durable, outside git
 PY=$BE/.venv/bin/python
 export PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.85 PYTORCH_MPS_LOW_WATERMARK_RATIO=0.75

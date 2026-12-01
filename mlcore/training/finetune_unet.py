@@ -44,7 +44,7 @@ Usage::
         --synth-root <backend>/ml_assets/datasets/smoke_synth
 
     # contamination audit of the real training frames against the eval corpus
-    python -m mlcore.training.finetune_unet audit --out audit.json
+    python -m mlcore.training.finetune_unet audit --out ml_assets/runs/finetune/ncc_audit.json
 
 On MPS, export both watermark ratios first (HANDOFF section 1.1); this script
 refuses to start on MPS without them.
@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -148,6 +149,9 @@ class FinetuneConfig:
     #: from-scratch run that never reaches the base model's synthetic Dice) can
     #: still be scored -- clearly labelled as not guard-eligible.
     keep_unguarded: bool = False
+    #: NCC audit JSON (``audit`` subcommand output) to record in the manifest;
+    #: training refuses to start if it flagged anything.
+    ncc_audit: str | None = None
 
     def __post_init__(self) -> None:
         FD.validate_tag(self.tag)
@@ -159,6 +163,13 @@ class FinetuneConfig:
             raise ValueError("real_fraction must be in [0, 0.9]")
         if not 0.0 <= self.select_real_weight <= 1.0:
             raise ValueError("select_real_weight must be in [0, 1]")
+        default_w = {"povsseg": 0.5, "realvid": 0.5}
+        missing_w = [p for p in self.pools if p not in self.pool_weights]
+        if missing_w and dict(self.pool_weights) == default_w:
+            # The default is "equal shares": a pool added with --pools gets the same 0.5.
+            self.pool_weights = {**self.pool_weights, **{p: 0.5 for p in missing_w}}
+        elif missing_w:
+            raise ValueError(f"--pool-weights gives no weight for pools {missing_w}")
         if self.init not in {"base", "scratch"}:
             raise ValueError(f"init must be 'base' or 'scratch', got {self.init!r}")
         if self.init == "scratch" and (self.l2sp > 0 or self.freeze_encoder_epochs > 0):
@@ -408,11 +419,19 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
     if out_path.exists() and not cfg.overwrite:
         raise FileExistsError(f"{out_path} exists; pass --overwrite to replace it")
     unguarded_path = resolve_candidate_path(cfg.out_dir, f"{cfg.tag}_unguarded") if cfg.keep_unguarded else None
+    if cfg.overwrite:
+        # A run that ends with no eligible epoch must not leave the previous
+        # run's checkpoint looking like this run's result.
+        for stale in (out_path, resolve_candidate_path(cfg.out_dir, f"{cfg.tag}_unguarded")):
+            if stale.exists():
+                logger.warning("--overwrite: removing stale %s", stale.name)
+                stale.unlink()
 
     device = get_device(None if cfg.device == "auto" else cfg.device)
     check_mps_env(device)
     logger.info("Fine-tuning on %s", device_string(device))
 
+    audit_record = _audit_record(cfg.ncc_audit)
     state, base_meta, base_sha = load_base_checkpoint(cfg.base, cfg.base_sha_prefix)
     base_manifest = dict(base_meta.get("dataset_manifest") or {})
 
@@ -478,7 +497,7 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
         batch_size=cfg.batch_size,
         real_fraction=cfg.real_fraction if real_train is not None else 0.0,
         seed=cfg.seed,
-        pool_weights=[cfg.pool_weights.get(p, 1.0) for p in pools] if real_train is not None else None,
+        pool_weights=[cfg.pool_weights[p] for p in pools] if real_train is not None else None,
     )
     train_loader = DataLoader(ConcatDataset(datasets), batch_sampler=sampler, num_workers=0)
     synth_val_loader = DataLoader(synth_val, batch_size=cfg.batch_size, shuffle=False, num_workers=0)
@@ -601,7 +620,7 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
         "tag": cfg.tag,
         "candidate": str(out_path) if best_epoch > 0 else None,
         "best_epoch": best_epoch,
-        "best_score": best_score,
+        "best_score": best_score if math.isfinite(best_score) else None,
         "unguarded_candidate": str(unguarded_path) if unguarded_path is not None and best_any_epoch else None,
         "unguarded_best_epoch": best_any_epoch,
         "base_sha256": base_sha,
@@ -621,9 +640,21 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
     return summary
 
 
+def _audit_record(path: str | None) -> dict[str, Any]:
+    """sha256 and verdict of the NCC audit this run relies on; refuses a flagged audit."""
+    if not path:
+        return {"provided": False}
+    p = Path(path)
+    data = json.loads(p.read_text())
+    if data.get("flagged"):
+        raise FD.ContaminationError(f"NCC audit {p} flagged {data['flagged'][:5]}; refusing to train")
+    return {"provided": True, "path": p.name, "sha256": FD.sha256_file(p), "flagged": len(data.get("flagged", [])),
+            "n_train_images": data.get("n_train_images"), "n_eval_media": data.get("n_eval_media")}
+
+
 def _pool_shares(cfg: FinetuneConfig, train_by_pool: dict[str, list]) -> dict[str, float]:
     """Realised share of real draws per pool (weights renormalised over non-empty pools)."""
-    w = {p: float(cfg.pool_weights.get(p, 1.0)) for p, rs in train_by_pool.items() if rs}
+    w = {p: float(cfg.pool_weights[p]) for p, rs in train_by_pool.items() if rs}
     tot = sum(w.values())
     return {p: round(v / tot, 4) for p, v in w.items()} if tot > 0 else {}
 
@@ -671,6 +702,7 @@ def _finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth
             "achieved_real_fraction": round(sum(real_per_batch) / max(1, sum(real_per_batch) + len(synth_train)), 4),
         },
         "splits_manifest": {"path": splits_path.name, "sha256": FD.sha256_file(splits_path)},
+        "ncc_audit": _audit_record(cfg.ncc_audit),
         "optim": {
             "lr": cfg.lr, "weight_decay": cfg.weight_decay, "epochs_max": cfg.epochs,
             "warmup_epochs": cfg.warmup_epochs, "lr_floor": cfg.lr_floor, "patience": cfg.patience,
@@ -694,11 +726,21 @@ def _finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth
 # Audit
 # --------------------------------------------------------------------------- #
 
-def run_audit(splits_path: Path, data_root: Path, out: Path, frames_per_clip: int = 16) -> dict[str, Any]:
-    """NCC of every real frame that can ever be trained on against every eval clip and fixture."""
+class AuditMediaMissing(FileNotFoundError):
+    """Some media the audit must cover are not on disk; an audit over a subset proves nothing."""
+
+
+def run_audit(splits_path: Path, data_root: Path, out: Path, frames_per_clip: int = 16,
+              backend_root: Path = BACKEND_ROOT) -> dict[str, Any]:
+    """NCC of every real frame that can ever be trained on against every eval clip and fixture.
+
+    The evaluation media come from the committed manifest (relative paths under
+    ``data_root``), not from any absolute path recorded elsewhere, and a single
+    missing file -- training or evaluation side -- raises
+    :class:`AuditMediaMissing` instead of being skipped.
+    """
     splits = FD.load_splits(splits_path)
     data_root = Path(data_root)
-    allowed = set(splits["eval_exclusion"]["allowed_sources"])
     train_images: dict[str, Path] = {}
     pov = data_root / splits["data_roots"]["povsseg"]
     for r in splits["povsseg"]["images"]:
@@ -711,24 +753,10 @@ def run_audit(splits_path: Path, data_root: Path, out: Path, frames_per_clip: in
         rb = data_root / splits["data_roots"]["roboflow"]
         for r in splits["roboflow"]["frames"]:
             train_images[f"roboflow:{r['name']}"] = rb / "images" / r["name"]
-    groups = json.loads((rv / "groups.json").read_text())
-    clip2src = {c: s for s, cs in groups["groups"].items() for c in cs}
-    eval_media: dict[str, Path] = {}
-    for cid, meta in groups["clips"].items():
-        if clip2src.get(cid) in allowed:
-            continue
-        p = Path(meta.get("path", ""))
-        if p.is_file():
-            eval_media[cid] = p
-    extra = data_root / FD.EVAL_EXTRA_SUBDIR
-    if extra.is_dir():
-        for pth in sorted(extra.glob("*")):
-            if pth.suffix.lower() in {".jpg", ".jpeg", ".png", ".mp4"}:
-                eval_media[f"eval_extra/{pth.name}"] = pth
-    for folder in ("sample_media", "sample_media_real"):
-        for p in sorted((BACKEND_ROOT / folder).glob("*")):
-            if p.suffix.lower() in {".mp4", ".jpg", ".jpeg", ".png", ".avi", ".mov"}:
-                eval_media[f"{folder}/{p.name}"] = p
+    eval_media, missing = FD.audit_media(splits, data_root, backend_root)
+    missing += sorted(k for k, v in train_images.items() if not v.is_file())
+    if missing:
+        raise AuditMediaMissing(f"{len(missing)} audit media missing under {data_root}, e.g. {missing[:3]}")
     result = FD.ncc_audit(train_images, eval_media, frames_per_clip=frames_per_clip)
     result["mlop_holdout_flagged"] = sorted(
         c["clip"] for c in splits["eval_exclusion"]["mlop_holdout_clips"] if c["clip"] in set(result["flagged"]))
@@ -769,7 +797,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     t.add_argument("--splits", default=d.splits)
     t.add_argument("--data-root", default=d.data_root)
     t.add_argument("--pools", default=",".join(d.pools), help="comma list of povsseg,realvid,roboflow")
-    t.add_argument("--pool-weights", default="povsseg=0.5,realvid=0.5",
+    t.add_argument("--pool-weights", default=None,
                    help="per-pool share of the real draws, e.g. povsseg=0.4,realvid=0.3,roboflow=0.3 "
                         "(renormalised over the pools in use; recorded in the candidate manifest)")
     t.add_argument("--realvid-holdout-sources", default="", help="comma list of sources held out whole")
@@ -795,6 +823,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     t.add_argument("--max-batches", type=int, default=None)
     t.add_argument("--no-verify-sha", action="store_true")
     t.add_argument("--overwrite", action="store_true")
+    t.add_argument("--ncc-audit", default=None, help="audit JSON to record (sha256) in the manifest; must be clean")
     t.add_argument("--keep-unguarded", action="store_true",
                    help="also save the best-score epoch ignoring the guards as <tag>_unguarded")
 
@@ -832,7 +861,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "audit":
-        res = run_audit(Path(args.splits), Path(args.data_root), Path(args.out), args.frames)
+        try:
+            res = run_audit(Path(args.splits), Path(args.data_root), Path(args.out), args.frames)
+        except AuditMediaMissing as exc:
+            print(f"AUDIT INCOMPLETE: {exc}", file=sys.stderr)
+            return 4
         print(json.dumps({k: res[k] for k in ("n_train_images", "n_eval_media", "flagged",
                                               "mlop_holdout_flagged")}, indent=1))
         return 1 if res["flagged"] else 0
@@ -841,7 +874,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         tag=args.tag, fold=args.fold, seed=args.seed, init=args.init, base=args.base, base_sha_prefix=args.base_sha_prefix,
         out_dir=args.out_dir, report_dir=args.report_dir, synth_root=args.synth_root, splits=args.splits,
         data_root=args.data_root, pools=tuple(p for p in args.pools.split(",") if p),
-        pool_weights=_pool_weights(args.pool_weights),
+        pool_weights=(_pool_weights(args.pool_weights) if args.pool_weights
+                      else {p: 0.5 for p in args.pools.split(",") if p}),
         realvid_holdout_sources=tuple(s for s in args.realvid_holdout_sources.split(",") if s),
         real_fraction=args.real_fraction, crop_mode=args.crop_mode, enhance_real=not args.no_enhance_real,
         batch_size=args.batch, lr=args.lr, weight_decay=args.weight_decay, epochs=args.epochs,
@@ -851,7 +885,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_neg_fire_increase=args.max_neg_fire_increase, device=args.device,
         limit_synth=args.limit_synth, limit_val=args.limit_val, limit_real=args.limit_real,
         max_batches=args.max_batches, verify_sha=not args.no_verify_sha, overwrite=args.overwrite,
-        keep_unguarded=args.keep_unguarded,
+        keep_unguarded=args.keep_unguarded, ncc_audit=args.ncc_audit,
     )
     summary = finetune(cfg)
     print(json.dumps({k: v for k, v in summary.items() if k not in {"history", "config"}}, indent=1))

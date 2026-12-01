@@ -439,3 +439,79 @@ def test_never_train_list_blocks_a_record_and_is_in_the_manifest(committed, real
         FD.assert_trainable([bad], FD.load_splits(path))
     if "never_train_sha256" in committed["eval_exclusion"]:
         assert set(FD.NEVER_TRAIN_SHA256) <= set(committed["eval_exclusion"]["never_train_sha256"])
+
+
+# --------------------------------------------------------------------------- #
+# Review fix wave
+# --------------------------------------------------------------------------- #
+
+def test_committed_allow_list_equals_the_code_constant(committed):
+    assert set(committed["eval_exclusion"]["allowed_sources"]) == set(FD.TRAIN_ALLOWED_SOURCES)
+    assert set(committed["realvid"]["allowed_sources"]) == set(FD.TRAIN_ALLOWED_SOURCES)
+
+
+def test_realvid_source_neither_allowed_nor_forbidden_raises(real_root):
+    _, path = real_root
+    stray = FD.RealRecord(key="realvid:x", pool="realvid", image=Path("x"), mask=Path("y"), decode="u8_255",
+                          source="src_never_heard_of")
+    with pytest.raises(FD.ContaminationError):
+        FD.assert_trainable([stray], FD.load_splits(path))
+
+
+def test_manifest_marking_an_eval_source_trainable_raises_instead_of_filtering(real_root, tmp_path):
+    root, path = real_root
+    splits = json.loads(path.read_text())
+    for f in splits["realvid"]["frames"]:
+        if f["source"] == "src_px_exhaust_pipe_closeup":
+            f["trainable"] = True  # an edited / corrupted manifest
+    edited = tmp_path / "edited.json"
+    edited.write_text(json.dumps(splits))
+    with pytest.raises(FD.ContaminationError):
+        FD.select_records(FD.load_splits(edited), root, ("realvid",), 0, "train")
+
+
+def test_allow_list_is_the_intersection_of_code_and_manifest(real_root):
+    _, path = real_root
+    splits = FD.load_splits(path)
+    splits["eval_exclusion"]["allowed_sources"] = ["src_ia_smoketypes", "src_widened_by_edit"]
+    assert FD.allowed_sources(splits) == {"src_ia_smoketypes"}
+    assert "src_widened_by_edit" in FD.possibly_trained_sources(splits)
+
+
+def test_default_pool_weights_cover_every_pool_equally():
+    cfg = FT.FinetuneConfig(tag="w", pools=("povsseg", "realvid", "roboflow"))
+    assert cfg.pool_weights == {"povsseg": 0.5, "realvid": 0.5, "roboflow": 0.5}
+    with pytest.raises(ValueError):
+        FT.FinetuneConfig(tag="w", pools=("povsseg", "roboflow"), pool_weights={"povsseg": 0.7})
+
+
+def _blocked_cfg(tmp_path, synth_root, base_ckpt, real_root, **kw):
+    root, splits_path = real_root
+    return FT.FinetuneConfig(
+        tag="blk", fold=0, seed=1, base=str(base_ckpt), base_sha_prefix="", out_dir=str(tmp_path / "out"),
+        report_dir=str(tmp_path / "runs"), synth_root=str(synth_root), splits=str(splits_path), data_root=str(root),
+        batch_size=4, epochs=1, warmup_epochs=0, device="cpu", max_synth_dice_drop=-1.0, **kw)
+
+
+def test_overwrite_removes_stale_outputs_and_report_has_no_infinity(tmp_path, synth_root, base_ckpt, real_root):
+    out = tmp_path / "out"
+    out.mkdir()
+    for name in ("smoke_unet.candidate_ft_blk.pt", "smoke_unet.candidate_ft_blk_unguarded.pt"):
+        (out / name).write_bytes(b"stale")
+    cfg = _blocked_cfg(tmp_path, synth_root, base_ckpt, real_root, init="scratch", overwrite=True)
+    summary = FT.finetune(cfg)  # an impossible guard: no epoch is eligible
+    assert summary["candidate"] is None and summary["best_score"] is None
+    assert not (out / "smoke_unet.candidate_ft_blk.pt").exists()
+    assert not (out / "smoke_unet.candidate_ft_blk_unguarded.pt").exists()
+    assert "Infinity" not in (tmp_path / "runs" / "blk.json").read_text()
+
+
+def test_flagged_ncc_audit_refuses_and_clean_one_is_recorded(tmp_path, synth_root, base_ckpt, real_root):
+    bad = tmp_path / "bad_audit.json"
+    bad.write_text(json.dumps({"flagged": ["some_clip"], "n_train_images": 1, "n_eval_media": 1}))
+    with pytest.raises(FD.ContaminationError):
+        FT.finetune(_blocked_cfg(tmp_path, synth_root, base_ckpt, real_root, ncc_audit=str(bad)))
+    good = tmp_path / "audit.json"
+    good.write_text(json.dumps({"flagged": [], "n_train_images": 3, "n_eval_media": 2}))
+    rec = FT._audit_record(str(good))
+    assert rec["provided"] and rec["sha256"] == FD.sha256_file(good) and rec["flagged"] == 0

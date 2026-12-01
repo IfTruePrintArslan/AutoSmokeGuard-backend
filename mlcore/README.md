@@ -27,6 +27,12 @@ exactly one function, `mlcore.analyze_media`, from `analysis/worker.py`.
 | `training/synth_dataset.py` | Procedural dataset generator |
 | `training/train_unet.py` | Training loop, loss, dataset class, augmentation |
 | `training/evaluate.py` | Threshold sweep, `metrics.json` writer, per-group breakdown |
+| `training/finetune_unet.py` | Fine-tune (or retrain from scratch) `SmokeUNet` on a fixed synthetic/real mix; guards against curriculum loss; writes only `smoke_unet.candidate_ft_<tag>.pt` with an embedded provenance manifest; `build-splits` and NCC `audit` subcommands. Plan and results: `training/FINETUNE_PLAN.md` |
+| `training/finetune_data.py` | The committed split manifest (`finetune_splits.json`): PoVSSeg folds, real-video source allow-list, Roboflow scene groups, evaluation corpus and never-train list; record selection with a hard contamination guard; product-shaped real crops; the mixed batch sampler |
+| `training/eval_clips.py` | Clip-level acceptance through the product's own `analyze_media` (four-condition rule, scaled blob floor, persistence): held-out smoky / clean / busy-traffic counts with source-clustered CIs and paired deltas |
+| `training/eval_placebo.py` | Placebo control: exhaust ROI vs the same window moved down/up/sideways, clip-clustered AUC and permutation p |
+| `training/eval_povsseg.py` | PoVSSeg block-16 IoU with a cross-fitted threshold and paired CIs; refuses images a checkpoint trained or selected on |
+| `training/eval_stats.py` | The published estimators (seeds and draw order) shared by the three harnesses |
 
 ## The dataset: procedurally synthesised smoke on real street photography
 

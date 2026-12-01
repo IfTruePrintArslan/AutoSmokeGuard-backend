@@ -155,15 +155,37 @@ def collect(jobs: Sequence[tuple[Path, Sequence[str]]], splits: Mapping[str, Any
     return rows
 
 
+def _seen_ids(ckpt: Path) -> tuple[set[str], dict[str, Any]]:
+    """PoVSSeg ids a checkpoint trained or selected on, from its embedded manifest."""
+    blob = torch.load(str(ckpt), map_location="cpu", weights_only=True)
+    real = ((blob.get("dataset_manifest") or {}).get("finetune") or {}).get("real") or {}
+    return set(real.get("povsseg_train_ids", [])) | set(real.get("povsseg_innerval_ids", [])), real
+
+
+def single_job(ckpt: Path | str, splits: Mapping[str, Any]) -> tuple[Path, list[str], int]:
+    """``(checkpoint, ids to score, n excluded)`` for ``--single``.
+
+    A model that never trained on PoVSSeg (the shipped one) scores all 150.  A
+    fine-tuned one is scored only on images it neither trained nor selected on
+    -- its manifest's ``povsseg_train_ids`` and ``povsseg_innerval_ids`` are
+    excluded -- so ``--single`` can never report a contaminated number.
+    """
+    ckpt = Path(ckpt)
+    seen, _ = _seen_ids(ckpt)
+    every = sorted((r["id"] for r in splits["povsseg"]["images"]), key=int)
+    ids = [i for i in every if i not in seen]
+    if not ids:
+        raise ValueError(f"{ckpt} trained or selected on every PoVSSeg image; nothing left to score")
+    return ckpt, ids, len(every) - len(ids)
+
+
 def cv_jobs(pattern: str, splits: Mapping[str, Any]) -> list[tuple[Path, list[str]]]:
     """One job per fold; refuses a checkpoint that trained or selected on its test images."""
     jobs = []
     for k in range(FD.K_FOLDS):
         ckpt = Path(pattern.format(fold=k))
         test = FD.povsseg_ids(splits, k, "test")
-        blob = torch.load(str(ckpt), map_location="cpu", weights_only=True)
-        real = ((blob.get("dataset_manifest") or {}).get("finetune") or {}).get("real") or {}
-        seen = set(real.get("povsseg_train_ids", [])) | set(real.get("povsseg_innerval_ids", []))
+        seen, real = _seen_ids(ckpt)
         if str(real.get("fold")) != str(k) or seen & set(test):
             raise ValueError(f"{ckpt} is not a fold-{k} model, or it saw fold-{k} test images")
         jobs.append((ckpt, test))
@@ -264,8 +286,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "run":
         splits = FD.load_splits(Path(args.splits))
         if args.single:
-            ids = sorted((r["id"] for r in splits["povsseg"]["images"]), key=int)[: args.limit]
-            jobs = [(Path(args.single), ids)]
+            ckpt, ids, excluded = single_job(args.single, splits)
+            print(f"--single {ckpt.name}: scoring {len(ids[: args.limit])} image(s); "
+                  f"{excluded} excluded as trained/selected on by this checkpoint")
+            jobs = [(ckpt, ids[: args.limit])]
         else:
             jobs = [(c, ids[: args.limit]) for c, ids in cv_jobs(args.cv, splits)]
         save_rows(collect(jobs, splits, args.data_root, args.device), Path(args.out))

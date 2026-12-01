@@ -62,8 +62,11 @@ logger = logging.getLogger("asg.ml")
 SPLITS_SCHEMA = "asg.finetune_splits/1"
 #: The committed split manifest.
 DEFAULT_SPLITS_PATH: Path = Path(__file__).resolve().with_name("finetune_splits.json")
-#: Root of the out-of-repo ML corpus (HANDOFF section 4).  Overridable because
-#: no path under a user's home belongs in a default that CI might read.
+#: Root of the out-of-repo ML corpus (HANDOFF section 4).  Set
+#: ``ASG_ML_DATA_ROOT`` to point elsewhere; the fallback is this project's
+#: documented layout (``~/Desktop/FYP-ml-assets``).  Nothing reads it at import
+#: time, and no test depends on it: the tests use temporary corpora or only the
+#: committed manifest, so CI never needs the corpus.
 DEFAULT_DATA_ROOT: Path = Path(os.environ.get("ASG_ML_DATA_ROOT") or (Path.home() / "Desktop" / "FYP-ml-assets"))
 
 POVSSEG_SUBDIR = "datasets/PoVSSeg/extracted/test_set"
@@ -229,6 +232,20 @@ def forbidden_sources(splits: Mapping[str, Any]) -> set[str]:
     return set(splits["eval_exclusion"]["forbidden_sources"])
 
 
+def allowed_sources(splits: Mapping[str, Any]) -> set[str]:
+    """Sources a real-video frame may come from: the code constant AND the manifest.
+
+    The intersection means neither an edited manifest nor an edited constant on
+    its own can widen what reaches training.
+    """
+    return set(TRAIN_ALLOWED_SOURCES) & set(splits["eval_exclusion"]["allowed_sources"])
+
+
+def possibly_trained_sources(splits: Mapping[str, Any]) -> set[str]:
+    """Sources a candidate *might* have trained on: the union, for evaluation exclusions."""
+    return set(TRAIN_ALLOWED_SOURCES) | set(splits["eval_exclusion"]["allowed_sources"])
+
+
 def fold_key(fold: int | str) -> str:
     """Normalise a ``--fold`` value: ``0..K-1`` or ``"all"``."""
     if isinstance(fold, str) and fold.strip().lower() == "all":
@@ -275,15 +292,17 @@ def realvid_names(
 ) -> list[str]:
     """realvid frame names for ``role`` (``train`` or ``heldout``).
 
-    Only frames whose source is allow-listed are eligible at all.  Sources in
+    Frames the manifest marks ``trainable`` are selected; nothing is filtered
+    by source here.  A trainable-marked frame from a forbidden or
+    non-allow-listed source is a manifest error, and :func:`assert_trainable`
+    raises on it rather than dropping it silently.  Sources in
     ``holdout_sources`` are moved, whole, to ``heldout`` -- a split by source
     video, never by clip or frame.
     """
     held = set(holdout_sources)
-    banned = forbidden_sources(splits)
     out = []
     for r in splits["realvid"]["frames"]:
-        if not r["trainable"] or r["source"] in banned:
+        if not r["trainable"]:
             continue
         side = "heldout" if r["source"] in held else "train"
         if side == role:
@@ -346,7 +365,7 @@ def assert_trainable(records: Sequence[RealRecord], splits: Mapping[str, Any]) -
     bad = sorted({r.key for r in records if r.source in banned})
     if bad:
         raise ContaminationError(f"{len(bad)} training record(s) come from evaluation sources: {bad[:5]}")
-    allowed = set(splits["eval_exclusion"]["allowed_sources"])
+    allowed = allowed_sources(splits)
     bad = sorted({r.key for r in records if r.pool == "realvid" and r.source not in allowed})
     if bad:
         raise ContaminationError(f"{len(bad)} realvid record(s) come from non-allow-listed sources: {bad[:5]}")
@@ -630,6 +649,42 @@ def _roboflow_section(data_root: Path, val_fraction: float = ROBOFLOW_VAL_FRACTI
         "index_sha256": sha256_file(base / "index.json"),
         "frames": frames,
     }
+
+
+FIXTURE_DIRS = ("sample_media", "sample_media_real")
+MEDIA_SUFFIXES = {".mp4", ".jpg", ".jpeg", ".png", ".avi", ".mov", ".webm"}
+
+
+def audit_media(splits: Mapping[str, Any], data_root: Path, backend_root: Path) -> tuple[dict[str, Path], list[str]]:
+    """Every evaluation medium the NCC audit must cover, and the ones missing on disk.
+
+    Built from the committed manifest (``eval_clips`` and ``placebo_clips``,
+    data-root-relative paths) plus ``eval_extra`` and the selftest fixtures, so
+    the audit cannot pass vacuously because a path moved.  Clips from a source
+    a candidate may train on are skipped: their frames *are* the training data.
+    """
+    data_root = Path(data_root)
+    skip = possibly_trained_sources(splits)
+    media: dict[str, Path] = {}
+    missing: list[str] = []
+    for c in list(splits.get("eval_clips", [])) + list(splits.get("placebo_clips", [])):
+        if c["source"] in skip or c["clip"] in media:
+            continue
+        path = data_root / c["path"]
+        if path.is_file():
+            media[c["clip"]] = path
+        else:
+            missing.append(c["path"])
+    extra = data_root / EVAL_EXTRA_SUBDIR
+    if extra.is_dir():
+        for p in sorted(extra.iterdir()):
+            if p.suffix.lower() in MEDIA_SUFFIXES:
+                media[f"eval_extra/{p.name}"] = p
+    for folder in FIXTURE_DIRS:
+        for p in sorted((Path(backend_root) / folder).glob("*")):
+            if p.suffix.lower() in MEDIA_SUFFIXES:
+                media[f"{folder}/{p.name}"] = p
+    return media, sorted(set(missing))
 
 
 def write_splits(splits: Mapping[str, Any], path: Path) -> None:

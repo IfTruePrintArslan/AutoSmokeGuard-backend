@@ -91,8 +91,10 @@ def test_product_config_is_the_product_default_but_the_segmenter():
     cfg = EC.product_config("cand.pt", device="cpu")
     ref = MLConfig().validate()
     for k, v in ref.to_dict().items():
-        if k not in {"segmenter_weights", "device"}:
+        if k not in EC.OVERRIDDEN_FIELDS:  # segmenter, device, and plate OCR (irrelevant to smoke)
             assert getattr(cfg, k) == v, k
+    if hasattr(cfg, "plate_enabled"):
+        assert cfg.plate_enabled is False
     assert cfg.segmenter_weights == "cand.pt"
 
 
@@ -256,3 +258,76 @@ def test_rows_round_trip_without_pickle(tmp_path):
     EV.save_rows(rows, tmp_path / "r.npz")
     back = EV.load_rows(tmp_path / "r.npz")
     assert back[0]["sid"] == "26" and back[0]["pb"].shape == (2, 3) and bool(back[0]["gb960"][0, 0])
+
+
+
+# --------------------------------------------------------------------------- #
+# Review fix wave
+# --------------------------------------------------------------------------- #
+
+def test_ncc_audit_flags_an_identical_frame(tmp_path):
+    rng = np.random.default_rng(0)
+    img = rng.integers(0, 255, size=(120, 160, 3), dtype=np.uint8)
+    other = rng.integers(0, 255, size=(120, 160, 3), dtype=np.uint8)
+    for name, im in (("train.png", img), ("same.png", img), ("other.png", other)):
+        import cv2
+        cv2.imwrite(str(tmp_path / name), im)
+    res = FD.ncc_audit({"t": tmp_path / "train.png"},
+                       {"same": tmp_path / "same.png", "other": tmp_path / "other.png"})
+    assert res["flagged"] == ["same"]
+
+
+def test_audit_fails_loudly_on_missing_media(tmp_path):
+    from mlcore.training import finetune_unet as FT
+    splits = {
+        "schema": FD.SPLITS_SCHEMA,
+        "data_roots": {"povsseg": "p", "realvid": "r"},
+        "povsseg": {"images": []}, "realvid": {"frames": []},
+        "eval_exclusion": {"allowed_sources": [], "forbidden_sources": {}, "mlop_holdout_clips": []},
+        "eval_clips": [{"id": "x", "clip": "x", "source": "s", "path": "datasets/clips/x.mp4",
+                        "label": "neg", "kind": "traffic", "split": "holdout"}],
+        "placebo_clips": [],
+    }
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(splits))
+    with pytest.raises(FT.AuditMediaMissing, match="1 audit media missing"):
+        FT.run_audit(path, tmp_path, tmp_path / "out.json", backend_root=tmp_path)
+    assert FT.main(["audit", "--splits", str(path), "--data-root", str(tmp_path),
+                    "--out", str(tmp_path / "o.json")]) == 4
+
+
+def test_povsseg_single_excludes_what_the_checkpoint_trained_on(tmp_path, splits):
+    m = SmokeUNet(base=4)
+    plain = tmp_path / "plain.pt"
+    torch.save({"state_dict": m.state_dict(), "arch": "SmokeUNet", "base": 4}, plain)
+    _, ids, excluded = EV.single_job(plain, splits)
+    assert len(ids) == 150 and excluded == 0  # never trained on PoVSSeg: all 150
+    train = FD.povsseg_ids(splits, "all", "train")
+    inner = FD.povsseg_ids(splits, "all", "innerval")
+    tuned = tmp_path / "tuned.pt"
+    torch.save({"state_dict": m.state_dict(), "arch": "SmokeUNet", "base": 4,
+                "dataset_manifest": {"finetune": {"real": {"fold": "all", "povsseg_train_ids": train,
+                                                           "povsseg_innerval_ids": inner}}}}, tuned)
+    with pytest.raises(ValueError):  # --fold all saw every image: nothing honest to score
+        EV.single_job(tuned, splits)
+    fold0 = tmp_path / "f0.pt"
+    torch.save({"state_dict": m.state_dict(), "arch": "SmokeUNet", "base": 4,
+                "dataset_manifest": {"finetune": {"real": {"fold": "0",
+                    "povsseg_train_ids": FD.povsseg_ids(splits, 0, "train"),
+                    "povsseg_innerval_ids": FD.povsseg_ids(splits, 0, "innerval")}}}}, fold0)
+    _, ids0, excluded0 = EV.single_job(fold0, splits)
+    assert set(ids0) == set(FD.povsseg_ids(splits, 0, "test")) and excluded0 == 120
+
+
+def test_delta_is_printed_for_any_reference_position(splits, capsys):
+    res = EC.score({"cand": _results(splits, 7, 3, 1), "shipped": _results(splits, 5, 3, 1)},
+                   splits, reference="shipped")
+    EC._print_table(res, "shipped")
+    out = capsys.readouterr().out
+    assert "d[" in out.splitlines()[1]  # the candidate column (first) carries the delta
+
+
+def test_expect_published_requires_the_published_subset(tmp_path):
+    with pytest.raises(SystemExit):
+        EP.main(["score", "--rows", str(tmp_path / "missing.json"), "--subset", "source_clean",
+                 "--expect-published", "shipped"])
