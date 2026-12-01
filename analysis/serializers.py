@@ -322,10 +322,42 @@ class PlateRunSerializer(serializers.Serializer):
     counts = serializers.DictField(child=serializers.IntegerField())
 
 
-class PlateCorrectionSerializer(serializers.Serializer):
-    """Body of ``PATCH .../identified-vehicles/{id}/plate``."""
+#: What an officer may type: ASCII letters, digits, spaces and hyphens.
+_OFFICER_CHARS = re.compile(r'^[A-Za-z0-9 \-]*$')
+_ASCII_SPACE = ' \t\r\n'
 
-    plate_text = serializers.CharField(allow_blank=True, trim_whitespace=False)
+
+class StrictTextField(serializers.CharField):
+    """
+    A ``CharField`` that accepts only a real JSON string.
+
+    DRF's stock field coerces numbers (``123`` -> ``"123"``), which would store
+    something the officer never typed.
+    """
+
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail('invalid')
+        return super().to_internal_value(data)
+
+
+class PlateCorrectionSerializer(serializers.Serializer):
+    """
+    Body of ``PATCH .../identified-vehicles/{id}/plate``.
+
+    ``plate_text`` must be a JSON string made only of ASCII letters, digits,
+    spaces and hyphens: anything else (``"ÄÖÜ12"``, ``"LEA_1234"``) is a 400
+    rather than being silently stripped, so what is saved is what was typed.
+    The accepted text is then normalised like the automatic reader's output,
+    which still drops province words such as ``PUNJAB`` and splits off a
+    registration year.  Blank input reverts to the automatic reading.
+    """
+
+    plate_text = StrictTextField(
+        allow_blank=True, trim_whitespace=False,
+        error_messages={'invalid': PLATE_INPUT_MESSAGE,
+                        'null': PLATE_INPUT_MESSAGE,
+                        'required': PLATE_INPUT_MESSAGE})
 
     # The body is required even on PATCH.  drf-spectacular marks a PATCH
     # serializer ``partial`` (every field optional, "Patched" component);
@@ -339,9 +371,11 @@ class PlateCorrectionSerializer(serializers.Serializer):
         pass
 
     def validate(self, attrs):
-        raw = attrs['plate_text']
-        if not raw.strip():
+        raw = attrs['plate_text'].strip(_ASCII_SPACE)
+        if not raw:
             return {'revert': True}
+        if not _OFFICER_CHARS.match(raw):
+            raise serializers.ValidationError({'plate_text': [PLATE_INPUT_MESSAGE]})
         try:
             text, year = clean_officer_plate(raw)
         except ValueError:
