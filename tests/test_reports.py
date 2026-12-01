@@ -1367,3 +1367,114 @@ class TestReportStatusTransitions:
         generate_report_for_analysis(analysis)      # force=False: no re-render
 
         assert self._stored(analysis) == REPORT_READY
+
+
+# ===========================================================================
+# Number plates in the PDF
+# ===========================================================================
+
+from analysis.models import IdentifiedVehicle  # noqa: E402
+from common.storage import to_media_relative  # noqa: E402
+
+
+def _plate_images(analysis, name):
+    """Real plate + crop JPEGs under the analysis folder; MEDIA_ROOT-relative paths."""
+    out = []
+    for sub, size in (('plates', (160, 50)), ('crops', (400, 300))):
+        path = analysis_artifact_dir(analysis.analysis_id, sub) / f'{name}.jpg'
+        Image.new('RGB', size, (200, 200, 200)).save(path, format='JPEG')
+        out.append(to_media_relative(path))
+    return out[1], out[0]  # crop, plate
+
+
+def _add_identified(analysis, track, text='LEA1234', smoke=True, images=True, **kw):
+    crop, plate = _plate_images(analysis, f'id{track}') if images else (None, None)
+    fields = dict(
+        analysis=analysis, track_index=track, vehicle_type='car',
+        crop_path=crop, plate_image_path=plate, plate_status='read',
+        plate_text_auto=text, plate_text=text, plate_year='24',
+        plate_confidence=0.91,
+    )
+    fields.update(kw)
+    ident = IdentifiedVehicle.objects.create(**fields)
+    vehicle = _add_vehicle(
+        analysis, frame_number=track + 1, timestamp=float(track),
+        smoke=dict(intensity=0.5, severity='moderate', confidence=0.8,
+                   area_ratio=0.1, opacity=0.5, mask_path='') if smoke else None,
+    )
+    vehicle.identified_vehicle = ident
+    vehicle.save()
+    return ident
+
+
+def _report_text(analysis):
+    report = generate_report_for_analysis(analysis)
+    return extract_pdf_text(from_media_relative(report.report_path).read_bytes())
+
+
+@pytest.mark.django_db
+class TestPlatesInPdf:
+
+    def test_pdf_has_plate_column_and_identified_section(self, auth_client):
+        analysis = _make_analysis(auth_client.user, plate_run_status='ran')
+        _add_identified(analysis, 0, 'LEA1234')
+        text = _report_text(analysis)
+        assert 'Plate' in text
+        assert 'LEA-1234' in text
+        assert 'Identified vehicles' in text
+        assert ('Plate readings are automatic and must be checked against the '
+                'plate image before any enforcement action.') in text
+        assert 'Read automatically' in text
+        assert '91%' in text
+
+    def test_pdf_marks_officer_correction(self, auth_client):
+        user = auth_client.user
+        analysis = _make_analysis(user, plate_run_status='ran')
+        _add_identified(
+            analysis, 0, 'ABC567', plate_text_auto='LEA1234', plate_source='officer',
+            plate_corrected_by=user, plate_corrected_at=timezone.now())
+        text = _report_text(analysis)
+        assert 'ABC-567' in text
+        assert 'officer' in text
+        assert 'Corrected by officer' in text
+        assert user.get_full_name() in text
+
+    def test_pdf_pre_feature_analysis_renders(self, auth_client):
+        analysis = _make_analysis(auth_client.user)  # blank plate_run_status
+        _populate_vehicles(analysis, 3)
+        text = _report_text(analysis)
+        assert 'Plate' in text
+        assert 'Plate reading did not run for this analysis.' in text
+        assert 'Read automatically' not in text
+
+    def test_pdf_plate_off_explains(self, auth_client):
+        analysis = _make_analysis(
+            auth_client.user, plate_run_status='off',
+            plate_run_reason='Plate reading was switched off for this analysis.')
+        _populate_vehicles(analysis, 2)
+        text = _report_text(analysis)
+        assert 'Plate reading was switched off for this analysis.' in text
+        assert 'Plate readings are automatic' not in text
+
+    def test_pdf_caps_identified_vehicles_at_50(self, auth_client):
+        analysis = _make_analysis(auth_client.user, plate_run_status='ran')
+        for i in range(report_pdf.MAX_IDENTIFIED_VEHICLES + 1):
+            _add_identified(analysis, i, f'AAA{i:04d}')
+        text = _report_text(analysis)
+        assert text.count('Read automatically') == report_pdf.MAX_IDENTIFIED_VEHICLES
+        assert 'first 50 of 51' in text
+
+    def test_missing_or_escaping_plate_image_never_crashes(self, auth_client):
+        analysis = _make_analysis(auth_client.user, plate_run_status='ran')
+        _add_identified(analysis, 0, 'LEA1234', images=False)
+        _add_identified(analysis, 1, 'LEA1235', plate_image_path='../../../etc/passwd',
+                        crop_path='/etc/hosts')
+        text = _report_text(analysis)
+        assert text.count('No plate image') == 2
+
+    def test_unreadable_plate_shows_dash_and_label(self, auth_client):
+        analysis = _make_analysis(auth_client.user, plate_run_status='ran')
+        _add_identified(analysis, 0, '', plate_status='unreadable',
+                        plate_text='', plate_text_auto='', plate_confidence=None)
+        text = _report_text(analysis)
+        assert 'Unreadable' in text

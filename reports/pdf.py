@@ -385,6 +385,12 @@ CONTENT_WIDTH = PAGE_SIZE[0] - 2 * MARGIN  # usable flowable width
 MAX_ANNOTATED_FRAMES = 6
 #: A long video must never produce a 400-page PDF.
 MAX_DETECTION_ROWS = 200
+# Identified-vehicle blocks (each carries two images) are capped separately.
+MAX_IDENTIFIED_VEHICLES = 50
+PLATE_DISCLAIMER = (
+    'Plate readings are automatic and must be checked against the plate '
+    'image before any enforcement action.'
+)
 #: Long edge, in pixels, that every embedded frame is downscaled to.
 MAX_IMAGE_EDGE_PX = 900
 
@@ -1062,10 +1068,11 @@ def _detections_section(analysis):
         return _kept_with_heading('Detections', styles, [panel])
 
     vehicles = list(
-        analysis.vehicles.prefetch_related('smoke_regions').all()[:MAX_DETECTION_ROWS]
+        analysis.vehicles.select_related('identified_vehicle')
+        .prefetch_related('smoke_regions').all()[:MAX_DETECTION_ROWS]
     )
 
-    header = ['#', 'Vehicle', 'Frame', 'Time', 'Conf.', 'Severity', 'Score', 'Area']
+    header = ['#', 'Vehicle', 'Plate', 'Frame', 'Time', 'Conf.', 'Severity', 'Score', 'Area']
     rows = [header]
     for index, vehicle in enumerate(vehicles, start=1):
         smoke_regions = list(vehicle.smoke_regions.all())
@@ -1073,6 +1080,7 @@ def _detections_section(analysis):
         rows.append([
             str(index),
             _esc((vehicle.vehicle_type or '').title()),
+            _plate_cell(vehicle.identified_vehicle),
             str(vehicle.frame_number) if vehicle.frame_number is not None else '—',
             _fmt_seconds(vehicle.timestamp_seconds) if vehicle.timestamp_seconds is not None else '—',
             _fmt_pct(vehicle.confidence),
@@ -1083,7 +1091,7 @@ def _detections_section(analysis):
         ])
 
     col_widths = [
-        0.05, 0.16, 0.10, 0.11, 0.10, 0.20, 0.14, 0.14,
+        0.05, 0.12, 0.17, 0.08, 0.10, 0.09, 0.17, 0.10, 0.12,
     ]
     col_widths = [CONTENT_WIDTH * w for w in col_widths]
 
@@ -1132,6 +1140,151 @@ def _detections_section(analysis):
             'No smoke was detected on any vehicle in this analysis.', styles['muted'],
         ))
     return blocks
+
+
+# ---------------------------------------------------------------------------
+# Number plates
+# ---------------------------------------------------------------------------
+
+def _plate_display(text):
+    """``LEA1234`` -> ``LEA-1234`` (imported lazily: mlcore is heavy-ish)."""
+    if not text:
+        return ''
+    try:
+        from mlcore.plates.formats import display
+        return display(text)
+    except Exception:
+        return text
+
+
+def _plate_cell(identified):
+    """Plate text + marker for the detections table; ``—`` when nothing usable."""
+    if identified is None:
+        return '—'
+    marker = None
+    if identified.plate_source == 'officer' and identified.plate_text:
+        marker = 'officer'
+    elif identified.plate_status == 'read':
+        marker = 'auto'
+    elif identified.plate_status == 'uncertain':
+        marker = 'uncertain'
+    if marker is None or not identified.plate_text:
+        return '—'
+    return f'{_esc(_plate_display(identified.plate_text))} ({marker})'
+
+
+def _plate_status_label(identified):
+    if identified.plate_source == 'officer':
+        who = ''
+        corrector = identified.plate_corrected_by
+        if corrector is not None:
+            who = f' {corrector.get_full_name()}'
+        when = ''
+        if identified.plate_corrected_at:
+            when = f' on {_fmt_dt(identified.plate_corrected_at)}'
+        return f'Corrected by officer{who}{when}'
+    return {
+        'read': 'Read automatically',
+        'uncertain': 'Uncertain \u2014 check the image',
+        'unreadable': 'Unreadable',
+        'not_found': 'No plate found',
+        'skipped': 'Plate reading skipped',
+    }.get(identified.plate_status, 'No plate found')
+
+
+def _artifact_image(analysis, relative_path, max_width_pt, max_edge_px):
+    """
+    Scaled image for an artifact path, or ``None``.  The path must resolve
+    inside this analysis's own folder; anything else (or a missing/corrupt
+    file) yields ``None`` -- never an exception.
+    """
+    if not relative_path:
+        return None
+    try:
+        absolute = from_media_relative(relative_path)
+        folder = os.path.normpath(os.path.abspath(
+            str(analysis_artifact_dir(analysis.analysis_id, create=False))))
+        if not str(absolute).startswith(folder + os.sep):
+            logger.warning('Plate artifact outside analysis folder for analysis %s; skipped.',
+                           analysis.analysis_id)
+            return None
+        return _load_scaled_image(absolute, max_width_pt=max_width_pt,
+                                  max_edge_px=max_edge_px)
+    except Exception:
+        logger.warning('Plate artifact unreadable for analysis %s.',
+                       analysis.analysis_id, exc_info=True)
+        return None
+
+
+_PLATE_RUN_DEFAULT_REASONS = {
+    'off': 'Plate reading was switched off for this analysis.',
+    'unavailable': 'Plate reading was not available for this analysis.',
+    'failed': 'Plate reading failed for this analysis.',
+}
+
+
+def _identified_vehicles_section(analysis):
+    styles = _styles()
+    status = analysis.plate_run_status
+    if status != 'ran':
+        if not status:
+            line = 'Plate reading did not run for this analysis.'
+        else:
+            line = (analysis.plate_run_reason
+                    or _PLATE_RUN_DEFAULT_REASONS.get(status, 'Plate reading did not run for this analysis.'))
+        return _kept_with_heading('Identified vehicles', styles, [
+            Paragraph(_esc(line), styles['muted']),
+        ])
+
+    from analysis.models import IdentifiedVehicle
+    from django.db.models import Exists, OuterRef
+    from analysis.models import SmokeRegion
+
+    smoking = IdentifiedVehicle.objects.filter(analysis=analysis).filter(
+        Exists(SmokeRegion.objects.filter(vehicle__identified_vehicle=OuterRef('pk')))
+    ).select_related('plate_corrected_by')
+    total = smoking.count()
+    lead = [Paragraph(PLATE_DISCLAIMER, styles['muted']), Spacer(1, 2 * mm)]
+    if total == 0:
+        return _kept_with_heading('Identified vehicles', styles, lead + [
+            Paragraph('No identified vehicle had smoke detected.', styles['muted']),
+        ])
+    if total > MAX_IDENTIFIED_VEHICLES:
+        lead += [Paragraph(
+            f'Showing the first {MAX_IDENTIFIED_VEHICLES} of {total} identified '
+            'vehicles with smoke \u2014 full data in the AutoSmokeGuard web app / API.',
+            styles['muted']), Spacer(1, 1.5 * mm)]
+
+    plate_w, crop_w = 52 * mm, 40 * mm
+    block_style = TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('BOX', (0, 0), (-1, -1), 0.4, RULE),
+        ('TOPPADDING', (0, 0), (-1, -1), 4),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+    ])
+    blocks = []
+    for ident in smoking.order_by('track_index')[:MAX_IDENTIFIED_VEHICLES]:
+        plate_img = _artifact_image(analysis, ident.plate_image_path, plate_w, 400)
+        crop_img = _artifact_image(analysis, ident.crop_path, crop_w, 300)
+        text = _esc(_plate_display(ident.plate_text)) if ident.plate_text else '\u2014'
+        info = [
+            Paragraph(f'<b>{text}</b>', styles['body']),
+            Paragraph(_esc(_plate_status_label(ident)), styles['caption']),
+        ]
+        if ident.plate_confidence is not None:
+            info.append(Paragraph(f'Confidence {_fmt_pct(ident.plate_confidence)}', styles['caption']))
+        info.append(Paragraph(_esc((ident.vehicle_type or '').title()), styles['caption']))
+        row = [
+            plate_img or Paragraph('No plate image', styles['muted']),
+            info,
+            crop_img or Paragraph('No vehicle image', styles['muted']),
+        ]
+        table = Table([row], colWidths=[plate_w + 4 * mm, CONTENT_WIDTH - plate_w - crop_w - 8 * mm, crop_w + 4 * mm],
+                      hAlign='LEFT')
+        table.setStyle(block_style)
+        blocks.append(table)
+        blocks.append(Spacer(1, 2 * mm))
+    return _kept_with_heading('Identified vehicles', styles, lead + blocks[:1], blocks[1:])
 
 
 def _runtime_info(analysis):
@@ -1338,6 +1491,8 @@ def build_report(analysis, report_id, output_path):
     story.extend(_evidence_section(analysis))
     story.append(Spacer(1, 4 * mm))
     story.extend(_detections_section(analysis))
+    story.append(Spacer(1, 4 * mm))
+    story.extend(_identified_vehicles_section(analysis))
     story.append(Spacer(1, 4 * mm))
     story.extend(_methodology_section(analysis))
     story.extend(_disclaimer_section())
