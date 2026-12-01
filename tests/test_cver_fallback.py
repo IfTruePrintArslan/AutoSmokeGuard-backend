@@ -21,6 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -70,7 +71,7 @@ def test_missing_weights_fall_back_with_a_reason(tmp_path):
     assert not gate.ready
     assert gate.as_result() == {
         'status': 'fallback', 'detector': 'smokeunet_exhaust_roi',
-        'reason': "DB-Net weights not found (Coarse2fine.pth); run the launcher's ML-assets step",
+        'reason': 'DB-Net weights not found (Coarse2fine.pth); fetch them with: python tools/fetch_dbnet.py',
         'dbnet_stride': None,
     }
 
@@ -209,3 +210,156 @@ def test_without_onnxruntime_or_weights_the_fallback_is_reported(tmp_path):
     smoke, plates = run_probe(ASG_DBNET_WEIGHTS=str(tmp_path / 'missing.pth'))
     assert smoke.startswith('smoke detector: SmokeUNet exhaust ROI (fallback: DB-Net weights not found')
     assert plates == 'onnxruntime is not installed'
+
+
+def test_no_weights_path_is_not_the_file_none(tmp_path):
+    from mlcore.config import DBNET_WEIGHTS as DEFAULT
+
+    assert MLConfig(dbnet_weights=None).validate().dbnet_weights == str(DEFAULT)
+    assert dbnet.dbnet_status(None, DBNET_SHA256) == (False, 'no DB-Net weights path configured')
+    assert dbnet.load_dbnet('', DBNET_SHA256, torch.device('cpu')) == (None, 'no DB-Net weights path configured')
+
+
+def test_the_checked_bytes_are_the_loaded_bytes(tmp_path, monkeypatch):
+    import io
+
+    path = tmp_path / 'Coarse2fine.pth'
+    path.write_bytes(b'not really a checkpoint')
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    loaded = []
+
+    def spy(source, **kwargs):
+        loaded.append((source, kwargs))
+        raise RuntimeError('stop here')
+
+    monkeypatch.setattr(dbnet.torch, 'load', spy)
+    net, reason = dbnet.load_dbnet(path, sha, torch.device('cpu'))
+    assert net is None and reason == 'DB-Net weights could not be loaded (RuntimeError)'
+    ((source, kwargs),) = loaded
+    assert isinstance(source, io.BytesIO) and source.getvalue() == b'not really a checkpoint'
+    assert kwargs['weights_only'] is True
+
+
+def test_without_the_smoke_unet_checkpoint_there_is_no_dbnet_path(monkeypatch):
+    monkeypatch.setattr(dbnet, 'load_dbnet', must_not_run)
+    monkeypatch.setattr(P.SmokeSegmenter, 'resolved_mode', lambda self: 'classical')
+    gate = P._smoke_gate(cfg(), 'video')
+    assert gate.status == 'fallback' and not gate.ready
+    assert gate.reason.startswith('SmokeUNet checkpoint unavailable (segmenter: classical)')
+
+
+# --------------------------------------------------------------------------- #
+# DB-Net failing during a run (GPU out of memory, driver reset, ...)
+# --------------------------------------------------------------------------- #
+def recorded_gate(monkeypatch, video, fail_from):
+    """A ready gate replaying the parity grids, raising from sampled frame *fail_from* on."""
+    from .test_cver_parity import _frames as decode
+
+    with np.load(Path(__file__).parent / 'fixtures' / 'cver' / 'grids.npz') as data:
+        grids = data[Path(video).stem].astype(np.float32)
+    by_frame = {raw.tobytes(): seq for seq, (_fi, _ts, raw) in enumerate(decode(video, cfg()))}
+
+    def grid_fn(raw):
+        seq = by_frame[raw.tobytes()]
+        if seq >= fail_from:
+            raise RuntimeError('MPS backend out of memory')
+        return grids[seq]
+
+    gate = P._SmokeGate(P.SMOKE_STATUS_DBNET, '', 1, 'cpu', grid_fn)
+    monkeypatch.setattr(P, '_smoke_gate', lambda _cfg, kind, planned=None: gate)
+
+
+@pytest.mark.parametrize('fail_from', [0, 10], ids=['every-frame', 'mid-run'])
+def test_a_dbnet_failure_during_the_run_keeps_the_vehicles_and_falls_back(monkeypatch, tmp_path, caplog,
+                                                                         fail_from):
+    video = sample(TRUCK)
+    frames = SPEC['videos'][TRUCK]['frames']
+    recorded_gate(monkeypatch, video, fail_from)
+    scripted_detections(monkeypatch)
+    with caplog.at_level('WARNING', logger='asg.ml'):
+        result = P.analyze_media(video, tmp_path / 'run', cfg())
+
+    assert result['frames_processed'] == len(frames)
+    assert result['total_vehicles'] == sum(n for _fi, n in frames)
+    assert result['total_smoke'] > 0
+    source = result['smoke_source']
+    assert source['status'] == 'fallback' and source['detector'] == 'smokeunet_exhaust_roi'
+    assert 'RuntimeError' in source['reason'] and f'at frame {frames[fail_from][0]};' in source['reason']
+    assert '/' not in source['reason']
+    failures = [r for r in caplog.records if 'DB-Net smoke source failed' in r.getMessage()]
+    assert len(failures) == 1 and failures[0].exc_info
+
+    if fail_from == 0:
+        # every frame went the shipped way: exactly the shipped result
+        monkeypatch.undo()
+        scripted_detections(monkeypatch)
+        shipped = P.analyze_media(video, tmp_path / 'shipped', cfg(smoke_source='unet'))
+        assert smoke_view(result) == smoke_view(shipped)
+
+
+# --------------------------------------------------------------------------- #
+# videos with a single sampled frame take the still-image path
+# --------------------------------------------------------------------------- #
+def short_clip(tmp_path, frames):
+    """The first *frames* frames of the truck sample, re-encoded."""
+    import cv2
+
+    cap = cv2.VideoCapture(str(sample(TRUCK)))
+    out = tmp_path / 'short.mp4'
+    writer = None
+    for _ in range(frames):
+        ok, frame = cap.read()
+        assert ok
+        if writer is None:
+            writer = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*'mp4v'), 20.0,
+                                     (frame.shape[1], frame.shape[0]))
+        writer.write(frame)
+    writer.release()
+    cap.release()
+    return out
+
+
+def first_frame_detections(monkeypatch):
+    first = _detections(SPEC['videos'][TRUCK])[0]
+    monkeypatch.setattr(P.VehicleDetector, 'detect', lambda self, frame, conf=None: [dict(d) for d in first])
+
+
+def test_a_video_probed_as_one_sampled_frame_takes_the_still_path(monkeypatch, tmp_path):
+    clip = short_clip(tmp_path, 4)                    # 4 frames at sample rate 5 -> frame 0 only
+    monkeypatch.setattr(dbnet, 'load_dbnet', must_not_run)
+    monkeypatch.setattr(P, '_use_dbnet', must_not_run)
+    first_frame_detections(monkeypatch)
+    result = P.analyze_media(clip, tmp_path / 'out', cfg())
+    assert result['frames_processed'] == 1
+    assert result['smoke_source'] == {'status': 'still_image', 'detector': 'smokeunet_exhaust_roi',
+                                      'reason': P.SMOKE_REASON_SINGLE_FRAME, 'dbnet_stride': None}
+
+
+def test_a_video_that_turns_out_to_have_one_frame_is_redone_on_the_still_path(monkeypatch, tmp_path):
+    clip = short_clip(tmp_path, 4)
+    first_frame_detections(monkeypatch)
+    with np.load(Path(__file__).parent / 'fixtures' / 'cver' / 'grids.npz') as data:
+        grid0 = data[Path(TRUCK).stem][0].astype(np.float32)
+    used = []
+    ready = P._SmokeGate(P.SMOKE_STATUS_DBNET, '', 1, 'cpu', lambda raw: used.append(1) or grid0)
+    real_gate = P._smoke_gate
+    # the probe "cannot tell" how many frames there are, so the run starts on DB-Net
+    monkeypatch.setattr(P, '_planned_frames', lambda probe, c: None)
+    monkeypatch.setattr(P, '_smoke_gate',
+                        lambda c, kind, planned=None: ready if planned is None else real_gate(c, kind, planned))
+    progress = []
+    result = P.analyze_media(clip, tmp_path / 'out', cfg(), progress_cb=lambda p, s: progress.append(p))
+
+    assert used, 'the first pass ran on DB-Net'
+    assert result['smoke_source']['status'] == 'still_image'
+    assert result['smoke_source']['reason'] == P.SMOKE_REASON_SINGLE_FRAME
+    assert progress == sorted(progress) and progress[-1] == 100
+    # nothing from the discarded DB-Net pass is left on disk
+    written = {v['smoke']['mask_path'] for v in result['vehicles'] if v['smoke'] and v['smoke']['mask_path']}
+    on_disk = {f'masks/{p.name}' for p in (tmp_path / 'out' / 'masks').iterdir()}
+    assert on_disk == written
+
+    monkeypatch.undo()
+    first_frame_detections(monkeypatch)
+    shipped = P.analyze_media(clip, tmp_path / 'shipped', cfg(smoke_source='unet'))
+    assert smoke_view(result) == smoke_view(shipped)

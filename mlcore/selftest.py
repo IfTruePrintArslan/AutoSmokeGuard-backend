@@ -220,7 +220,8 @@ def _check_smoke_source(check: CheckResult, result: dict[str, Any], expected_vid
     status = source["status"]
     if check.kind == "image" and status not in ("still_image", "off"):
         check.fail(f"still image analysed with smoke source {status!r}; stills must use the shipped path")
-    if check.kind == "video" and expected_video and status != expected_video:
+    single = status == "still_image" and int(result.get("frames_processed") or 0) <= 1
+    if check.kind == "video" and expected_video and status != expected_video and not single:
         check.fail(f"video analysed with smoke source {status!r}, warm-up announced {expected_video!r}"
                    f" ({source.get('reason') or 'no reason given'})")
 

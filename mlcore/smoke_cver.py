@@ -45,7 +45,8 @@ Stride (``dbnet_stride``): on a GPU DB-Net runs on every sampled frame; on CPU o
 every other one, and a vehicle on a skipped frame inherits the previous frame's
 confirmed region when its box overlaps a confirmed vehicle's box with IoU >=
 ``cver_carry_iou`` (same measurements; the region's box moves with the vehicle's
-box so the overlay is drawn where the vehicle now is; ``"carried": True``).
+box so the overlay is drawn where the vehicle now is; ``"carried": True``, and no
+second mask PNG is written for it).
 
 Smoke record: ``roi`` is the region's crop box, ``mask`` the SmokeUNet
 probability inside the region (zero outside it), so the annotation overlay and
@@ -164,6 +165,26 @@ def _follow(roi: Mapping[str, int], before: Box, after: Box, shape: Sequence[int
             "w": roi["w"], "h": roi["h"]}
 
 
+def _region_crop(region: Mapping[str, Any], h: int, w: int) -> tuple[tuple[int, int, int, int], np.ndarray]:
+    """The region's crop box (bbox + 10 % each side, inside the frame) and its pixel mask in that box.
+
+    Each block covers ``[int(y0), ceil(y1)) x [int(x0), ceil(x1))`` frame pixels, as
+    in the evaluation; the blocks are drawn into a bbox-sized array rather than a
+    full-frame one (same result, no per-region full-frame allocation).
+    """
+    x0 = region["x0"].astype(np.int64)
+    y0 = region["y0"].astype(np.int64)
+    x1 = np.ceil(region["x1"]).astype(np.int64)
+    y1 = np.ceil(region["y1"]).astype(np.int64)
+    bx0, by0, bx1, by1 = int(x0.min()), int(y0.min()), int(x1.max()), int(y1.max())
+    px, py = int(0.1 * (bx1 - bx0)), int(0.1 * (by1 - by0))
+    box = (max(0, bx0 - px), max(0, by0 - py), min(w, bx1 + px), min(h, by1 + py))
+    inside = np.zeros((box[3] - box[1], box[2] - box[0]), bool)
+    for a, b, c, d in zip(y0 - box[1], y1 - box[1], x0 - box[0], x1 - box[0]):
+        inside[a:b, c:d] = True
+    return box, inside
+
+
 def _box(detection: Mapping[str, Any]) -> Box:
     b = detection["bbox"]
     return (float(b["x"]), float(b["y"]), float(b["x"] + b["w"]), float(b["y"] + b["h"]))
@@ -181,9 +202,16 @@ class CVerSource:
         self._previous: list[tuple[Box, dict[str, Any]]] = []
 
     def analyze(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
-                blob_floor: float) -> dict[int, dict[str, Any]]:
-        """``{detection index: smoke record}`` for this frame's confirmed vehicles."""
-        index, self._seen = self._seen, self._seen + 1
+                blob_floor: float, index: int | None = None) -> dict[int, dict[str, Any]]:
+        """``{detection index: smoke record}`` for this frame's confirmed vehicles.
+
+        *index* is the sampled frame's position in the run (0, 1, 2, ...); it sets
+        the stride phase, so a frame that failed before reaching this method does
+        not shift which frames run DB-Net.  ``None`` counts the calls instead.
+        """
+        if index is None:
+            index = self._seen
+        self._seen = index + 1
         boxes = [_box(d) for d in detections]
         if self.stride > 1 and index % self.stride:
             carried: dict[int, dict[str, Any]] = {}
@@ -196,6 +224,8 @@ class CVerSource:
                                       "carried": True}
                         break
             return carried
+        # Forget the last DB-Net frame first: if this one fails, nothing stale is carried.
+        self._previous = []
         out = self._confirm(raw, working, detections, boxes, blob_floor)
         self._previous = [(boxes[k], rec) for k, rec in out.items()]
         return out
@@ -216,14 +246,8 @@ class CVerSource:
         for region, owner in zip(regions, owners):
             if owner < 0:
                 continue
-            m = np.zeros((h, w), np.uint8)
-            for x0, x1, y0, y1 in zip(region["x0"], region["x1"], region["y0"], region["y1"]):
-                m[int(y0):int(np.ceil(y1)), int(x0):int(np.ceil(x1))] = 1
-            ys, xs = np.nonzero(m)
-            bx0, by0, bx1, by1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
-            px, py = int(0.1 * (bx1 - bx0)), int(0.1 * (by1 - by0))
-            box = (max(0, bx0 - px), max(0, by0 - py), min(w, bx1 + px), min(h, by1 + py))
-            todo.append((owner, box, m[box[1]:box[3], box[0]:box[2]].astype(bool)))
+            box, inside = _region_crop(region, h, w)
+            todo.append((owner, box, inside))
         if not todo:
             return {}
         crops = [working[b[1]:b[3], b[0]:b[2]] for _o, b, _m in todo]

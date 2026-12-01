@@ -5,25 +5,27 @@ Standard library only: the launcher calls this before any virtual environment
 exists, and the Docker build calls it as a plain script.
 
 The checkpoint (Chen & Peng 2023, "DB-Net: Detecting Vehicle Smoke with Deep
-Block Networks") is published by the authors on Google Drive.  The upstream
-repository has no licence file, so the weights are not committed to this
-repository or baked into a published image by us: each installation downloads
-them from the authors' link.  A download is accepted only when its size and
-sha256 match the pins below (repeated from ``mlcore/config.py``; a test keeps them
-equal).  Anything else is deleted, and the analysis pipeline then uses the
-shipped smoke path and says so.
+Block Networks") is published by the authors on Google Drive.  It is not
+committed to this repository: each installation downloads it from the authors'
+link.  A download is accepted only when its size and sha256 match the pins
+below (repeated from ``mlcore/config.py``; a test keeps them equal).  Anything
+else is deleted, and the analysis pipeline then uses the shipped smoke path and
+says so.
 
 Google Drive serves files of this size through an interstitial "can't scan this
 file for viruses" page: the first response is HTML carrying a small form whose
 hidden fields (``id``, ``export``, ``confirm``, ``uuid``) must be sent back to get
-the file itself.  :func:`fetch` handles that step.
+the file itself.  :func:`fetch` handles that step; the form may only send it to
+an https Google host.
 
 Usage::
 
-    python tools/fetch_dbnet.py                     # -> backend/ml_assets/dbnet/Coarse2fine.pth
+    python tools/fetch_dbnet.py                     # -> <ml assets>/dbnet/Coarse2fine.pth
     python tools/fetch_dbnet.py --dest PATH
 
-Exit status 0 when the file is present and verified, 1 otherwise (message on stderr).
+``<ml assets>`` is ``$ASG_ML_ASSETS`` when set, else ``backend/ml_assets`` -- the
+same rule as ``mlcore/config.py``.  Exit status 0 when the file is present and
+verified, 1 otherwise (message on stderr).
 """
 
 from __future__ import annotations
@@ -31,9 +33,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import os
 import re
 import sys
-import urllib.error
+import tempfile
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -42,10 +46,22 @@ DBNET_DRIVE_ID = "1M7PR7yU48SeyJWkhLPFKyk23ilbAtENb"
 DBNET_SHA256 = "5b889a47246b2e29b2a22b8bf2a034e185dbc78a414cd8a01f3ead47c9c24e4c"
 DBNET_SIZE_BYTES = 34_397_165
 DOWNLOAD_URL = "https://drive.usercontent.google.com/download"
-DEFAULT_DEST = Path(__file__).resolve().parent.parent / "ml_assets" / "dbnet" / "Coarse2fine.pth"
+BACKEND_DIR = Path(__file__).resolve().parent.parent
 USER_AGENT = "AutoSmokeGuard-setup/1.0 (+python-urllib)"
+#: Hosts the confirmation form may send the request to (the host itself or a subdomain).
+ALLOWED_HOSTS = ("google.com", "googleusercontent.com", "googleapis.com")
+#: Whole download, confirmation page included.
+DEADLINE_SECONDS = 15 * 60
 #: Cap on how much of an HTML interstitial page is read.
 _MAX_PAGE_BYTES = 2_000_000
+
+
+def ml_assets_dir() -> Path:
+    """``$ASG_ML_ASSETS`` or ``backend/ml_assets`` (the rule ``mlcore/config.py`` uses)."""
+    return Path(os.environ.get("ASG_ML_ASSETS") or (BACKEND_DIR / "ml_assets"))
+
+
+DEFAULT_DEST = ml_assets_dir() / "dbnet" / "Coarse2fine.pth"
 
 
 class FetchError(RuntimeError):
@@ -82,6 +98,20 @@ def confirm_request(page: str) -> tuple[str, dict[str, str]] | None:
     return html.unescape(form.group(1)), fields
 
 
+def confirm_url(action: str, fields: dict[str, str], base: str = DOWNLOAD_URL) -> str:
+    """The URL the confirmation form submits to: *action* resolved against *base*,
+    its own query merged with *fields*.  Raises :class:`FetchError` unless it is
+    https on a Google host."""
+    parts = urllib.parse.urlsplit(urllib.parse.urljoin(base, action))
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
+        raise FetchError(f"the download confirmation form points somewhere unexpected ({parts.scheme}://{host}); "
+                         "not followed")
+    query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    query.update(fields)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), ""))
+
+
 def _open(url: str, timeout: float, opener):
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     return opener(request, timeout=timeout)
@@ -92,18 +122,24 @@ def _is_html(response) -> bool:
 
 
 def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: str = DBNET_SHA256,
-          size: int = DBNET_SIZE_BYTES, timeout: float = 120.0, opener=urllib.request.urlopen,
-          progress=None) -> int:
+          size: int = DBNET_SIZE_BYTES, timeout: float = 120.0, deadline_s: float = DEADLINE_SECONDS,
+          opener=urllib.request.urlopen, progress=None, clock=time.monotonic) -> int:
     """Download, verify and atomically install the checkpoint at *dest*; return its size.
 
-    Raises :class:`FetchError` with a readable message on any failure; a partial or
-    unverified file is never left at *dest*.
+    Raises :class:`FetchError` with a readable message on any failure (network,
+    HTTP protocol, disk, a wrong file, or the whole download taking longer than
+    *deadline_s*); a partial or unverified file is never left behind.  The
+    download goes to a temporary file of its own next to *dest*, so two fetches
+    at once cannot mix their bytes, and the file is hashed again on disk before
+    it is moved into place.
     """
     dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
+    deadline = clock() + float(deadline_s)
     url = DOWNLOAD_URL + "?" + urllib.parse.urlencode({"id": file_id, "export": "download"})
+    part: Path | None = None
+    installed = False
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
         response = _open(url, timeout, opener)
         if _is_html(response):
             page = response.read(_MAX_PAGE_BYTES).decode("utf-8", "replace")
@@ -113,17 +149,20 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
                 raise FetchError("Google Drive returned a web page instead of the file and no download "
                                  "confirmation form was found (the link may have changed or its download "
                                  "quota is exhausted; try again later)")
-            action, fields = confirm
-            response = _open(action + "?" + urllib.parse.urlencode(fields), timeout, opener)
+            response = _open(confirm_url(*confirm), timeout, opener)
             if _is_html(response):
                 response.close()
                 raise FetchError("Google Drive still returned a web page after the download confirmation "
                                  "(download quota exhausted or access restricted; try again later)")
+        handle = tempfile.NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".", suffix=".part", delete=False)
+        part = Path(handle.name)
         digest = hashlib.sha256()
         got = 0
-        with response, part.open("wb") as handle:
+        with response, handle:
             total = int(response.headers.get("Content-Length") or 0) or size
             while True:
+                if clock() > deadline:
+                    raise FetchError(f"download took longer than {deadline_s / 60:.0f} minutes; aborted")
                 chunk = response.read(1 << 16)
                 if not chunk:
                     break
@@ -134,18 +173,24 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
                     raise FetchError(f"download is larger than expected ({got} bytes); aborted")
                 if progress is not None:
                     progress(got, total)
+        if got != size or digest.hexdigest() != sha256:
+            raise FetchError(f"downloaded file did not verify (size {got}, sha256 {digest.hexdigest()[:12]}...; "
+                             f"expected size {size}, sha256 {sha256[:12]}...); it was deleted")
+        if part.stat().st_size != size or sha256_of(part) != sha256:
+            raise FetchError("the downloaded file changed on disk before it was installed; it was deleted")
+        part.replace(dest)
+        installed = True
+        return got
     except FetchError:
-        part.unlink(missing_ok=True)
         raise
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        part.unlink(missing_ok=True)
-        raise FetchError(f"download failed: {exc}") from exc
-    if got != size or digest.hexdigest() != sha256:
-        part.unlink(missing_ok=True)
-        raise FetchError(f"downloaded file did not verify (size {got}, sha256 {digest.hexdigest()[:12]}...; "
-                         f"expected size {size}, sha256 {sha256[:12]}...); it was deleted")
-    part.replace(dest)
-    return got
+    except Exception as exc:  # noqa: BLE001 - network, HTTP protocol (http.client.HTTPException), disk
+        raise FetchError(f"download failed: {type(exc).__name__}: {exc}") from exc
+    finally:
+        if part is not None and not installed:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def ensure(dest: Path = DEFAULT_DEST, **kwargs) -> str:
@@ -166,7 +211,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         state = ensure(args.dest, timeout=args.timeout)
-    except FetchError as exc:
+    except (FetchError, OSError) as exc:
         print(f"DB-Net weights: {exc}", file=sys.stderr)
         return 1
     print(f"DB-Net weights: {state} ({args.dest.name}, sha256 verified)")

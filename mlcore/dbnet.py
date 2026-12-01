@@ -9,12 +9,11 @@ torchvision's ResNet-50; nothing from the authors' code is imported or run.
 Weights
 -------
 The authors publish the "Coarse2fine" checkpoint as a plain ``state_dict``
-(Google Drive; see ``mlcore.config.DBNET_DRIVE_ID``).  The upstream repository
-ships no licence file, so the checkpoint is **not committed or redistributed**:
+(Google Drive; see ``mlcore.config.DBNET_DRIVE_ID``).  It is not committed:
 the launcher and the Docker build download it from the authors' link at setup
-(``tools/fetch_dbnet.py``).  It is accepted only if its sha256 matches
-``mlcore.config.DBNET_SHA256``, and it is loaded with ``weights_only=True``
-(tensors only, no pickled code) and ``strict=True``.
+(``tools/fetch_dbnet.py``).  It is read once, accepted only if those bytes hash
+to ``mlcore.config.DBNET_SHA256``, and loaded from them with
+``weights_only=True`` (tensors only, no pickled code) and ``strict=True``.
 
 When the file is missing or does not verify, :func:`dbnet_status` says why and
 the pipeline keeps the shipped SmokeUNet path for everything
@@ -30,6 +29,7 @@ resolution).  Output: P(smoke) per 16x16 input block.
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import math
 import threading
@@ -99,12 +99,19 @@ def file_sha256(path: Path) -> str:
     return _SHA_CACHE[key]
 
 
-def dbnet_status(path: str | Path, expected_sha256: str) -> tuple[bool, str]:
+def _not_found(p: Path) -> str:
+    # Valid on a developer machine and inside the container alike.
+    return f"DB-Net weights not found ({p.name}); fetch them with: python tools/fetch_dbnet.py"
+
+
+def dbnet_status(path: str | Path | None, expected_sha256: str) -> tuple[bool, str]:
     """``(usable, reason)`` for a DB-Net checkpoint; never raises."""
+    if not path:
+        return False, "no DB-Net weights path configured"
     p = Path(path)
     try:
         if not p.is_file():
-            return False, f"DB-Net weights not found ({p.name}); run the launcher's ML-assets step"
+            return False, _not_found(p)
         sha = file_sha256(p)
     except OSError as exc:
         return False, f"DB-Net weights unreadable ({type(exc).__name__})"
@@ -113,18 +120,37 @@ def dbnet_status(path: str | Path, expected_sha256: str) -> tuple[bool, str]:
     return True, ""
 
 
-def load_dbnet(path: str | Path, expected_sha256: str, device: torch.device) -> tuple[DBNet | None, str]:
+def _read_verified(p: Path, expected_sha256: str) -> tuple[bytes | None, str]:
+    """The checkpoint's bytes if they hash to the pin -- read once, so what is
+    checked is exactly what gets loaded."""
+    try:
+        if not p.is_file():
+            return None, _not_found(p)
+        data = p.read_bytes()
+    except OSError as exc:
+        return None, f"DB-Net weights unreadable ({type(exc).__name__})"
+    sha = hashlib.sha256(data).hexdigest()
+    if sha != expected_sha256:
+        return None, f"DB-Net weights failed the sha256 check (got {sha[:12]}...)"
+    return data, ""
+
+
+def load_dbnet(path: str | Path | None, expected_sha256: str, device: torch.device) -> tuple[DBNet | None, str]:
     """Verified, cached, warmed-up DB-Net on *device*, or ``(None, reason)``.  Never raises."""
-    ok, reason = dbnet_status(path, expected_sha256)
-    if not ok:
-        return None, reason
-    key = (str(Path(path)), str(device))
+    if not path:
+        return None, "no DB-Net weights path configured"
+    p = Path(path)
+    key = (str(p), str(device))
     with _LOCK:
         net = _NETS.get(key)
-        if net is not None:
+        if net is not None and dbnet_status(p, expected_sha256)[0]:
             return net, ""
+        data, reason = _read_verified(p, expected_sha256)
+        if data is None:
+            _NETS.pop(key, None)
+            return None, reason
         try:
-            state = torch.load(str(path), map_location="cpu", weights_only=True)
+            state = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
             model = DBNet(2)
             model.load_state_dict(state, strict=True)
             model = model.eval().to(device)

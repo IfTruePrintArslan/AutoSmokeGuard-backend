@@ -204,18 +204,19 @@ class MLConfig:
     plate_ocr_config: str = str(PLATE_OCR_CONFIG)
 
     # -- video smoke source: DB-Net regions confirmed by SmokeUNet ---------- #
-    # Selected and measured on the real-footage evaluation protocol
-    # (``mlcore.training.protocol``: 112 tuning items in 5 scene folds, a frozen
-    # 17-item final test).  Every value below was chosen leave-one-scene-out on
-    # the tuning pool with a rule fixed in advance (one clean false alarm counts
-    # as much as one missed plume); evidence reviewed on raw/outlined crops and
-    # re-checked blind.  Tuning pool, smoky clips caught with the alarm evidence
-    # on the plume: 29/64 vs 19/64 for the exhaust-ROI SmokeUNet path; clean false
-    # alarms 3/44 vs 8/44.  Final test (scored once): catches tied 1/3 vs 1/3,
-    # clean false alarms 3/14 vs 4/14.  Backend README, "Video smoke: DB-Net
-    # regions confirmed by SmokeUNet".  Single still images always use the
-    # shipped path: the evidence here is multi-frame confirmation, and it has no
-    # validation on stills.
+    # Selected and measured on the real-footage evaluation protocol (112 tuning
+    # items from 52 scenes, scored leave-one-scene-out; a frozen 17-item final
+    # test).  Every value below was chosen leave-one-scene-out on the tuning pool
+    # with a rule fixed in advance (one clean false alarm counts as much as one
+    # missed plume); evidence reviewed on raw/outlined crops and re-checked blind.
+    # As shipped (videos this path, still photos the exhaust-ROI path), against
+    # the exhaust-ROI SmokeUNet path for everything: tuning pool, smoky clips
+    # caught with the evidence on the plume 28/64 (stride 1) and 27/64 (stride 2)
+    # vs 19/64; clean false alarms 3/44 and 5/44 vs 8/44.  Final test (scored
+    # once): catches 1/3 for all; clean false alarms 3/14 and 1/14 vs 4/14.
+    # Backend README, "Video smoke: DB-Net regions confirmed by SmokeUNet".
+    # Single still images always use the shipped path: the evidence here is
+    # multi-frame confirmation, and it has no validation on stills.
     #: ``"cver"`` (videos use DB-Net + SmokeUNet confirmation) or ``"unet"``
     #: (shipped path for everything).  ``ASG_SMOKE_SOURCE`` overrides.
     smoke_source: str = SMOKE_SOURCE_CVER
@@ -308,7 +309,8 @@ class MLConfig:
         if self.smoke_source not in SMOKE_SOURCES:
             logger.warning("Unknown smoke_source %r; using %r.", self.smoke_source, SMOKE_SOURCE_CVER)
             self.smoke_source = SMOKE_SOURCE_CVER
-        self.dbnet_weights = os.environ.get("ASG_DBNET_WEIGHTS", "").strip() or str(self.dbnet_weights)
+        self.dbnet_weights = (os.environ.get("ASG_DBNET_WEIGHTS", "").strip()
+                              or (str(self.dbnet_weights) if self.dbnet_weights else str(DBNET_WEIGHTS)))
         self.dbnet_stride = (os.environ.get("ASG_DBNET_STRIDE", "").strip() or str(self.dbnet_stride)).lower()
         if self.dbnet_stride not in {"auto", "1", "2"}:
             self.dbnet_stride = "auto"

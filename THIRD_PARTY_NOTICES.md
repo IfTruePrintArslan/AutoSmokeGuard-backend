@@ -85,7 +85,9 @@ and therefore relies on AGPL-3.0 compliance.
   launcher, the Docker build and `tools/fetch_dbnet.py` download them from the
   authors' link at setup and accept them only with the pinned size and
   sha256 (`ml_assets/dbnet/SOURCE.md`; `.gitignore` keeps the file out of
-  git). Build images you intend to publish with `--build-arg FETCH_DBNET=0`.
+  git). Build images you intend to publish with `--build-arg FETCH_DBNET=0`
+  (`.dockerignore` keeps local copies out, so such an image has no weights;
+  the default build fetches them into the image).
   Without the file the application uses its own exhaust-ROI smoke path.
 - No upstream code is used: `mlcore/dbnet.py` declares the network on
   torchvision's ResNet-50 and loads the downloaded `state_dict` with

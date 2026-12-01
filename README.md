@@ -474,22 +474,27 @@ confirmed region if its box overlaps a confirmed box with IoU ≥ 0.3
 with a rule fixed in advance (one clean false alarm counts as much as one
 missed plume).
 
-**Still images keep the exhaust-ROI SmokeUNet path, always.** This path's
-evidence is multi-frame confirmation and it has no validation on stills.
+**Still images keep the exhaust-ROI SmokeUNet path, always** — and so does a
+video that yields a single sampled frame. This path's evidence is multi-frame
+confirmation and it has no validation on stills.
 
 **Measured** on the real-footage protocol (`mlcore.training` evaluation: 112
-tuning clips from 52 scenes, scored leave-one-scene-out, and a 17-clip final
+tuning items from 52 scenes, scored leave-one-scene-out, and a 17-item final
 test frozen beforehand and scored once). "Caught" means the alarm's evidence
 lies on the plume, checked on raw and outlined crops and re-checked by a blind
-reviewer.
+reviewer. The two right-hand columns are what ships: DB-Net + SmokeUNet for
+the videos, the exhaust-ROI path for the protocol's still photos (3 in the
+tuning pool, 2 in the final test). Scored as DB-Net + SmokeUNet everywhere, the
+tuning pool would show one more catch (a still photo, 29/64 and 28/64) — that
+catch does not ship.
 
-| | Exhaust-ROI SmokeUNet (previous) | DB-Net + SmokeUNet, stride 1 (GPU) | stride 2 (CPU) |
+| | Exhaust-ROI SmokeUNet (previous) | As shipped, stride 1 (GPU) | As shipped, stride 2 (CPU) |
 |---|---|---|---|
-| Tuning pool: smoky clips caught on the plume (64, 11 scenes) | 19/64 | **29/64** | 28/64 |
-| Tuning pool: clean clips with a false alarm (44) | 8/44 | **3/44** | 5/44 |
+| Tuning pool: smoky items caught on the plume (64, 11 scenes) | 19/64 | **28/64** | 27/64 |
+| Tuning pool: clean items with a false alarm (44) | 8/44 | **3/44** | 5/44 |
 | Tuning pool: out-of-envelope tailpipe close-ups (4) | 0/4 | 0/4 | 0/4 |
-| Final test: smoky clips caught on the plume (3) | 1/3 | 1/3 | 1/3 |
-| Final test: clean clips with a false alarm (14) | 4/14 | 3/14 | 1/14 |
+| Final test: smoky items caught on the plume (3) | 1/3 | 1/3 | 1/3 |
+| Final test: clean items with a false alarm (14) | 4/14 | 3/14 | 1/14 |
 | Self-test sample videos, idle machine (Apple M4), processed frames/s | 21–26 (mps), 7.1–12.2 (CPU) | 8.7–11.6 (mps) | 7.7–11.2 (CPU) |
 
 *Limits.* The tuning-pool gain rests on 64 smoky clips from 11 scenes; for
@@ -501,16 +506,39 @@ plume whose track is confirmed on too few frames (15 % < 30 %) and a single
 still photo. On mps DB-Net cuts the sample clips from 21–26 to 9–12
 processed frames/s; on CPU the every-other-frame stride keeps the previous
 speed. DB-Net was trained on PoVSSeg (3,962 road-traffic images of buses,
-trucks and cars); footage unlike that and unlike the protocol is untested.
+trucks and cars); footage unlike that and unlike the protocol is untested, and
+so are very small frames: a region's crop has no minimum size (the exhaust-ROI
+path declines ROIs under its minimum side), which matters for low-resolution
+video, outside the evaluated footage (mostly 854×480).
+
+*Behaviour that changes with it.*
+- Severity is computed by the same functions on the confirmed region's crop
+  and mask, but its bands were calibrated on exhaust-ROI masks and have **not
+  been re-validated** on these masks (a region crop is often a whole plume).
+- The admin **`smoke_mask_threshold` no longer affects video detection**:
+  regions are confirmed at a fixed SmokeUNet probability of 0.5
+  (`cver_confirm_min_prob`); for videos the admin value only feeds the
+  severity measurement. Still images use it as before.
+- DB-Net adds memory per worker process: about +0.45 GB resident on CPU and
+  +0.2 GB on mps (measured on an Apple M4 after loading and three frames).
+- If DB-Net or its confirmation fails during a run (for example a GPU
+  out-of-memory error), that frame keeps its vehicles, it and the rest of the
+  run use the exhaust-ROI path, and `smoke_source` becomes a `fallback` naming
+  the error and the frame.
 
 **Weights and fallback.** The checkpoint (34 MB) is **not in the repository**:
 the upstream code has no licence file, so it is downloaded from the authors'
 Google Drive link by the launcher (phase "ML assets — DB-Net video smoke
-detector"), by the Docker build (`--build-arg FETCH_DBNET=0` to skip) or by
-`python tools/fetch_dbnet.py`, and kept only if its size and sha256 match the
+detector"), by the Docker build (`--build-arg FETCH_DBNET=0` to skip; the
+build never copies a local copy in, see `.dockerignore`) or by
+`python tools/fetch_dbnet.py`, into `$ASG_ML_ASSETS/dbnet/` (default
+`backend/ml_assets/dbnet/`), and kept only if its size and sha256 match the
 pins (`mlcore/config.py`, provenance in `ml_assets/dbnet/SOURCE.md`). It is
-loaded with `weights_only=True` and `strict=True`. When it is missing, fails
-its pin or cannot be loaded, **every media uses the exhaust-ROI path** and the
+read once and loaded from the verified bytes with `weights_only=True` and
+`strict=True`. When it is missing, fails
+its pin or cannot be loaded, or the SmokeUNet checkpoint is unavailable (the
+classical fallback segmenter is not a validated confirmer), **every media uses
+the exhaust-ROI path** and the
 result says why — `analyze_media(...)["smoke_source"]`:
 `{"status": "dbnet_confirmed" | "still_image" | "fallback" | "off",
 "detector", "reason", "dbnet_stride"}`, stored by the worker in the run's
@@ -545,7 +573,7 @@ DB-Net path off.
 | `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets, including the plate-reading models in `anpr/` (copy them with their names unchanged: they are checked against sha256 pins) |
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `cver` | `cver`: videos use DB-Net regions confirmed by the SmokeUNet (stills always the exhaust-ROI path); `unet`: the exhaust-ROI path for everything |
-| `ASG_DBNET_WEIGHTS` | `ml_assets/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
+| `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely. The launcher's setup steps (`migrate`, `import_sqlite`, `tools/seed.py`, sample media) always set it, so only the servers start the worker |
 | `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |

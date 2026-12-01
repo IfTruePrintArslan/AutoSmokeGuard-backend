@@ -5,7 +5,11 @@ canned responses -- Google Drive's "can't scan this file for viruses" page
 (the form the real endpoint returns for a file of this size), then the bytes.
 """
 import hashlib
+import http.client
 import io
+import os
+import subprocess
+import sys
 import urllib.error
 import urllib.parse
 from pathlib import Path
@@ -141,13 +145,11 @@ def test_pins_and_paths_agree_everywhere(settings):
     assert fetch_dbnet.DBNET_SHA256 == config.DBNET_SHA256
     assert fetch_dbnet.DBNET_SIZE_BYTES == config.DBNET_SIZE_BYTES
     assert fetch_dbnet.DBNET_DRIVE_ID == config.DBNET_DRIVE_ID
-    # mlcore honours ASG_ML_ASSETS; the launcher, the fetcher and the Django
-    # setting all use backend/ml_assets
-    tail = ('ml_assets', 'dbnet', 'Coarse2fine.pth')
-    assert config.DBNET_WEIGHTS.parts[-2:] == tail[1:]
-    assert fetch_dbnet.DEFAULT_DEST == dev_runner.DBNET_WEIGHTS
-    assert dev_runner.DBNET_WEIGHTS == dev_runner.BACKEND_DIR.joinpath(*tail)
-    assert Path(settings.ASG['DBNET_WEIGHTS']) == dev_runner.BACKEND_DIR.joinpath(*tail)
+    # one location rule everywhere ($ASG_ML_ASSETS or backend/ml_assets): see
+    # test_every_component_honours_asg_ml_assets for the override
+    assert fetch_dbnet.DEFAULT_DEST == config.DBNET_WEIGHTS
+    assert dev_runner.DBNET_WEIGHTS == config.DBNET_WEIGHTS
+    assert Path(settings.ASG['DBNET_WEIGHTS']) == config.DBNET_WEIGHTS
 
 
 def test_the_checkpoint_is_kept_out_of_git():
@@ -155,3 +157,123 @@ def test_the_checkpoint_is_kept_out_of_git():
     assert 'ml_assets/dbnet/*' in rules
     assert '!ml_assets/dbnet/SOURCE.md' in rules
     assert not any(rule.startswith('!ml_assets/dbnet/') and rule.endswith('.pth') for rule in rules)
+
+
+# --------------------------------------------------------------------------- #
+# protocol errors, the confirmation URL, deadline, temp files, CLI, location
+# --------------------------------------------------------------------------- #
+class CutResponse(Response):
+    """A chunked body cut off mid-stream: the second read raises IncompleteRead."""
+
+    def __init__(self):
+        super().__init__(PAYLOAD)
+        self.reads = 0
+
+    def read(self, n=-1):
+        self.reads += 1
+        if self.reads > 1:
+            raise http.client.IncompleteRead(b'', 1000)
+        return super().read(n)
+
+
+@pytest.mark.parametrize('responses', [
+    [CutResponse()],
+    [http.client.BadStatusLine('garbage')],
+    [Response(CONFIRM_PAGE, 'text/html'), http.client.RemoteDisconnected('closed')],
+], ids=['incomplete-read', 'bad-status-line', 'disconnect-after-confirm'])
+def test_http_protocol_errors_become_fetch_errors_and_leave_nothing(tmp_path, responses):
+    dest = tmp_path / 'dbnet' / 'Coarse2fine.pth'
+    with pytest.raises(fetch_dbnet.FetchError, match='download failed'):
+        fetch_dbnet.fetch(dest, opener=Opener(*responses), **PINS)
+    assert list(dest.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize('action, expected', [
+    ('https://drive.usercontent.google.com/download',
+     'https://drive.usercontent.google.com/download?id=FILEID&confirm=t'),
+    ('/download', 'https://drive.usercontent.google.com/download?id=FILEID&confirm=t'),
+    ('https://drive.usercontent.google.com/download?authuser=0',
+     'https://drive.usercontent.google.com/download?authuser=0&id=FILEID&confirm=t'),
+    ('https://doc-0s-1c.googleusercontent.com/x', 'https://doc-0s-1c.googleusercontent.com/x?id=FILEID&confirm=t'),
+])
+def test_confirmation_url_is_resolved_and_merged(action, expected):
+    assert fetch_dbnet.confirm_url(action, {'id': 'FILEID', 'confirm': 't'}) == expected
+
+
+@pytest.mark.parametrize('action', [
+    'http://drive.usercontent.google.com/download',      # not https
+    'https://evil.example/download',
+    'https://google.com.evil.example/download',
+    'https://notgoogle.com/download',
+    'file:///etc/passwd',
+    'ftp://drive.google.com/x',
+])
+def test_confirmation_form_may_only_point_at_google_over_https(tmp_path, action):
+    page = CONFIRM_PAGE.replace('https://drive.usercontent.google.com/download', action)
+    opener = Opener(Response(page, 'text/html'), Response(PAYLOAD))
+    with pytest.raises(fetch_dbnet.FetchError, match='unexpected'):
+        fetch_dbnet.fetch(tmp_path / 'Coarse2fine.pth', opener=opener, **PINS)
+    assert len(opener.urls) == 1, 'the foreign URL must not be requested'
+
+
+def test_the_whole_download_has_a_deadline(tmp_path):
+    ticks = iter([0.0, 10.0, 10_000.0])
+    dest = tmp_path / 'dbnet' / 'Coarse2fine.pth'
+
+    class Slow(Response):
+        def read(self, n=-1):
+            return super().read(16)
+
+    with pytest.raises(fetch_dbnet.FetchError, match='longer than 15 minutes'):
+        fetch_dbnet.fetch(dest, opener=Opener(Slow(PAYLOAD)), clock=lambda: next(ticks), **PINS)
+    assert list(dest.parent.iterdir()) == []
+
+
+def test_each_fetch_writes_its_own_temporary_file(tmp_path):
+    dest = tmp_path / 'dbnet' / 'Coarse2fine.pth'
+    seen = []
+
+    def progress(got, total):
+        seen.extend(p.name for p in dest.parent.iterdir())
+
+    fetch_dbnet.fetch(dest, opener=Opener(Response(PAYLOAD)), progress=progress, **PINS)
+    temp = set(seen)
+    assert len(temp) == 1
+    (name,) = temp
+    assert name.startswith('Coarse2fine.pth.') and name.endswith('.part') and name != 'Coarse2fine.pth.part'
+    assert sorted(p.name for p in dest.parent.iterdir()) == ['Coarse2fine.pth']
+
+
+def test_the_file_is_hashed_again_on_disk_before_it_is_installed(tmp_path, monkeypatch):
+    dest = tmp_path / 'dbnet' / 'Coarse2fine.pth'
+    monkeypatch.setattr(fetch_dbnet, 'sha256_of', lambda path: '0' * 64)   # what is on disk differs
+    with pytest.raises(fetch_dbnet.FetchError, match='changed on disk'):
+        fetch_dbnet.fetch(dest, opener=Opener(Response(PAYLOAD)), **PINS)
+    assert list(dest.parent.iterdir()) == []
+
+
+def test_cli_reports_a_disk_error_instead_of_a_traceback(tmp_path, capsys):
+    dest = tmp_path / 'Coarse2fine.pth'
+    dest.mkdir()                                     # a directory where the file should be
+    assert fetch_dbnet.main(['--dest', str(dest)]) == 1
+    assert 'DB-Net weights:' in capsys.readouterr().err
+
+
+def test_every_component_honours_asg_ml_assets(tmp_path):
+    """mlcore, the fetcher, the launcher and the Django setting agree on where the file lives."""
+    backend = Path(fetch_dbnet.__file__).resolve().parent.parent
+    probe = (
+        "import os, django\n"
+        "from mlcore.config import DBNET_WEIGHTS\n"
+        "from tools import fetch_dbnet, dev_runner\n"
+        "from django.conf import settings\n"
+        "print(DBNET_WEIGHTS); print(fetch_dbnet.DEFAULT_DEST); print(dev_runner.DBNET_WEIGHTS)\n"
+        "print(settings.ASG['DBNET_WEIGHTS'])\n"
+    )
+    env = {**os.environ, 'ASG_ML_ASSETS': str(tmp_path / 'assets'), 'PYTHONPATH': str(backend),
+           'DJANGO_SETTINGS_MODULE': 'config.settings'}
+    done = subprocess.run([sys.executable, '-c', probe], cwd=backend, env=env, capture_output=True, text=True,
+                          timeout=300)
+    assert done.returncode == 0, done.stderr
+    expected = str(tmp_path / 'assets' / 'dbnet' / 'Coarse2fine.pth')
+    assert done.stdout.split() == [expected] * 4

@@ -23,10 +23,13 @@ not redistributed: the launcher (`python start.py`, phase "ML assets — DB-Net
 video smoke detector") and the Docker build download them from the authors'
 link with `tools/fetch_dbnet.py`, which keeps the file only if its size and
 sha256 match the pins above (also in `mlcore/config.py`, `DBNET_SHA256`). Ask
-the authors before shipping an image or archive that contains the file.
+the authors before shipping an image or archive that contains the file (the
+default Docker build does; `--build-arg FETCH_DBNET=0` does not, because
+`.dockerignore` keeps local copies out of the build context).
 
-**Loading.** `mlcore.dbnet.load_dbnet` re-checks the sha256, then loads with
-`torch.load(..., weights_only=True)` (tensors only) and `strict=True`.
+**Loading.** `mlcore.dbnet.load_dbnet` reads the file once, checks the sha256
+of those bytes, then loads them with `torch.load(..., weights_only=True)`
+(tensors only) and `strict=True`.
 
 **Without it.** If the file is missing or does not verify, every media is
 analysed with the shipped SmokeUNet exhaust-ROI path and each analysis result

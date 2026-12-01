@@ -5,6 +5,8 @@ The phase never fails the launch.  The download is ``tools/fetch_dbnet.py``
 backend interpreter (``python -m mlcore.smoke_cver``), because it holds the
 sha256 pin, the device and the configuration.
 """
+import http.client
+
 import pytest
 
 from tools import dev_runner, fetch_dbnet
@@ -15,7 +17,7 @@ READY = ('smoke detector: DB-Net confirmed (video)\n'
          'stills: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame evidence '
          'and has no validation on still images)\n')
 FALLBACK = ('smoke detector: SmokeUNet exhaust ROI (fallback: DB-Net weights not found '
-            "(Coarse2fine.pth); run the launcher's ML-assets step)\n")
+            '(Coarse2fine.pth); fetch them with: python tools/fetch_dbnet.py)\n')
 
 
 @pytest.fixture
@@ -120,3 +122,17 @@ def test_the_phase_follows_the_ml_assets_phase(dbnet_launcher):
     assert plan.index('phase_dbnet') == plan.index('phase_ml_assets') + 1
     frontend = dev_runner.Launcher(dev_runner.build_parser().parse_args(['--frontend-only', '--no-color']))
     assert 'phase_dbnet' not in [h.__name__ for _t, h in frontend.build_plan()]
+
+
+@pytest.mark.parametrize('error', [
+    http.client.IncompleteRead(b'', 1000),
+    RuntimeError('something unexpected'),
+    IsADirectoryError(21, 'Is a directory'),
+], ids=['http-protocol', 'unexpected', 'disk'])
+def test_no_download_error_ever_fails_the_launch(dbnet_launcher, capsys, error):
+    launcher = dbnet_launcher(present=False, output=FALLBACK, fetch_error=error)
+    step = run_phase(launcher)
+    out = capsys.readouterr().out
+    assert 'DB-Net weights:' in out
+    assert launcher.warnings[0].startswith('DB-Net weights:')
+    assert step.summary == 'shipped smoke path (fallback)' and not step.soft_failed

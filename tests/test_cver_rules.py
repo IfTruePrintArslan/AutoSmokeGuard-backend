@@ -304,3 +304,153 @@ def test_a_carried_region_stays_inside_the_frame():
 
     roi = {'x': 150, 'y': 2, 'w': 20, 'h': 10}
     assert _follow(roi, (0, 0, 10, 10), (30, -5, 40, 5), (160, 160, 3)) == {'x': 140, 'y': 0, 'w': 20, 'h': 10}
+
+
+def test_a_failed_dbnet_frame_leaves_nothing_to_carry():
+    grids = [PLUME, None]
+
+    def grid_fn(raw):
+        grid = grids.pop(0)
+        if grid is None:
+            raise RuntimeError('MPS backend out of memory')
+        return grid
+
+    src = CVerSource(MLConfig(enhance=False).validate(), ScriptedSegmenter([0.9]), grid_fn, 2)
+    assert set(src.analyze(FRAME_IMG, FRAME_IMG, [TRUCK], 100.0, index=0)) == {0}
+    assert set(src.analyze(FRAME_IMG, FRAME_IMG, [TRUCK], 100.0, index=1)) == {0}   # carried
+    with pytest.raises(RuntimeError):
+        src.analyze(FRAME_IMG, FRAME_IMG, [TRUCK], 100.0, index=2)
+    # the next skipped frame must not carry frame 0's region over the failed frame
+    assert src.analyze(FRAME_IMG, FRAME_IMG, [TRUCK], 100.0, index=3) == {}
+
+
+def test_stride_phase_follows_the_sampled_frame_not_the_successful_calls():
+    from mlcore import pipeline as P
+
+    class Detector:
+        def __init__(self):
+            self.calls = 0
+
+        def detect(self, frame):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError('decoder hiccup')
+            return [TRUCK]
+
+    cfg = MLConfig(enhance=False).validate()
+    analyzer = P._FrameAnalyzer(cfg)
+    analyzer.detector = Detector()
+    analyzer.segmenter = ScriptedSegmenter([0.9])
+    calls = []
+
+    def grid_fn(raw):
+        calls.append(len(calls))
+        return PLUME
+
+    P._use_dbnet(analyzer, cfg, P._SmokeGate(P.SMOKE_STATUS_DBNET, '', 2, 'cpu', grid_fn))
+    analyzer.process(FRAME_IMG)                      # sampled frame 0: DB-Net
+    with pytest.raises(RuntimeError):
+        analyzer.process(FRAME_IMG)                  # sampled frame 1: fails in detect
+    analyzer.process(FRAME_IMG)                      # sampled frame 2: DB-Net again
+    analyzer.process(FRAME_IMG)                      # sampled frame 3: skipped
+    assert len(calls) == 2
+
+
+def _region_crop_full_frame(region, h, w):
+    """The evaluation's rasterisation (verify2_cache.region_mask + crop), kept as the reference."""
+    m = np.zeros((h, w), np.uint8)
+    for x0, x1, y0, y1 in zip(region['x0'], region['x1'], region['y0'], region['y1']):
+        m[int(y0):int(np.ceil(y1)), int(x0):int(np.ceil(x1))] = 1
+    ys, xs = np.nonzero(m)
+    bx0, by0, bx1, by1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+    px, py = int(0.1 * (bx1 - bx0)), int(0.1 * (by1 - by0))
+    box = (max(0, bx0 - px), max(0, by0 - py), min(w, bx1 + px), min(h, by1 + py))
+    return tuple(int(v) for v in box), m[box[1]:box[3], box[0]:box[2]].astype(bool)
+
+
+@pytest.mark.parametrize('h, w', [(480, 854), (241, 321), (17, 1000), (1280, 720), (36, 64), (100, 177)])
+def test_bbox_sized_region_mask_equals_the_full_frame_one(h, w):
+    from mlcore.dbnet import input_size
+    from mlcore.smoke_cver import _region_crop
+
+    rng = np.random.default_rng(h * w)
+    iw, ih = input_size(h, w)
+    for _ in range(20):
+        grid = (rng.random((ih // 16, iw // 16)) ** 6).astype(np.float32)
+        for region in block_regions(grid, 0.4, 2, h, w):
+            box, inside = _region_crop(region, h, w)
+            ref_box, ref_inside = _region_crop_full_frame(region, h, w)
+            assert box == ref_box
+            assert np.array_equal(inside, ref_inside)
+
+
+def test_assignment_matches_the_recorded_reference():
+    """``fixtures/cver/assign_reference.*``: (grid, boxes) -> owners recorded with the
+    evaluation's own ``components`` + ``match2`` (above-box matcher); every clause occurs."""
+    import json
+    import math
+    from pathlib import Path
+
+    here = Path(__file__).parent / 'fixtures' / 'cver'
+    spec = json.loads((here / 'assign_reference.json').read_text(encoding='utf-8'))
+    assert all(spec['clause_counts'][c] > 0 for c in ('ovl', 'dist', 'up', ''))
+    with np.load(here / 'assign_reference.npz') as grids:
+        for case in spec['cases']:
+            h, w = case['h'], case['w']
+            regions = block_regions(grids[case['id']].astype(np.float32) / 255.0, 0.4, 2, h, w)
+            got = [[float(r['x0'].min()), float(r['y0'].min()), float(r['x1'].max()), float(r['y1'].max())]
+                   for r in regions]
+            assert np.allclose(np.reshape(got, (-1, 4)), np.reshape(case['region_bbox'], (-1, 4))), case['id']
+            boxes = [tuple(b) for b in case['boxes']]
+            owners = assign_regions(regions, boxes, 150.0 * math.sqrt(h * w / (960 * 540.0)), 1.0, 0.25)
+            assert owners == case['owners'], case['id']
+
+
+# --------------------------------------------------------------------------- #
+# DB-Net preprocessing (no weights: a stub network records its input)
+# --------------------------------------------------------------------------- #
+class _InputRecorder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.inputs = []
+
+    def forward(self, x):
+        self.inputs.append(x.clone())
+        return torch.zeros(1, 2, x.shape[2] // 16, x.shape[3] // 16)
+
+
+def test_predict_grid_feeds_the_network_rgb_imagenet_at_the_960x540_area():
+    from mlcore.dbnet import predict_grid
+
+    net = _InputRecorder()
+    frame = np.zeros((480, 854, 3), np.uint8)
+    frame[..., 0], frame[..., 1], frame[..., 2] = 10, 100, 200          # B, G, R
+    grid = predict_grid(net, frame, torch.device('cpu'))
+    (x,) = net.inputs
+    assert tuple(x.shape) == (1, 3, 544, 960)
+    assert grid.shape == (34, 60) and grid.dtype == np.float32
+    expected = [(200 / 255 - 0.485) / 0.229, (100 / 255 - 0.456) / 0.224, (10 / 255 - 0.406) / 0.225]
+    for channel, value in enumerate(expected):                           # R first
+        assert x[0, channel].mean().item() == pytest.approx(value, abs=1e-4)
+    assert np.allclose(grid, 0.5)                                         # softmax of equal logits
+
+
+def test_dbnet_sees_the_raw_frame_not_the_enhanced_one():
+    from mlcore import pipeline as P
+
+    class Detector:
+        def detect(self, frame):
+            return [TRUCK]
+
+    cfg = MLConfig(enhance=True).validate()
+    analyzer = P._FrameAnalyzer(cfg)
+    analyzer.detector = Detector()
+    analyzer.segmenter = ScriptedSegmenter([0.0])
+    seen = []
+    P._use_dbnet(analyzer, cfg, P._SmokeGate(P.SMOKE_STATUS_DBNET, '', 1, 'cpu',
+                                             lambda raw: seen.append(raw) or PLUME))
+    frame = np.random.default_rng(0).integers(0, 255, (FRAME, FRAME, 3), dtype=np.uint8)
+    _records, working = analyzer.process(frame)
+    (raw,) = seen
+    assert raw is frame
+    assert not np.array_equal(working, frame)

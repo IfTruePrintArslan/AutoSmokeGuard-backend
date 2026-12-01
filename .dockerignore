@@ -42,10 +42,11 @@ db.sqlite3.backup*
 ml_assets/datasets/
 ml_assets/runs/
 
-# A half-finished DB-Net download never rides along.  A complete local
-# ml_assets/dbnet/Coarse2fine.pth does: the Dockerfile re-checks its sha256 and
-# only downloads when it is missing or wrong.
-ml_assets/dbnet/*.part
+# No local DB-Net checkpoint (or half-finished download) rides along: only the
+# Dockerfile's own fetch step can put the weights into an image, so a build with
+# --build-arg FETCH_DBNET=0 contains none.
+ml_assets/dbnet/*
+!ml_assets/dbnet/SOURCE.md
 
 # Offline training code — invoked only via `python -m mlcore.training.*`;
 # mlcore/__init__.py does not import this subpackage, so the running server

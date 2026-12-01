@@ -104,7 +104,7 @@ def _analyze_with_recordings(video, stride, grids, monkeypatch, tmp_path, cfg):
     grid_of = grids[Path(video).stem]
     gate = P._SmokeGate(P.SMOKE_STATUS_DBNET, '', int(stride), 'cpu',
                         lambda raw: grid_of[by_frame[raw.tobytes()]])
-    monkeypatch.setattr(P, '_smoke_gate', lambda _cfg, kind: gate if kind == 'video' else None)
+    monkeypatch.setattr(P, '_smoke_gate', lambda _cfg, kind, planned=None: gate if kind == 'video' else None)
     scripted = iter(_detections(SPEC['videos'][video]))
     monkeypatch.setattr(P.VehicleDetector, 'detect', lambda self, frame, conf=None: next(scripted))
     return P.analyze_media(path, tmp_path / 'out', cfg)
@@ -155,3 +155,16 @@ def test_product_dbnet_reproduces_the_recorded_grids(grids):
             recorded = grids[Path(video).stem][seq]
             assert grid.shape == recorded.shape
             assert np.abs(grid - recorded).max() < 2e-3
+
+
+def test_carried_regions_write_no_second_mask(grids, segmenter, monkeypatch, tmp_path):
+    video = 'sample_truck_smoking.mp4'
+    result = _analyze_with_recordings(video, '2', grids, monkeypatch, tmp_path, _config(plate_enabled=False))
+    seq_of = {fi: seq for seq, (fi, _n) in enumerate(SPEC['videos'][video]['frames'])}
+    smoky = [v for v in result['vehicles'] if v['smoke']]
+    carried = [v for v in smoky if seq_of[v['frame_number']] % 2]
+    own = [v for v in smoky if not seq_of[v['frame_number']] % 2]
+    assert carried and own
+    assert all(v['smoke']['mask_path'] is None for v in carried)
+    assert all(v['smoke']['mask_path'] for v in own)
+    assert len(list((tmp_path / 'out' / 'masks').iterdir())) == len(own)

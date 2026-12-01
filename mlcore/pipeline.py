@@ -427,6 +427,10 @@ class _FrameAnalyzer:
         self.segmenter = SmokeSegmenter(config)
         #: Set by :func:`_use_dbnet`; ``None`` keeps the shipped path.
         self.cver: Any = None
+        #: Exception class name if the DB-Net source failed during this run.
+        self.cver_failure: str | None = None
+        #: Sampled frames seen so far (sets the DB-Net stride phase).
+        self._sampled = 0
 
     def process(self, frame_bgr: np.ndarray) -> tuple[list[dict[str, Any]], np.ndarray]:
         """Detect vehicles in *frame_bgr* and segment smoke under each one.
@@ -436,18 +440,34 @@ class _FrameAnalyzer:
             frame actually used for inference (annotation draws on it so the
             artifact matches what the model saw).
         """
+        # Counted before anything can fail, so a frame lost to an error does not
+        # shift which later frames run DB-Net (stride 2).
+        seq = getattr(self, "_sampled", 0)
+        self._sampled = seq + 1
         working = enhance(frame_bgr) if self.config.enhance else frame_bgr
         detections = self.detector.detect(working)
 
-        if getattr(self, "cver", None) is not None:
+        cver = getattr(self, "cver", None)
+        if cver is not None:
             # Video smoke source: DB-Net regions confirmed by SmokeUNet (mlcore.smoke_cver).
-            smoke = self.cver.analyze(frame_bgr, working, detections, smoke_blob_floor(working.shape))
-            records: list[dict[str, Any]] = []
-            for i, detection in enumerate(detections):
-                record = dict(detection)
-                record["smoke"] = smoke.get(i)
-                records.append(record)
-            return records, working
+            try:
+                smoke = cver.analyze(frame_bgr, working, detections, smoke_blob_floor(working.shape), index=seq)
+            except Exception as exc:  # noqa: BLE001 - keep the frame's vehicles; fall back for the run
+                # e.g. GPU out of memory or a driver reset inside DB-Net or the
+                # confirmation.  Logged once: the source is dropped for the rest of
+                # the run and this frame continues on the shipped path below.
+                logger.warning("DB-Net smoke source failed on sampled frame %d (%s); the shipped exhaust-ROI "
+                               "path analyses this frame and the rest of the run.", seq, type(exc).__name__,
+                               exc_info=True)
+                self.cver = None
+                self.cver_failure = type(exc).__name__
+            else:
+                records: list[dict[str, Any]] = []
+                for i, detection in enumerate(detections):
+                    record = dict(detection)
+                    record["smoke"] = smoke.get(i)
+                    records.append(record)
+                return records, working
 
         # Crop every exhaust ROI first, then segment them in one batched
         # forward pass -- see SmokeSegmenter.segment_many.
@@ -540,6 +560,42 @@ def analyze_media(
             directory could not be created.
     """
     started = time.time()
+    progress = _MonotonicProgress(progress_cb) if progress_cb is not None else None
+    try:
+        return _analyze_media(media_path, output_dir, config, progress, started, single_frame_still=False)
+    except _SingleFrameRerun:
+        # A DB-Net video run ended with a single processed frame: no multi-frame
+        # evidence, so it is redone on the still-image path (see _smoke_gate).
+        return _analyze_media(media_path, output_dir, config, progress, started, single_frame_still=True)
+
+
+class _SingleFrameRerun(Exception):
+    """Internal: redo a video that yielded one processed frame on the still-image smoke path."""
+
+
+class _MonotonicProgress:
+    """Forwards progress, dropping a percentage below one already reported (the rerun above)."""
+
+    def __init__(self, callback: ProgressCallback) -> None:
+        self.callback = callback
+        self.last = -1
+
+    def __call__(self, percent: int, stage: str) -> None:
+        if percent < self.last:
+            return
+        self.last = percent
+        self.callback(percent, stage)
+
+
+def _analyze_media(
+    media_path: str | os.PathLike[str],
+    output_dir: str | os.PathLike[str],
+    config: MLConfig | None,
+    progress_cb: ProgressCallback | None,
+    started: float,
+    single_frame_still: bool,
+) -> dict[str, Any]:
+    """The body of :func:`analyze_media`; *single_frame_still* forces the still-image smoke path."""
     cfg = (config or MLConfig()).validate()
 
     source = Path(media_path)
@@ -564,10 +620,7 @@ def analyze_media(
             kind = "video"
 
     _emit(progress_cb, 5, "loading")
-    smoke_gate = _smoke_gate(cfg, kind)
     analyzer = _FrameAnalyzer(cfg)
-    if smoke_gate.ready:
-        _use_dbnet(analyzer, cfg, smoke_gate)
 
     media_meta: dict[str, Any] = {"kind": kind, "filename": source.name, "size_bytes": source.stat().st_size}
     frames: Iterable[tuple[int, float, np.ndarray]]
@@ -594,6 +647,15 @@ def analyze_media(
         )
         sampled = int(probe["frame_count"] or 0) // max(1, cfg.frame_sample_rate)
         expected_frames = max(1, min(cfg.max_frames, sampled or cfg.max_frames))
+
+    # Which smoke source runs: decided once, before the scan.  A video that will
+    # yield a single sampled frame gets the still-image path (no multi-frame
+    # evidence); one that turns out to yield a single frame is redone below.
+    planned = 1 if kind == "image" or single_frame_still else _planned_frames(probe, cfg)
+    smoke_gate = _smoke_gate(cfg, kind, planned)
+    if smoke_gate.ready:
+        _use_dbnet(analyzer, cfg, smoke_gate)
+    cver_failure: tuple[str, int] | None = None
 
     _emit(progress_cb, 15, "detecting")
 
@@ -626,6 +688,9 @@ def analyze_media(
         except Exception as exc:  # noqa: BLE001 - never let one frame kill the run
             logger.warning("Frame %s failed and was skipped: %s", frame_index, exc)
             continue
+        finally:
+            if cver_failure is None and getattr(analyzer, "cver_failure", None):
+                cver_failure = (str(analyzer.cver_failure), int(frame_index))
 
         frames_processed += 1
         # Persistence evidence.  Fed before the per-vehicle bookkeeping below
@@ -690,6 +755,15 @@ def analyze_media(
 
         # The frame (and every mask taken from it) is no longer needed.
         del raw_frame, working, vehicles
+
+    # DB-Net confirmation is multi-frame evidence.  A video that yielded a single
+    # processed frame (the probe promised more) is redone on the still-image
+    # path; with no frame at all there is nothing to redo.
+    if smoke_gate.ready and frames_processed <= 1:
+        if frames_processed == 1:
+            _remove_written_artifacts(all_vehicles, out_root)
+            raise _SingleFrameRerun
+        smoke_gate = _SmokeGate(SMOKE_STATUS_STILL, SMOKE_REASON_SINGLE_FRAME)
 
     if not segmenting_announced:
         _emit(progress_cb, 40, "segmenting")
@@ -810,7 +884,7 @@ def analyze_media(
         "identified_vehicles": identified_vehicles,
         "plate_run": plate_run,
         # Which smoke detector produced the evidence, and why (see _smoke_gate).
-        "smoke_source": smoke_gate.as_result(),
+        "smoke_source": _smoke_source_result(smoke_gate, cver_failure),
     }
     _emit(progress_cb, 100, "done")
     logger.info(
@@ -1004,6 +1078,8 @@ SMOKE_STATUS_OFF = "off"
 SMOKE_STATUS_FALLBACK = "fallback"
 SMOKE_REASON_STILL = ("single still image: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame "
                       "evidence and has no validation on stills)")
+SMOKE_REASON_SINGLE_FRAME = ("video with a single sampled frame: SmokeUNet exhaust-ROI path, as for a still image "
+                             "(DB-Net confirmation is multi-frame evidence)")
 SMOKE_REASON_OFF = "smoke_source is 'unet': SmokeUNet exhaust-ROI path for all media"
 
 
@@ -1030,16 +1106,29 @@ class _SmokeGate:
         }
 
 
-def _smoke_gate(cfg: MLConfig, kind: str) -> _SmokeGate:
-    """Decide the smoke source for one media; loads DB-Net once per process.  Never raises."""
+def _smoke_gate(cfg: MLConfig, kind: str, planned_frames: int | None = None) -> _SmokeGate:
+    """Decide the smoke source for one media; loads DB-Net once per process.  Never raises.
+
+    *planned_frames* is how many frames the video will yield (``None``: unknown);
+    one or fewer gets the still-image path.
+    """
     if cfg.smoke_source != SMOKE_SOURCE_CVER:
         return _SmokeGate(SMOKE_STATUS_OFF, SMOKE_REASON_OFF)
     if kind == "image":
         return _SmokeGate(SMOKE_STATUS_STILL, SMOKE_REASON_STILL)
+    if planned_frames is not None and planned_frames <= 1:
+        return _SmokeGate(SMOKE_STATUS_STILL, SMOKE_REASON_SINGLE_FRAME)
     try:
         from .dbnet import load_dbnet, predict_grid  # noqa: PLC0415
         from .smoke_cver import resolve_stride  # noqa: PLC0415
 
+        # The SmokeUNet is the confirmer: the classical fallback segmenter was
+        # never evaluated in that role, so without the checkpoint there is no
+        # DB-Net path.
+        mode = SmokeSegmenter(cfg).resolved_mode()
+        if mode != "unet":
+            return _SmokeGate(SMOKE_STATUS_FALLBACK, f"SmokeUNet checkpoint unavailable (segmenter: {mode}); "
+                                                     "DB-Net regions need it as the confirmer")
         device = cfg.torch_device()
         net, reason = load_dbnet(cfg.dbnet_weights, DBNET_SHA256, device)
     except Exception as exc:  # noqa: BLE001 - the shipped path must still run
@@ -1054,6 +1143,44 @@ def _smoke_gate(cfg: MLConfig, kind: str) -> _SmokeGate:
 
     return _SmokeGate(SMOKE_STATUS_DBNET, "", resolve_stride(cfg.dbnet_stride, device), device_string(device),
                       grid_fn)
+
+
+def _planned_frames(probe: Mapping[str, Any], cfg: MLConfig) -> int | None:
+    """Frames :func:`iter_frames` will yield for a probed video, or ``None`` if the probe cannot tell."""
+    count = int(probe.get("frame_count") or 0)
+    if count <= 0:
+        return None
+    rate = max(1, int(cfg.frame_sample_rate))
+    planned = min(-(-count // rate), max(1, int(cfg.max_frames)))
+    fps = float(probe.get("fps") or 0.0)
+    if fps > 0 and cfg.max_video_seconds:
+        planned = min(planned, int(float(cfg.max_video_seconds) * fps) // rate + 1)
+    return planned
+
+
+def _smoke_source_result(gate: _SmokeGate, failure: tuple[str, int] | None) -> dict[str, Any]:
+    """``result["smoke_source"]``; a DB-Net failure during the run turns it into a fallback."""
+    if failure is None:
+        return gate.as_result()
+    name, frame_index = failure
+    return {
+        "status": SMOKE_STATUS_FALLBACK,
+        "detector": "smokeunet_exhaust_roi",
+        "reason": (f"DB-Net failed during the run ({name}) at frame {frame_index}; that frame and the rest used "
+                   "the SmokeUNet exhaust-ROI path, earlier frames DB-Net"),
+        "dbnet_stride": None,
+    }
+
+
+def _remove_written_artifacts(records: Sequence[Mapping[str, Any]], out_root: Path) -> None:
+    """Delete the crop and mask files a discarded pass wrote for *records*."""
+    for record in records:
+        for rel in (record.get("crop_path"), (record.get("smoke") or {}).get("mask_path")):
+            if rel:
+                try:
+                    (out_root / str(rel)).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not remove %s: %s", rel, exc)
 
 
 def _use_dbnet(analyzer: Any, cfg: MLConfig, gate: _SmokeGate) -> None:
@@ -1298,7 +1425,10 @@ def _write_vehicle_artifacts(
         except (OSError, KeyError, cv2.error) as exc:
             logger.warning("Could not write vehicle crop for frame %s: %s", frame_index, exc)
 
-    if smoking and budget.masks < MAX_MASK_ARTIFACTS:
+    # A region carried over from the previous DB-Net frame (stride 2,
+    # mlcore.smoke_cver) wrote its mask PNG on that frame; no second copy.
+    carried = bool((detection.get("smoke") or {}).get("carried"))
+    if smoking and not carried and budget.masks < MAX_MASK_ARTIFACTS:
         raw = (detection.get("smoke") or {}).get("mask")
         if raw is None:
             return

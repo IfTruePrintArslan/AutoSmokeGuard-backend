@@ -142,10 +142,11 @@ TRAIN_MODULE = 'mlcore.training.train_unet'
 PLATE_STATUS_MODULE = 'mlcore.plates.runtime'
 PLATE_STATUS_PREFIX = 'plate reading:'
 # Video smoke detector: DB-Net regions confirmed by the SmokeUNet.  Its
-# checkpoint is not committed (no upstream licence) -- tools/fetch_dbnet.py
-# downloads it from the authors' Google Drive link and checks its sha256.  The
-# backend reports which detector the pipeline will actually use.
-DBNET_WEIGHTS = ML_ASSETS_DIR / 'dbnet' / 'Coarse2fine.pth'
+# checkpoint is not committed -- tools/fetch_dbnet.py downloads it from the
+# authors' Google Drive link and checks its sha256, into the same place
+# mlcore looks ($ASG_ML_ASSETS/dbnet or backend/ml_assets/dbnet).  The backend
+# reports which detector the pipeline will actually use.
+DBNET_WEIGHTS = fetch_dbnet.DEFAULT_DEST
 SMOKE_STATUS_MODULE = 'mlcore.smoke_cver'
 SMOKE_STATUS_PREFIX = 'smoke detector:'
 SMOKE_STATUS_READY = 'smoke detector: DB-Net confirmed (video)'
@@ -1694,8 +1695,9 @@ class Launcher:
                 fetch_dbnet.ensure(DBNET_WEIGHTS, progress=self._dbnet_progress())
                 info('DB-Net: saved %s (%s, sha256 verified)' % (
                     rel(DBNET_WEIGHTS), human_bytes(DBNET_WEIGHTS.stat().st_size)))
-        except (fetch_dbnet.FetchError, OSError) as exc:
-            self.warn('DB-Net weights: %s' % exc)
+        except Exception as exc:  # noqa: BLE001 - this phase never fails the launch
+            self.warn('DB-Net weights: %s' % (exc if isinstance(exc, (fetch_dbnet.FetchError, OSError))
+                                              else '%s: %s' % (type(exc).__name__, exc)))
             note('  Re-run the launcher to retry, or download the file from the link '
                  'above and save it as %s (it is checked against a pinned sha256).'
                  % rel(DBNET_WEIGHTS))

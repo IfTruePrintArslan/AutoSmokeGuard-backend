@@ -284,7 +284,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build backend image
-        run: docker build -t asg-backend:ci .
+        # FETCH_DBNET=0: no Google Drive download per push (quota); the image
+        # then runs the shipped smoke path, which is what this job checks.
+        run: docker build --build-arg FETCH_DBNET=0 -t asg-backend:ci .
 
       - name: Run container
         # --network host: the service's published port is on the runner's
