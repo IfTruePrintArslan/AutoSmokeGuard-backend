@@ -271,7 +271,7 @@ def user_safe_error(exc):
     Map an exception to a sentence that is safe to show a user.
 
     Only the exception *class* is consulted — never ``str(exc)``, which
-    routinely carries absolute paths ("cannot open /Users/ali/...") and
+    routinely carries absolute paths ("cannot open /home/<user>/...") and
     library internals.  Unknown failures collapse to a single generic line.
     """
     for klass in type(exc).__mro__:
@@ -1168,6 +1168,11 @@ def _persist(analysis, result, output_dir):
     runtime = {
         'segmenter_mode': result.get('segmenter_mode') or '',
         'device': result.get('device') or '',
+        # Which smoke detector produced the evidence and, on a fallback, why
+        # (mlcore.pipeline._smoke_gate): DB-Net confirmed for videos, the
+        # shipped exhaust-ROI path for stills or when DB-Net is unavailable.
+        'smoke_source': (result.get('smoke_source')
+                         if isinstance(result.get('smoke_source'), dict) else {}),
         'annotated_frames': [frame for frame in annotated_frames if frame],
         'elapsed_seconds': result.get('elapsed_seconds'),
         'mean_intensity': result.get('mean_intensity'),

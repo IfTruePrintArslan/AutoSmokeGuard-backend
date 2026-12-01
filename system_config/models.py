@@ -90,7 +90,8 @@ class SystemSetting(models.Model):
     smoke_mask_threshold = models.FloatField(
         default=0.5,
         validators=[MinValueValidator(rules.MASK_THRESHOLD_MIN), MaxValueValidator(rules.MASK_THRESHOLD_MAX)],
-        help_text='Probability cut-off that binarises the smoke mask (0-1).',
+        help_text='Probability cut-off that binarises the smoke mask (0-1). '
+                  'For videos with DB-Net it only shapes the severity measurement.',
     )
 
     plate_reading_enabled = models.BooleanField(

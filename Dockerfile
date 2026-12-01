@@ -104,6 +104,21 @@ COPY --from=builder /opt/venv /opt/venv
 # for model weights today.
 COPY . .
 
+# DB-Net checkpoint for the video smoke detector (mlcore/smoke_cver.py). It is
+# not in the repository: its authors publish it on Google Drive without a
+# licence, so it is downloaded from their link here and kept only if its size
+# and sha256 match the pins (tools/fetch_dbnet.py, standard library only). A
+# failed download does not fail the build -- the pipeline then uses the
+# shipped SmokeUNet exhaust-ROI path for every media and each analysis result
+# records why. --build-arg FETCH_DBNET=0 builds without it (.dockerignore keeps
+# any local copy out, so that image contains no weights; do that for an image
+# you intend to publish: the weights are not ours to redistribute).
+ARG FETCH_DBNET=1
+RUN if [ "$FETCH_DBNET" = "1" ]; then \
+        python tools/fetch_dbnet.py \
+        || echo "DB-Net weights not fetched; videos will use the shipped smoke path"; \
+    fi
+
 RUN chmod +x docker/entrypoint.sh \
     && mkdir -p media staticfiles logs \
     && chown -R appuser:appuser /app

@@ -1,0 +1,195 @@
+"""The launcher's DB-Net phase: fetch the checkpoint, then say which smoke detector runs.
+
+The phase never fails the launch.  The download is ``tools/fetch_dbnet.py``
+(faked here); which detector the analysis will really use is answered by the
+backend interpreter (``python -m mlcore.smoke_cver``), because it holds the
+sha256 pin, the device and the configuration.
+"""
+import http.client
+
+import pytest
+
+from tools import dev_runner, fetch_dbnet
+from .test_launcher_plate_check import _Step
+
+READY = ('smoke detector: DB-Net confirmed (video)\n'
+         'DB-Net on cpu: every other sampled frame, regions carried over in between\n'
+         'stills: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame evidence '
+         'and has no validation on still images)\n')
+FALLBACK = ('smoke detector: SmokeUNet exhaust ROI (fallback: DB-Net weights not found '
+            '(Coarse2fine.pth); fetch them with: python tools/fetch_dbnet.py)\n')
+
+
+@pytest.fixture
+def dbnet_launcher(monkeypatch, tmp_path):
+    weights = tmp_path / 'ml_assets' / 'dbnet' / 'Coarse2fine.pth'
+    monkeypatch.setattr(dev_runner, 'DBNET_WEIGHTS', weights)
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', tmp_path / 'no.env')
+    monkeypatch.delenv('ASG_ML_ASSETS', raising=False)
+    fetches = []
+
+    def make(*argv, present=True, output=READY, raises=None, fetch_error=None):
+        monkeypatch.setattr(fetch_dbnet, 'verified', lambda path: present)
+
+        def ensure(path, **kwargs):
+            fetches.append(path)
+            if fetch_error is not None:
+                raise fetch_error
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'x' * 10)
+            return 'downloaded'
+
+        monkeypatch.setattr(fetch_dbnet, 'ensure', ensure)
+        args = dev_runner.build_parser().parse_args(['--backend-only', '--no-color', *argv])
+        launcher = dev_runner.Launcher(args)
+        launcher.calls = []
+        launcher.fetches = fetches
+
+        def fake_run(cmd, **kwargs):
+            launcher.calls.append((list(cmd), kwargs))
+            if raises is not None:
+                raise raises
+            return 0, output
+
+        monkeypatch.setattr(launcher, 'run', fake_run)
+        return launcher
+
+    return make
+
+
+def run_phase(launcher):
+    step = _Step()
+    launcher.phase_dbnet(step)
+    return step
+
+
+def test_present_weights_are_not_downloaded_and_ready_is_relayed(dbnet_launcher, capsys):
+    launcher = dbnet_launcher()
+    step = run_phase(launcher)
+    out = capsys.readouterr().out
+    assert 'already present (sha256 verified)' in out
+    assert 'smoke detector: DB-Net confirmed (video)' in out
+    assert 'stills: SmokeUNet exhaust-ROI path' in out
+    assert launcher.fetches == [] and launcher.warnings == []
+    assert step.summary == 'DB-Net confirmed (video)' and not step.soft_failed
+
+    (cmd, kwargs), = launcher.calls
+    assert cmd == launcher.python_cmd('-m', 'mlcore.smoke_cver')
+    assert kwargs['env']['ASG_WORKER_BOOTSTRAP'] == 'False'
+    assert kwargs['cwd'] == dev_runner.BACKEND_DIR
+    assert kwargs['check'] is False
+
+
+def test_missing_weights_are_downloaded(dbnet_launcher, capsys):
+    launcher = dbnet_launcher(present=False)
+    step = run_phase(launcher)
+    out = capsys.readouterr().out
+    assert launcher.fetches == [dev_runner.DBNET_WEIGHTS]
+    assert "downloading Coarse2fine.pth from the authors' Google Drive link" in out
+    assert 'sha256 verified' in out
+    assert step.summary == 'DB-Net confirmed (video)'
+
+
+def test_a_failed_download_warns_and_the_launch_goes_on(dbnet_launcher, capsys):
+    launcher = dbnet_launcher(present=False, output=FALLBACK,
+                              fetch_error=fetch_dbnet.FetchError('download failed: offline'))
+    step = run_phase(launcher)
+    out = capsys.readouterr().out
+    assert 'DB-Net weights: download failed: offline' in out
+    assert launcher.warnings == ['DB-Net weights: download failed: offline', FALLBACK.strip()]
+    assert step.summary == 'shipped smoke path (fallback)' and not step.soft_failed
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'output': 'Traceback (most recent call last):\nImportError: torch'},
+    {'raises': dev_runner.LauncherError('smoke detector check timed out after 300s')},
+])
+def test_a_broken_status_check_never_fails_the_phase(dbnet_launcher, capsys, kwargs):
+    launcher = dbnet_launcher(**kwargs)
+    step = run_phase(launcher)
+    assert 'smoke detector: unknown (the status check failed)' in capsys.readouterr().out
+    assert step.summary == 'shipped smoke path (fallback)' and not step.soft_failed
+
+
+def test_skip_ml_skips_the_download_and_the_check(dbnet_launcher, capsys):
+    launcher = dbnet_launcher('--skip-ml', present=False)
+    step = run_phase(launcher)
+    assert step.skipped == '--skip-ml'
+    assert launcher.calls == [] and launcher.fetches == []
+    assert 'DB-Net' not in capsys.readouterr().out
+
+
+def test_the_phase_follows_the_ml_assets_phase(dbnet_launcher):
+    plan = [handler.__name__ for _title, handler in dbnet_launcher().build_plan()]
+    assert plan.index('phase_dbnet') == plan.index('phase_ml_assets') + 1
+    frontend = dev_runner.Launcher(dev_runner.build_parser().parse_args(['--frontend-only', '--no-color']))
+    assert 'phase_dbnet' not in [h.__name__ for _t, h in frontend.build_plan()]
+
+
+@pytest.mark.parametrize('error', [
+    http.client.IncompleteRead(b'', 1000),
+    RuntimeError('something unexpected'),
+    IsADirectoryError(21, 'Is a directory'),
+], ids=['http-protocol', 'unexpected', 'disk'])
+def test_no_download_error_ever_fails_the_launch(dbnet_launcher, capsys, error):
+    launcher = dbnet_launcher(present=False, output=FALLBACK, fetch_error=error)
+    step = run_phase(launcher)
+    out = capsys.readouterr().out
+    assert 'DB-Net weights:' in out
+    assert launcher.warnings[0].startswith('DB-Net weights:')
+    assert step.summary == 'shipped smoke path (fallback)' and not step.soft_failed
+
+
+
+def test_asg_ml_assets_from_backend_env_is_honoured(dbnet_launcher, monkeypatch, tmp_path):
+    assets = tmp_path / 'assets-from-env-file'
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text(f'DATABASE_URL=postgresql://x\nASG_ML_ASSETS={assets}\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    launcher = dbnet_launcher(present=False)
+    expected = assets / 'dbnet' / 'Coarse2fine.pth'
+    assert launcher.dbnet_weights() == expected
+
+    run_phase(launcher)
+    assert launcher.fetches == [expected]                      # downloaded where the server will look
+    assert launcher.warnings == []
+    (_cmd, kwargs), = launcher.calls
+    assert kwargs['env']['ASG_ML_ASSETS'] == str(assets)       # and the status child checks there too
+
+
+def test_a_relative_env_value_is_relative_to_backend_and_the_process_env_wins(dbnet_launcher, monkeypatch,
+                                                                              tmp_path):
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text('ASG_ML_ASSETS=assets\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    launcher = dbnet_launcher()
+    assert launcher.dbnet_weights() == dev_runner.BACKEND_DIR / 'assets' / 'dbnet' / 'Coarse2fine.pth'
+
+    monkeypatch.setenv('ASG_ML_ASSETS', str(tmp_path / 'from-shell'))   # like load_dotenv: no override
+    assert launcher.ml_assets_env() == {}
+    assert launcher.dbnet_weights() == dev_runner.DBNET_WEIGHTS
+
+
+def test_an_empty_process_value_wins_over_backend_env_like_on_the_server(dbnet_launcher, monkeypatch,
+                                                                       tmp_path):
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text(f'ASG_ML_ASSETS={tmp_path / "from-file"}\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    monkeypatch.setenv('ASG_ML_ASSETS', '')        # set but empty: load_dotenv keeps it -> default dir
+    launcher = dbnet_launcher()
+    assert launcher.ml_assets_env() == {}
+    assert launcher.dbnet_weights() == dev_runner.DBNET_WEIGHTS
+
+
+def test_an_interpolated_env_value_is_not_guessed(dbnet_launcher, monkeypatch, tmp_path, capsys):
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text('ASG_ML_ASSETS=${HOME}/asg-assets\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    launcher = dbnet_launcher()
+    assert launcher.dbnet_weights() == dev_runner.DBNET_WEIGHTS
+    assert launcher.ml_assets_env() == {}
+    run_phase(launcher)
+    (_cmd, kwargs), = launcher.calls
+    assert 'ASG_ML_ASSETS' not in kwargs['env'] or kwargs['env']['ASG_ML_ASSETS'] != '${HOME}/asg-assets'
+    warned = [w for w in launcher.warnings if 'interpolation' in w]
+    assert len(warned) == 1, 'warned once, not per lookup'
