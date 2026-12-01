@@ -459,7 +459,8 @@ def build_settings_snapshot(setting=None, overrides=None):
         snapshot.get('plate_reading_enabled', True))
     snapshot['plate_confidence_threshold'] = round(clamp_float(
         snapshot.get('plate_confidence_threshold'),
-        PLATE_CONFIDENCE_MIN, PLATE_CONFIDENCE_MAX, default=0.70,
+        PLATE_CONFIDENCE_MIN, PLATE_CONFIDENCE_MAX,
+        default=rules.PLATE_CONFIDENCE_DEFAULT,
     ), 4)
     return snapshot
 
@@ -489,7 +490,7 @@ def build_ml_config(snapshot):
         'severity_moderate_max': snapshot.get('severity_moderate_max', 0.65),
         'plate_enabled': bool(snapshot.get('plate_reading_enabled', True)),
         'plate_confidence_threshold': snapshot.get(
-            'plate_confidence_threshold', 0.70),
+            'plate_confidence_threshold', rules.PLATE_CONFIDENCE_DEFAULT),
     }
     return MLConfig.from_dict({k: v for k, v in kwargs.items() if v is not None})
 

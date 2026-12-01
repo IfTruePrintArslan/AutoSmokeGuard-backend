@@ -118,10 +118,32 @@ def test_worker_tolerates_result_without_plate_keys(
 def test_settings_snapshot_includes_plate_settings(settings_row):
     snapshot = settings_row.as_snapshot()
     assert snapshot['plate_reading_enabled'] is True
-    assert snapshot['plate_confidence_threshold'] == pytest.approx(0.70)
+    assert snapshot['plate_confidence_threshold'] == pytest.approx(0.90)
     built = services.build_settings_snapshot(setting=settings_row)
     assert built['plate_reading_enabled'] is True
-    assert built['plate_confidence_threshold'] == pytest.approx(0.70)
+    assert built['plate_confidence_threshold'] == pytest.approx(0.90)
+
+
+def test_plate_threshold_default_is_the_measured_090_everywhere():
+    # Task 7: on the P-LPCD test split no threshold reached 0.90 `read`
+    # precision; 0.90 gave the highest (94/119).  One value in every layer.
+    from mlcore import MLConfig
+    field = SystemSetting._meta.get_field('plate_confidence_threshold')
+    assert rules.PLATE_CONFIDENCE_DEFAULT == 0.90
+    assert field.default == rules.PLATE_CONFIDENCE_DEFAULT
+    assert MLConfig().plate_confidence_threshold == rules.PLATE_CONFIDENCE_DEFAULT
+    # Bounds unchanged.
+    assert (rules.PLATE_CONFIDENCE_MIN, rules.PLATE_CONFIDENCE_MAX) == (0.30, 0.99)
+
+
+def test_snapshot_without_plate_threshold_falls_back_to_the_default():
+    # A junk stored value and an old snapshot without the key both get 0.90.
+    clamped = services.clamp_float(
+        'junk', rules.PLATE_CONFIDENCE_MIN, rules.PLATE_CONFIDENCE_MAX,
+        default=rules.PLATE_CONFIDENCE_DEFAULT)
+    assert clamped == pytest.approx(0.90)
+    config = services.build_ml_config({})
+    assert config.plate_confidence_threshold == pytest.approx(0.90)
 
 
 @pytest.mark.django_db

@@ -259,6 +259,17 @@ def _migrate(target):
     return executor.loader.project_state([target]).apps
 
 
+def migrate_to_latest():
+    """Every app forward to its latest migration (leaves of the graph), so a
+    test that rolled migrations back never leaves later tests with pending
+    ones -- whatever the test order, and without naming the newest file."""
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+
+    executor = MigrationExecutor(connection)
+    executor.migrate(executor.loader.graph.leaf_nodes())
+
+
 @pytest.mark.django_db(transaction=True)
 class TestMigrationOnData:
     OLD = ('sysconfig', '0002_setting_validators')
@@ -274,7 +285,7 @@ class TestMigrationOnData:
         return row.severity_low_max, row.severity_moderate_max
 
     def teardown_method(self):
-        _migrate(self.NEW)
+        migrate_to_latest()
 
     def test_old_defaults_become_new_defaults_and_back(self):
         apps = _migrate(self.OLD)

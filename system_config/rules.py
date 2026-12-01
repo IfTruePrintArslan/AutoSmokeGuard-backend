@@ -40,6 +40,11 @@ MASK_THRESHOLD_MAX = 0.95
 #: Combined plate confidence at/above which a plate reading counts as "read".
 PLATE_CONFIDENCE_MIN = 0.30
 PLATE_CONFIDENCE_MAX = 0.99
+#: Default threshold, measured (``python -m mlcore.training.plates_eval``) on
+#: the P-LPCD test split: no threshold from 0.5 to 0.9 reached 0.90 ``read``
+#: precision, and 0.90 gave the highest (94 of 119 ``read`` plates exactly
+#: right).  Must equal ``MLConfig.plate_confidence_threshold``'s default.
+PLATE_CONFIDENCE_DEFAULT = 0.90
 
 SEVERITY_MIN = 0.0
 SEVERITY_MAX = 1.0

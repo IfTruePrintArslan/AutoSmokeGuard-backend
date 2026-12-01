@@ -590,3 +590,56 @@ class TestOptimisticConcurrency:
         }, format='json')
 
         assert response.status_code == 403
+
+
+# ===========================================================================
+# Migration 0005: the measured plate-threshold default reaches existing rows
+# ===========================================================================
+
+def _migrate_to(target):
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+
+    executor = MigrationExecutor(connection)
+    executor.migrate([target])
+    executor.loader.build_graph()
+    return executor.loader.project_state([target]).apps
+
+
+@pytest.mark.django_db(transaction=True)
+class TestPlateThresholdDefaultMigration:
+    """0005 moves a row still on the old default 0.70 (never changed by an
+    admin) to the measured 0.90; any other value is the admin's and stays.
+    The reverse step is a no-op."""
+
+    BEFORE = ('sysconfig', '0004_plate_settings')
+    AFTER = ('sysconfig', '0005_plate_confidence_default_090')
+
+    def teardown_method(self):
+        from .test_severity_score import migrate_to_latest
+        migrate_to_latest()
+
+    @staticmethod
+    def _store(apps, value):
+        apps.get_model('sysconfig', 'SystemSetting').objects.update_or_create(
+            pk=1, defaults={'plate_confidence_threshold': value})
+
+    @staticmethod
+    def _stored(apps):
+        return apps.get_model('sysconfig', 'SystemSetting').objects.get(
+            pk=1).plate_confidence_threshold
+
+    @pytest.mark.parametrize('stored, expected', [
+        (0.70, 0.90),     # the old default: never changed by an admin
+        (0.55, 0.55),     # an admin's value is left alone
+        (0.71, 0.71),
+        (0.90, 0.90),
+    ])
+    def test_only_the_untouched_old_default_moves(self, stored, expected):
+        self._store(_migrate_to(self.BEFORE), stored)
+        assert self._stored(_migrate_to(self.AFTER)) == pytest.approx(expected)
+
+    def test_reverse_leaves_stored_values_alone(self):
+        self._store(_migrate_to(self.BEFORE), 0.70)
+        assert self._stored(_migrate_to(self.AFTER)) == pytest.approx(0.90)
+        assert self._stored(_migrate_to(self.BEFORE)) == pytest.approx(0.90)

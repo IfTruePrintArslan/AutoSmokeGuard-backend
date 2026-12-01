@@ -171,8 +171,12 @@ class MLConfig:
     #: Read the number plate of every vehicle that ends up with smoke.
     plate_enabled: bool = True
     #: Combined plate confidence at or above which a reading counts as "read"
-    #: (below it: "uncertain").  Provisional until measured on Pakistani plates.
-    plate_confidence_threshold: float = 0.70
+    #: (below it: "uncertain").  Measured on the P-LPCD test split: no
+    #: threshold from 0.5 to 0.9 reached 0.90 ``read`` precision, and 0.90
+    #: gave the highest (79.0%, 94 of 119) -- backend README, "Plate reading
+    #: measured on Pakistani plates".  Kept equal to
+    #: ``system_config.rules.PLATE_CONFIDENCE_DEFAULT`` (a test checks).
+    plate_confidence_threshold: float = 0.90
     #: Minimum plate-detector score for a plate box to be kept.
     plate_det_conf: float = 0.40
     #: Vehicle crops kept per tracked vehicle for plate reading.

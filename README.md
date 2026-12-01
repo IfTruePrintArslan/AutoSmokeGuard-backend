@@ -326,10 +326,89 @@ there and plate reading is simply unavailable on that platform.
 `python -m mlcore.plates.runtime` prints that status as one line
 (`plate reading: available` / `plate reading: unavailable (<reason>)`); the
 launcher's ML phase relays it and never fails because of it. Knobs live on
-`MLConfig` (`plate_enabled`, `plate_confidence_threshold` 0.70 clamped to
-0.30–0.99, `plate_det_conf` 0.40, `plate_crops_per_track` 4 at most, and the
-three file paths, whose defaults follow `ASG_ML_ASSETS`). Plate text is
-personal data and is never logged.
+`MLConfig` (`plate_enabled`, `plate_confidence_threshold` 0.90 — measured,
+see below — clamped to 0.30–0.99, `plate_det_conf` 0.40,
+`plate_crops_per_track` 4 at most, and the three file paths, whose defaults
+follow `ASG_ML_ASSETS`). The admin setting of the same name defaults to the
+same 0.90 (`system_config.rules.PLATE_CONFIDENCE_DEFAULT`). Migration
+`0005_plate_confidence_default_090` also moves a stored value still at the
+old default 0.70 to 0.90; any other stored value is an admin's choice and is
+kept (its reverse step changes nothing). Plate text is personal data and is
+never logged.
+
+### Plate reading measured on Pakistani plates
+
+`python -m mlcore.training.plates_eval --split test` scores the stock models
+on real Pakistani plates (2026-12-01). **Caveat: Punjab-only, mostly
+motorcycle (two-row) plates** — 166 of the 176 test crops are two-row.
+
+*Data.* P-LPCD's real half, PR-LPCD (Zenodo doi:10.5281/zenodo.17182320):
+650 photos, each cropped to the plate, labelled per character.
+`python tools/fetch_plpcd.py` range-reads just those ~13 MB out of the
+1.24 GB archive into `ml_assets/datasets/plpcd/` (git- and docker-ignored —
+the images are CC BY-NC per the dataset README and must never be committed).
+Plate text is rebuilt from the character boxes row by row along the plate's
+tilt, the 2-digit registration year split off and a series letter placed
+after the letter group (`LEM 16-over-A / 6660` → `LEMA6660`, year `16`); 11
+labels that fit no Pakistani plate are excluded, leaving 639 photos of 378
+distinct plates. The dataset's own train/val split shares plates, so
+`mlcore/training/plpcd_split.json` (file, sha256, text, year — no images)
+re-splits by plate: texts one edit apart stay together and 30% of the plate
+groups form the **frozen test split: 176 photos, 113 distinct plates**. The
+other 463 photos are the only ones any later fine-tuning may use.
+
+*Method.* P-LPCD images are plate crops, so each goes straight to the OCR
+model and then through the product's own text rules and confidence
+(`combine`, layout from the crop's height/width) — the detector is not
+involved. Exact match compares the plate core (year excluded).
+
+| P-LPCD test split (n = 176 photos, 113 plates) | Measured |
+|---|---|
+| Exact match of the plate core | 96/176 = 54.5% |
+| Character accuracy (1 − edit distance ÷ truth characters) | 85.0% |
+| Registration year correct | 9 of 152 labelled (the OCR model reads a year on 11) |
+| OCR time per plate, CPU (Apple M4, 4 onnxruntime threads) | 22.3 ms mean, 25.1 ms median (load average ≈ 2); 52.7 / 44.0 ms on a re-run while a training job loaded the machine (≈ 11) |
+
+| Threshold | `read` | `uncertain` | `unreadable` | `read` precision (exactly right) |
+|---|---|---|---|---|
+| 0.5 | 174 | 2 | 0 | 96/174 = 55.2% |
+| 0.6 | 170 | 6 | 0 | 96/170 = 56.5% |
+| 0.7 | 154 | 22 | 0 | 96/154 = 62.3% |
+| 0.8 | 130 | 46 | 0 | 96/130 = 73.8% |
+| 0.9 | 119 | 57 | 0 | 94/119 = 79.0% |
+
+**Default threshold: 0.90.** It was chosen because it gives the highest
+measured `read` precision (79.0%: 94 of the 119 readings it marks `read`,
+of 176 test photos); no threshold reached 90%. Readings below it are shown
+as `uncertain` for an officer to check. (The planned rule — the lowest
+threshold reaching 0.90 precision — had no candidate: 25 of the 119 readings
+at confidence ≥ 0.9 are wrong. At the earlier provisional 0.70 only 96 of
+154 `read` plates, 62.3%, were right.)
+
+Of the 80 misses: 33 have substituted characters, 22 an extra character
+(often a fourth digit on a three-digit plate), 11 a missing one, 6 drop the
+series letter, and 8 print a series letter set level with row 2 after the
+digits (`LEA8674A` rather than `LEAA8674`; counting those as right gives
+104/176).
+
+*Limitations.* The series letter can be read in different positions
+(`LEA8674A` / `LEAA8674`), so the same plate may occasionally be stored or
+searched under two texts; this will be addressed with the Pakistani
+fine-tuning. The registration year is rarely read (9 of 152 labelled years
+correct), so the year field is optional and usually empty.
+
+*Plate detection* was measured on a box-labelled Pakistani set that
+downloads without a login, Kaggle
+`muhammadaizaz1/pakistani-number-plates-yolov11` (CC0;
+`python tools/fetch_plpcd.py --detection-set`): 100 files, of which 82
+distinct street photos of Pakistani vehicles (Roboflow copies of one photo
+dropped), 83 plates, grayscale 640×640. At IoU ≥ 0.5 and `plate_det_conf`
+0.40 the detector found **81 of 83 plates (recall 97.6%) with 5 false boxes
+(precision 81/86 = 94.2%)**, 64.0 ms per image (137.2 ms on the loaded
+re-run). A small n, cars and vans only
+(no motorcycles), and the detector ran on whole scenes where the pipeline
+gives it vehicle crops; whether the detector's own training data overlaps
+this set is unknown.
 
 ## Configuration reference
 

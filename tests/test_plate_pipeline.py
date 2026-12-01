@@ -641,7 +641,10 @@ def test_reader_combines_frames_and_points_at_the_best_one():
     ocr = FakeOCR({20: (SECRET_PLATE, (0.80,) * 7), 30: (SECRET_PLATE, (0.97,) * 7)})
     detector = FakeDetector(
         {10: [], 20: [(5, 5, 85, 25, 0.7)], 30: [(8, 10, 98, 32, 0.9), (0, 0, 20, 10, 0.5)]})
-    reader = PlateReader(MLConfig().validate(), detector=detector, ocr=ocr)
+    # Explicit threshold: combined confidence is 0.885 (mean of 0.80 and 0.97),
+    # "read" at 0.70; the shipped default (0.90) is not what this test is about.
+    reader = PlateReader(MLConfig(plate_confidence_threshold=0.70).validate(),
+                         detector=detector, ocr=ocr)
     crops = [crop_of(10), crop_of(20), crop_of(30)]
     result = reader.read_vehicle(crops)
 

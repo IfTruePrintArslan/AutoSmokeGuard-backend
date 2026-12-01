@@ -81,7 +81,7 @@ def _iou(a, b) -> float:
 def test_plate_config_defaults_and_paths():
     cfg = MLConfig()
     assert cfg.plate_enabled is True
-    assert cfg.plate_confidence_threshold == 0.70
+    assert cfg.plate_confidence_threshold == 0.90   # measured on P-LPCD (Task 7)
     assert cfg.plate_det_conf == 0.40
     assert cfg.plate_crops_per_track == 4
     assert PLATE_DETECTOR_WEIGHTS.name == DETECTOR_NAME
