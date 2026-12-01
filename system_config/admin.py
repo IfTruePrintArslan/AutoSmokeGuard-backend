@@ -29,6 +29,9 @@ class SystemSettingAdmin(admin.ModelAdmin):
         ('Model thresholds', {
             'fields': ('confidence_threshold', 'smoke_mask_threshold'),
         }),
+        ('Number plates', {
+            'fields': ('plate_reading_enabled', 'plate_confidence_threshold'),
+        }),
         ('Severity banding', {
             'description': 'Intensity ≤ low_max is "low", ≤ moderate_max is '
                            '"moderate", anything higher is "high".',

@@ -37,6 +37,10 @@ CONFIDENCE_MAX = 0.95
 MASK_THRESHOLD_MIN = 0.05
 MASK_THRESHOLD_MAX = 0.95
 
+#: Combined plate confidence at/above which a plate reading counts as "read".
+PLATE_CONFIDENCE_MIN = 0.30
+PLATE_CONFIDENCE_MAX = 0.99
+
 SEVERITY_MIN = 0.0
 SEVERITY_MAX = 1.0
 

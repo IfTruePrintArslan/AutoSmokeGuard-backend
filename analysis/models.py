@@ -154,6 +154,32 @@ VEHICLE_TYPE_CHOICES = (
 )
 
 
+PLATE_READ = 'read'
+PLATE_UNCERTAIN = 'uncertain'
+PLATE_UNREADABLE = 'unreadable'
+PLATE_NOT_FOUND = 'not_found'
+PLATE_SKIPPED = 'skipped'
+PLATE_STATUS_CHOICES = (
+    (PLATE_READ, 'Read'),
+    (PLATE_UNCERTAIN, 'Uncertain'),
+    (PLATE_UNREADABLE, 'Unreadable'),
+    (PLATE_NOT_FOUND, 'Not found'),
+    (PLATE_SKIPPED, 'Skipped'),
+)
+PLATE_SOURCE_AUTO = 'auto'
+PLATE_SOURCE_OFFICER = 'officer'
+PLATE_SOURCE_CHOICES = (
+    (PLATE_SOURCE_AUTO, 'Automatic'),
+    (PLATE_SOURCE_OFFICER, 'Officer'),
+)
+PLATE_RUN_CHOICES = (
+    ('ran', 'Ran'),
+    ('off', 'Off'),
+    ('unavailable', 'Unavailable'),
+    ('failed', 'Failed'),
+)
+
+
 def default_severity_counts():
     """Zeroed severity histogram — the default for ``severity_counts``."""
     return {SEVERITY_LOW: 0, SEVERITY_MODERATE: 0, SEVERITY_HIGH: 0}
@@ -278,6 +304,23 @@ class AnalysisResult(models.Model):
         help_text='{"low": n, "moderate": n, "high": n}',
     )
 
+    # -- number-plate reading -----------------------------------------------
+    plate_run_status = models.CharField(
+        max_length=20,
+        choices=PLATE_RUN_CHOICES,
+        blank=True,
+        help_text='Blank = analysed before plate reading existed.',
+    )
+    plate_run_reason = models.CharField(max_length=200, blank=True)
+    plate_counts = models.JSONField(
+        default=dict,
+        help_text='Identified vehicles per plate status.',
+    )
+    report_stale_at = models.DateTimeField(
+        null=True, blank=True,
+        help_text='Set when a plate correction made the PDF out of date.',
+    )
+
     # -- provenance ---------------------------------------------------------
     #
     # Reserved key: '_runtime'
@@ -359,6 +402,70 @@ class AnalysisResult(models.Model):
         return not self.is_terminal
 
 
+class IdentifiedVehicle(models.Model):
+    """
+    One physical vehicle (one tracker identity) within an analysis, with the
+    number plate read from its best frames.  Several ``DetectedVehicle`` rows
+    (one per frame) link to the same identified vehicle.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    analysis = models.ForeignKey(
+        AnalysisResult,
+        related_name='identified_vehicles',
+        on_delete=models.CASCADE,
+    )
+    track_index = models.IntegerField()
+    vehicle_type = models.CharField(max_length=30, choices=VEHICLE_TYPE_CHOICES)
+    representative_detection = models.ForeignKey(
+        'DetectedVehicle',
+        null=True, blank=True,
+        on_delete=models.SET_NULL,
+        related_name='+',
+    )
+    crop_path = models.CharField(max_length=500, null=True, blank=True)
+    plate_image_path = models.CharField(max_length=500, null=True, blank=True)
+    plate_status = models.CharField(
+        max_length=20, choices=PLATE_STATUS_CHOICES, default=PLATE_SKIPPED)
+    plate_text_auto = models.CharField(max_length=10, blank=True)
+    plate_text = models.CharField(max_length=10, blank=True)
+    plate_year = models.CharField(max_length=2, blank=True)
+    plate_confidence = models.FloatField(null=True, blank=True)
+    plate_box = models.JSONField(
+        null=True, blank=True,
+        help_text='Plate box in raw vehicle-crop pixels.',
+    )
+    frames_read = models.IntegerField(default=0)
+    plate_source = models.CharField(
+        max_length=10, choices=PLATE_SOURCE_CHOICES,
+        default=PLATE_SOURCE_AUTO)
+    plate_corrected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True, blank=True,
+        on_delete=models.SET_NULL,
+        related_name='+',
+    )
+    plate_corrected_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'analysis_identified_vehicle'
+        ordering = ('analysis', 'track_index')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['analysis', 'track_index'],
+                name='identified_vehicle_track_uniq'),
+        ]
+        indexes = [
+            models.Index(fields=['plate_text'],
+                         name='identified_plate_text_idx'),
+        ]
+        verbose_name = 'identified vehicle'
+        verbose_name_plural = 'identified vehicles'
+
+    def __str__(self):
+        return f'track {self.track_index} ({self.vehicle_type}) [{self.plate_status}]'
+
+
 class DetectedVehicle(models.Model):
     """
     One vehicle located by the detector inside an analysis.
@@ -394,6 +501,12 @@ class DetectedVehicle(models.Model):
         max_length=500,
         blank=True,
         help_text='Cropped vehicle image, relative to MEDIA_ROOT.',
+    )
+    identified_vehicle = models.ForeignKey(
+        IdentifiedVehicle,
+        null=True, blank=True,
+        on_delete=models.SET_NULL,
+        related_name='detections',
     )
 
     class Meta:

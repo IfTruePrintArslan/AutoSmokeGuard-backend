@@ -7,7 +7,9 @@ fail?"), not for data entry.
 """
 from django.contrib import admin
 
-from .models import AnalysisResult, DetectedVehicle, SmokeRegion
+from .models import (
+    AnalysisResult, DetectedVehicle, IdentifiedVehicle, SmokeRegion,
+)
 
 
 class SmokeRegionInline(admin.TabularInline):
@@ -40,6 +42,21 @@ class DetectedVehicleInline(admin.TabularInline):
         return False
 
 
+class IdentifiedVehicleInline(admin.TabularInline):
+    """Per-vehicle plate readings, shown read-only on their analysis."""
+
+    model = IdentifiedVehicle
+    extra = 0
+    can_delete = False
+    fields = ('track_index', 'vehicle_type', 'plate_status', 'plate_text',
+              'plate_year', 'plate_confidence', 'plate_source',
+              'frames_read')
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(AnalysisResult)
 class AnalysisResultAdmin(admin.ModelAdmin):
     """Job board plus results summary for every pipeline run."""
@@ -54,12 +71,14 @@ class AnalysisResultAdmin(admin.ModelAdmin):
     date_hierarchy = 'created_at'
     list_select_related = ('user', 'media')
     autocomplete_fields = ('user', 'media')
-    inlines = (DetectedVehicleInline,)
+    inlines = (IdentifiedVehicleInline, DetectedVehicleInline)
     readonly_fields = ('analysis_id', 'created_at', 'start_time', 'end_time',
                        'cancel_requested_at',
                        'duration_display', 'total_vehicles', 'total_smoke',
                        'frames_processed', 'avg_confidence', 'severity_counts',
-                       'settings_snapshot', 'preview_path')
+                       'settings_snapshot', 'preview_path',
+                       'plate_run_status', 'plate_run_reason', 'plate_counts',
+                       'report_stale_at')
     fieldsets = (
         (None, {'fields': ('analysis_id', 'media', 'user')}),
         ('Job state', {
@@ -71,6 +90,10 @@ class AnalysisResultAdmin(admin.ModelAdmin):
             'fields': ('total_vehicles', 'total_smoke', 'frames_processed',
                        'avg_confidence', 'overall_severity',
                        'severity_counts', 'preview_path'),
+        }),
+        ('Number plates', {
+            'fields': ('plate_run_status', 'plate_run_reason',
+                       'plate_counts', 'report_stale_at'),
         }),
         ('Provenance', {'fields': ('settings_snapshot', 'created_at')}),
     )

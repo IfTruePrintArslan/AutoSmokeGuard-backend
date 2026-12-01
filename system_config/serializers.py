@@ -261,6 +261,10 @@ class SystemSettingSerializer(serializers.ModelSerializer):
     severity_moderate_max = serializers.FloatField(min_value=rules.SEVERITY_MIN, max_value=rules.SEVERITY_MAX,
                                                    help_text=rules.SEVERITY_MODERATE_MAX_HELP)
 
+    plate_reading_enabled = serializers.BooleanField()
+    plate_confidence_threshold = serializers.FloatField(
+        min_value=rules.PLATE_CONFIDENCE_MIN, max_value=rules.PLATE_CONFIDENCE_MAX)
+
     auto_generate_pdf = serializers.BooleanField()
 
     updated_by = serializers.SerializerMethodField()
@@ -273,6 +277,7 @@ class SystemSettingSerializer(serializers.ModelSerializer):
             'max_upload_mb', 'confidence_threshold', 'smoke_mask_threshold',
             'severity_low_max', 'severity_moderate_max', 'frame_sample_rate',
             'auto_generate_pdf', 'max_video_seconds',
+            'plate_reading_enabled', 'plate_confidence_threshold',
             'updated_at', 'updated_by', 'runtime',
         ]
         read_only_fields = ['updated_at']

@@ -24,7 +24,8 @@ CONTRACT_KEYS = {
     'allowed_image_formats', 'allowed_video_formats', 'max_upload_mb',
     'confidence_threshold', 'smoke_mask_threshold', 'severity_low_max',
     'severity_moderate_max', 'frame_sample_rate', 'auto_generate_pdf',
-    'max_video_seconds', 'updated_at', 'updated_by', 'runtime',
+    'max_video_seconds', 'plate_reading_enabled',
+    'plate_confidence_threshold', 'updated_at', 'updated_by', 'runtime',
 }
 RUNTIME_KEYS = {
     'device', 'detector_model', 'segmenter_mode', 'yolo_weights_present',
@@ -379,6 +380,7 @@ def _valid_admin_post(**overrides):
         'confidence_threshold': 0.35, 'smoke_mask_threshold': 0.5,
         'severity_low_max': 0.33, 'severity_moderate_max': 0.66,
         'frame_sample_rate': 5, 'auto_generate_pdf': 'on',
+        'plate_reading_enabled': 'on', 'plate_confidence_threshold': 0.7,
     }
     data.update(overrides)
     return data

@@ -36,6 +36,8 @@ _EXAMPLE_SETTINGS = {
     'max_upload_mb': 512,
     'confidence_threshold': 0.35,
     'smoke_mask_threshold': 0.5,
+    'plate_reading_enabled': True,
+    'plate_confidence_threshold': 0.70,
     'severity_low_max': 0.50,
     'severity_moderate_max': 0.65,
     'frame_sample_rate': 5,
