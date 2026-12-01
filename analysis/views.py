@@ -23,7 +23,9 @@ is filtered by owner and a mismatch falls out as a 404.  Returning 403 would
 confirm that somebody else's analysis exists.  Administrators may read and
 delete any single object (support work) but their *lists* and their dashboard
 stay scoped to their own rows, so "my numbers" never silently changes meaning
-when an account is promoted.
+when an account is promoted.  The one exception is the history screen's number
+plate search: an administrator who sends ``plate`` searches every user's
+analyses (without it, history stays their own).
 
 **Every response body is contract-shaped**, including failures: the standard
 ``{detail, code, errors}`` envelope from :mod:`common.exceptions`.  The
@@ -33,7 +35,9 @@ instead of showing a dead end.
 """
 import logging
 
-from django.db.models import Prefetch
+from django.db import transaction
+from django.db.models import Count, Exists, Q, OuterRef, Prefetch
+from django.utils import timezone
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
@@ -61,6 +65,9 @@ from .models import (
     STATUS_DONE,
     STATUS_QUEUED,
     AnalysisResult,
+    PLATE_SOURCE_AUTO,
+    PLATE_SOURCE_OFFICER,
+    IdentifiedVehicle,
     SmokeRegion,
     public_severity,
 )
@@ -72,6 +79,9 @@ from .serializers import (
     AnalyzeRequestSerializer,
     DashboardStatsSerializer,
     ErrorEnvelopeSerializer,
+    HistoryRowSerializer,
+    IdentifiedVehicleSerializer,
+    PlateCorrectionSerializer,
     StatusSerializer,
 )
 
@@ -90,7 +100,9 @@ def owned_analyses(user, allow_admin=False):
     Base queryset for one requester.
 
     ``allow_admin`` widens it to every row for administrators; it is passed
-    only by the single-object endpoints, never by a list or the dashboard.
+    only by the single-object endpoints and by the history view when an
+    administrator searches by ``plate`` -- never by a plain list or the
+    dashboard.
     """
     queryset = AnalysisResult.objects.all()
     if allow_admin and _is_admin(user):
@@ -121,8 +133,21 @@ def detail_queryset(user, allow_admin=False):
                 queryset=SmokeRegion.objects.order_by('-intensity'),
             ),
             'vehicles',
+            Prefetch('identified_vehicles', queryset=identified_queryset()),
         )
     )
+
+
+def identified_queryset():
+    """Identified vehicles with the counts/flags the serializer reads."""
+    return IdentifiedVehicle.objects.select_related(
+        'plate_corrected_by',
+    ).annotate(
+        detection_count=Count('detections', distinct=True),
+        has_smoke_flag=Exists(
+            SmokeRegion.objects.filter(
+                vehicle__identified_vehicle=OuterRef('pk'))),
+    ).order_by('track_index')
 
 
 def conflict_response(detail, analysis, code='analysis_in_progress'):
@@ -455,7 +480,7 @@ class AnalysisListView(ListAPIView):
     filterset_class = AnalysisFilterSet
 
     def get_queryset(self):
-        """Own rows only — history is never widened for administrators."""
+        """Own rows only -- never widened for administrators (see HistoryView for the plate-search exception)."""
         return row_queryset(self.request.user).order_by('-created_at')
 
     @extend_schema(
@@ -511,17 +536,50 @@ class HistoryView(AnalysisListView):
                                          '400.'),
             OpenApiParameter('search', OpenApiTypes.STR,
                              description='Substring of the source filename.'),
+            OpenApiParameter('plate', OpenApiTypes.STR,
+                             description='Number plate in any spelling '
+                                         '(LEA-1234, lea1234, LE); substring '
+                                         'match. Administrators searching by '
+                                         'plate see every user\'s analyses.'),
             OpenApiParameter('ordering', OpenApiTypes.STR,
                              enum=list(ALLOWED_ORDERING)),
             OpenApiParameter('page', OpenApiTypes.INT),
             OpenApiParameter('page_size', OpenApiTypes.INT),
         ],
-        responses={200: AnalysisRowSerializer(many=True)},
+        responses={200: HistoryRowSerializer(many=True)},
         tags=['Analysis'],
     )
     def get(self, request, *args, **kwargs):
         """Filtered, ordered, paginated history."""
         return super().get(request, *args, **kwargs)
+
+    def get_serializer_class(self):
+        return HistoryRowSerializer
+
+    def get_queryset(self):
+        """
+        Own rows; an administrator searching by plate sees every user's.
+
+        The widening is tied to the presence of the ``plate`` parameter, so
+        the default history stays "my analyses" for everyone.
+        """
+        user = self.request.user
+        # Plate search is the one place an administrator's list spans users.
+        searching = bool(
+            (self.request.query_params.get('plate') or '').strip())
+        queryset = (
+            row_queryset(user, allow_admin=searching)
+            .select_related('user')
+            .prefetch_related(
+                Prefetch('identified_vehicles',
+                         queryset=IdentifiedVehicle.objects.filter(
+                             Q(plate_source=PLATE_SOURCE_OFFICER)
+                             | ~Q(plate_text='')).only(
+                             'id', 'analysis_id', 'track_index',
+                             'plate_text', 'plate_status',
+                             'plate_source').order_by('track_index')))
+        )
+        return queryset.order_by('-created_at')
 
 
 # ---------------------------------------------------------------------------
@@ -650,6 +708,79 @@ class AnalysisReportView(APIView):
 
 
 # ---------------------------------------------------------------------------
+# PATCH /api/analysis/{analysis_id}/identified-vehicles/{id}/plate
+# ---------------------------------------------------------------------------
+
+class IdentifiedVehiclePlateView(APIView):
+    """An officer's correction of the number plate read for one vehicle."""
+
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary='Correct a vehicle\'s number plate',
+        description=(
+            'Sets the plate text by hand (`source` becomes `officer`). The '
+            'input is normalised; an empty or blank string reverts to the '
+            'automatic reading and year. An officer plate without a year '
+            'means no year. If a report already exists it is marked '
+            'stale (`report_stale`) until regenerated.'
+        ),
+        request=PlateCorrectionSerializer,
+        responses={
+            200: IdentifiedVehicleSerializer,
+            400: OpenApiResponse(ErrorEnvelopeSerializer, 'Unusable plate.'),
+            404: OpenApiResponse(ErrorEnvelopeSerializer,
+                                 'No such analysis or vehicle.'),
+        },
+        tags=['Analysis'],
+    )
+    def patch(self, request, analysis_id, vehicle_id):
+        analysis = get_object_or_404(
+            owned_analyses(request.user, allow_admin=True), pk=analysis_id)
+        vehicle = get_object_or_404(
+            IdentifiedVehicle.objects.filter(analysis=analysis),
+            pk=vehicle_id)
+        body = PlateCorrectionSerializer(data=request.data)
+        body.is_valid(raise_exception=True)
+        data = body.validated_data
+
+        before = (vehicle.plate_text, vehicle.plate_year,
+                  vehicle.plate_source)
+        with transaction.atomic():
+            now = timezone.now()
+            if data['revert']:
+                vehicle.plate_text = vehicle.plate_text_auto
+                vehicle.plate_year = vehicle.plate_year_auto
+                vehicle.plate_source = PLATE_SOURCE_AUTO
+                vehicle.plate_corrected_by = None
+                vehicle.plate_corrected_at = None
+            else:
+                vehicle.plate_text = data['text']
+                # A plate typed without a year means "no year".
+                vehicle.plate_year = data['year']
+                vehicle.plate_source = PLATE_SOURCE_OFFICER
+                vehicle.plate_corrected_by = request.user
+                vehicle.plate_corrected_at = now
+            vehicle.save(update_fields=[
+                'plate_text', 'plate_year', 'plate_source',
+                'plate_corrected_by', 'plate_corrected_at'])
+
+            # Stamped on every effective change, whether or not a report
+            # exists yet; the API only reports it stale once one does.
+            if ((vehicle.plate_text, vehicle.plate_year,
+                 vehicle.plate_source) != before):
+                analysis.report_stale_at = now
+                analysis.save(update_fields=['report_stale_at'])
+
+        # Never log the plate itself (privacy); ids only.
+        logger.info('User %s corrected a plate on identified vehicle %s.',
+                    request.user.pk, vehicle.pk)
+        fresh = identified_queryset().get(pk=vehicle.pk)
+        return Response(IdentifiedVehicleSerializer(
+            fresh, context={'request': request}).data)
+
+
+# ---------------------------------------------------------------------------
 # GET /api/dashboard/stats
 # ---------------------------------------------------------------------------
 
@@ -702,6 +833,7 @@ __all__ = [
     'AnalyzeView',
     'DashboardStatsView',
     'HistoryView',
+    'IdentifiedVehiclePlateView',
     'StatusView',
     'owned_analyses',
     'report_payload',

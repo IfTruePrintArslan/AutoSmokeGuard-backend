@@ -22,6 +22,7 @@ from .views import (
     AnalyzeView,
     DashboardStatsView,
     HistoryView,
+    IdentifiedVehiclePlateView,
     StatusView,
 )
 
@@ -36,6 +37,9 @@ urlpatterns = [
          name='analysis-detail'),
     path('analysis/<uuid:analysis_id>/report', AnalysisReportView.as_view(),
          name='analysis-report'),
+    path('analysis/<uuid:analysis_id>/identified-vehicles/<uuid:vehicle_id>/plate',
+         IdentifiedVehiclePlateView.as_view(),
+         name='analysis-identified-vehicle-plate'),
     path('analysis/<uuid:analysis_id>/cancel', AnalysisCancelView.as_view(),
          name='analysis-cancel'),
 

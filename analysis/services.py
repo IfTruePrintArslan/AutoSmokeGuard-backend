@@ -85,6 +85,8 @@ FRAME_SAMPLE_RATE_MIN = rules.FRAME_SAMPLE_RATE_MIN
 FRAME_SAMPLE_RATE_MAX = rules.FRAME_SAMPLE_RATE_MAX
 SENSITIVITY_MIN = 0
 SENSITIVITY_MAX = 100
+PLATE_CONFIDENCE_MIN = rules.PLATE_CONFIDENCE_MIN
+PLATE_CONFIDENCE_MAX = rules.PLATE_CONFIDENCE_MAX
 MASK_THRESHOLD_MIN = rules.MASK_THRESHOLD_MIN
 MASK_THRESHOLD_MAX = rules.MASK_THRESHOLD_MAX
 
@@ -453,6 +455,12 @@ def build_settings_snapshot(setting=None, overrides=None):
         snapshot.get('frame_sample_rate'),
         FRAME_SAMPLE_RATE_MIN, FRAME_SAMPLE_RATE_MAX, default=5,
     )
+    snapshot['plate_reading_enabled'] = bool(
+        snapshot.get('plate_reading_enabled', True))
+    snapshot['plate_confidence_threshold'] = round(clamp_float(
+        snapshot.get('plate_confidence_threshold'),
+        PLATE_CONFIDENCE_MIN, PLATE_CONFIDENCE_MAX, default=0.70,
+    ), 4)
     return snapshot
 
 
@@ -479,6 +487,9 @@ def build_ml_config(snapshot):
         'max_video_seconds': snapshot.get('max_video_seconds', 300),
         'severity_low_max': snapshot.get('severity_low_max', 0.50),
         'severity_moderate_max': snapshot.get('severity_moderate_max', 0.65),
+        'plate_enabled': bool(snapshot.get('plate_reading_enabled', True)),
+        'plate_confidence_threshold': snapshot.get(
+            'plate_confidence_threshold', 0.70),
     }
     return MLConfig.from_dict({k: v for k, v in kwargs.items() if v is not None})
 

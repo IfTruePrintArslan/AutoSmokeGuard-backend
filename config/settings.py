@@ -631,6 +631,11 @@ SPECTACULAR_SETTINGS = {
     'SERVE_INCLUDE_SCHEMA': False,
     'SCHEMA_PATH_PREFIX': '/api',
     'COMPONENT_SPLIT_REQUEST': True,
+    'ENUM_NAME_OVERRIDES': {
+        'StatusEnum': 'analysis.models.STATUS_CHOICES',
+        'PlateStatusEnum': 'analysis.models.PLATE_STATUS_CHOICES',
+        'PlateSourceEnum': 'analysis.models.PLATE_SOURCE_CHOICES',
+    },
     # Keeps the deprecated '/health/' alias out of the docs so it does not
     # collide with '/api/health/' on operationId.
     'PREPROCESSING_HOOKS': ['common.schema.exclude_legacy_paths'],
@@ -780,6 +785,9 @@ LOGS_DIR.mkdir(parents=True, exist_ok=True)
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'filters': {
+        'redact_query': {'()': 'common.logging_filters.RedactQueryParams'},
+    },
     'formatters': {
         'verbose': {
             'format': '[{asctime}] {levelname:<8} {name}: {message}',
@@ -818,6 +826,14 @@ LOGGING = {
             'handlers': ['console', 'file'],
             'level': 'WARNING',
             'propagate': False,
+        },
+        # runserver's request line carries the query string; redact it
+        # (a ?plate= term identifies a vehicle's owner).
+        'django.server': {
+            'handlers': ['console'],
+            'level': 'INFO',
+            'propagate': False,
+            'filters': ['redact_query'],
         },
     },
 }
