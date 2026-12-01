@@ -174,11 +174,14 @@ def check_sample(
                 break
 
     # -- number plates ----------------------------------------------------- #
-    # The synthetic samples carry no legible plate, so no reading is expected
-    # and none is asserted.  What is checked: the stage reported itself, it did
-    # not crash, it read exactly the vehicles with smoke, and every plate image
-    # it claims exists.  An unavailable runtime is reported, never failed.
-    _check_plates(check, result, out_dir)
+    # Most samples carry no legible plate, so no reading is expected of them.
+    # What is always checked: the stage reported itself, it did not crash, it
+    # read exactly the vehicles with smoke, and every plate image it claims
+    # exists.  A sample named ``*_plate*`` is the one that does carry a legible
+    # plate: when the runtime ran, it must yield a ``read``/``uncertain`` plate
+    # with text.  An unavailable or switched-off runtime is reported, never
+    # failed.
+    _check_plates(check, result, out_dir, enforce_smoke=enforce_smoke)
 
     # -- performance NFRs -------------------------------------------------- #
     if kind == "image":
@@ -192,7 +195,9 @@ def check_sample(
     return check
 
 
-def _check_plates(check: CheckResult, result: dict[str, Any], out_dir: Path) -> None:
+def _check_plates(
+    check: CheckResult, result: dict[str, Any], out_dir: Path, enforce_smoke: bool = True,
+) -> None:
     """Assert the plate stage's bookkeeping (see the comment in check_sample)."""
     plate_run = result.get("plate_run")
     identified = result.get("identified_vehicles")
@@ -218,6 +223,38 @@ def _check_plates(check: CheckResult, result: dict[str, Any], out_dir: Path) -> 
         if plate.get("image_path") and not (out_dir / plate["image_path"]).is_file():
             check.fail(f"plate image {plate['image_path']!r} does not exist on disk")
             return
+    _expect_plate(check, result, enforce_smoke=enforce_smoke)
+
+
+def _expect_plate(check: CheckResult, result: dict[str, Any], enforce_smoke: bool = True) -> None:
+    """A ``*_plate*`` sample must produce a plate reading when the stage ran.
+
+    Plates are only read on vehicles with confirmed smoke.  When smoke is not
+    enforced (classical fallback segmenter, whose recall is too low to gate on)
+    a missing reading is therefore only a warning.
+    """
+    if "_plate" not in check.name.lower():
+        return
+    run_status = (result.get("plate_run") or {}).get("status")
+    if run_status != "ran":
+        check.warn(f"expected a plate reading but the plate stage did not run ({run_status})")
+        return
+    entries = result.get("identified_vehicles") or []
+    if any(
+        (entry.get("plate") or {}).get("status") in ("read", "uncertain") and (entry.get("plate") or {}).get("text")
+        for entry in entries
+    ):
+        return
+    found = ", ".join(
+        f"{entry.get('vehicle_type', 'vehicle')} {(entry.get('plate') or {}).get('status')}"
+        for entry in entries
+    ) or "no vehicles"
+    smoke_note = "" if result.get("total_smoke") else ": no smoke confirmed"
+    message = f"expected a read/uncertain plate with text on a *_plate* sample; found {found}{smoke_note}"
+    if enforce_smoke:
+        check.fail(message)
+    else:
+        check.warn(message + " (smoke expectations are not enforced in classical-fallback mode)")
 
 
 def _plates_line(checks: Sequence[CheckResult]) -> str:
@@ -348,8 +385,8 @@ def run(
         verdict = "ok" if fps >= MIN_VIDEO_FPS else "UNDER BUDGET"
         print(f"  {check.name:<28} {check.seconds:6.2f}s  {fps:5.2f} fps  [{verdict}]")
 
-    # Number plates: the samples have no legible plate, so only the stage's
-    # health and counts are reported (the timings above include it).
+    # Number plates: the stage's health and per-status counts (the timings
+    # above include it); `*_plate*` samples are asserted inside check_sample.
     print(f"\n{_plates_line(checks)}")
 
     if dump_json:

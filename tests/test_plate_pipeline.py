@@ -641,7 +641,10 @@ def test_reader_combines_frames_and_points_at_the_best_one():
     ocr = FakeOCR({20: (SECRET_PLATE, (0.80,) * 7), 30: (SECRET_PLATE, (0.97,) * 7)})
     detector = FakeDetector(
         {10: [], 20: [(5, 5, 85, 25, 0.7)], 30: [(8, 10, 98, 32, 0.9), (0, 0, 20, 10, 0.5)]})
-    reader = PlateReader(MLConfig().validate(), detector=detector, ocr=ocr)
+    # Explicit threshold: combined confidence is 0.885 (mean of 0.80 and 0.97),
+    # "read" at 0.70; the shipped default (0.99) is not what this test is about.
+    reader = PlateReader(MLConfig(plate_confidence_threshold=0.70).validate(),
+                         detector=detector, ocr=ocr)
     crops = [crop_of(10), crop_of(20), crop_of(30)]
     result = reader.read_vehicle(crops)
 
@@ -663,7 +666,7 @@ def test_plate_layout_from_box_aspect():
 
 
 def test_layout_hint_changes_the_year_split():
-    """``LED138531`` is ambiguous by text alone; the plate's shape decides (ruling R5)."""
+    """``LED138531`` is ambiguous by text alone; the plate's shape decides."""
     reading = ('LED138531', (0.99,) * 9)
     two_row = make_reader({10: [SQUARE]}, {10: reading}).read_vehicle([crop_of(10)])
     one_row = make_reader({10: [WIDE]}, {10: reading}).read_vehicle([crop_of(10)])
@@ -739,3 +742,68 @@ def test_selftest_plate_line_and_checks(monkeypatch, tmp_path, plates):
     unread = dict(ran, identified_vehicles=[
         dict(entry, plate=dict(entry['plate'], status='skipped')) for entry in ran['identified_vehicles']])
     assert not check_of(unread).ok
+
+
+# ---------------------------------------------------------------------------
+# Self-test: a sample named *_plate* must actually yield a plate reading
+# ---------------------------------------------------------------------------
+
+def _plate_stub(status='read', text='TEST123', run_status='ran', smoky=True):
+    """A minimal pipeline result: one tracked vehicle carrying the given plate."""
+    plate = {'status': status, 'text': text, 'year': None, 'confidence': 0.8, 'frames_read': 1,
+             'box': [1, 2, 3, 4], 'image_path': None}
+    return {
+        'vehicles': [{'track_index': 0, 'smoke': {'mask_path': None} if smoky else None}],
+        'identified_vehicles': [{'track_index': 0, 'vehicle_type': 'car', 'plate': plate}],
+        'plate_run': {'status': run_status, 'reason': 'stub' if run_status != 'ran' else '', 'elapsed_s': 0.1},
+    }
+
+
+def _plate_check(tmp_path, name, result):
+    from mlcore import selftest
+    check = selftest.CheckResult(name=name, kind='image', result=result)
+    selftest._check_plates(check, result, tmp_path)
+    return check
+
+
+@pytest.mark.parametrize('status', ['read', 'uncertain'])
+def test_selftest_plate_sample_accepts_read_or_uncertain(tmp_path, status):
+    check = _plate_check(tmp_path, 'sample_car_smoking_plate.jpg', _plate_stub(status=status))
+    assert check.ok, check.failures
+
+
+@pytest.mark.parametrize('status,text', [('unreadable', ''), ('not_found', ''), ('uncertain', '')])
+def test_selftest_plate_sample_fails_without_a_reading(tmp_path, status, text):
+    check = _plate_check(tmp_path, 'sample_car_smoking_plate.jpg', _plate_stub(status=status, text=text))
+    assert not check.ok
+    assert any('plate' in message for message in check.failures)
+
+
+@pytest.mark.parametrize('run_status', ['unavailable', 'off'])
+def test_selftest_plate_sample_is_not_failed_when_runtime_is_absent(tmp_path, run_status):
+    result = _plate_stub(status='skipped', text='', run_status=run_status)
+    check = _plate_check(tmp_path, 'sample_car_smoking_plate.jpg', result)
+    assert check.ok, check.failures
+    assert check.warnings, 'the unmet expectation should still be reported'
+
+
+def test_selftest_other_samples_need_no_plate(tmp_path):
+    check = _plate_check(tmp_path, 'sample_bus_smoking.jpg', _plate_stub(status='not_found', text=''))
+    assert check.ok, check.failures
+
+
+def test_selftest_plate_sample_without_smoke_warns_in_fallback_mode(tmp_path):
+    """Plates are read only on smoky vehicles; with the classical fallback (smoke not
+    enforced) a skipped plate on the plate sample is a warning that names what was found."""
+    from mlcore import selftest
+    result = _plate_stub(status='skipped', text='', smoky=False)
+    result['total_smoke'] = 0
+    soft = selftest.CheckResult(name='sample_car_smoking_plate.jpg', kind='image', result=result)
+    selftest._check_plates(soft, result, tmp_path, enforce_smoke=False)
+    assert soft.ok, soft.failures
+    assert any('car skipped' in w and 'no smoke confirmed' in w for w in soft.warnings), soft.warnings
+
+    hard = selftest.CheckResult(name='sample_car_smoking_plate.jpg', kind='image', result=result)
+    selftest._check_plates(hard, result, tmp_path, enforce_smoke=True)
+    assert not hard.ok
+    assert any('car skipped' in f for f in hard.failures), hard.failures

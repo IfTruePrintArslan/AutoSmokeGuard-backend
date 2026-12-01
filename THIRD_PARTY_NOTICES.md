@@ -77,6 +77,29 @@ on flat colours (no photographs, no third-party fonts); `golden.json` holds
 the reference libraries' outputs on them. Same licence as the rest of the
 project.
 
+## P-LPCD labels and evaluation split — CC BY 4.0 / CC BY-NC 4.0
+
+- **What it is / where it's used:** three character-box label files
+  (`tests/fixtures/plpcd/lp_0001.txt`, `lp_0011.txt`, `lp_0026.txt`, copied
+  unchanged) test the plate-text rebuild; `mlcore/training/plpcd_split.json`
+  lists file names, sha256 digests and plate texts derived from the labels.
+  **No image of the dataset is in this repository**: `tools/fetch_plpcd.py`
+  downloads them into the git- and docker-ignored `ml_assets/datasets/plpcd/`
+  for the offline evaluation (`mlcore/training/plates_eval.py`).
+- **Source:** "Punjab Pakistan Synthetic and Real License Plate Character
+  Datasets (P-LPCD)" v1.0.0 by Atheek Mohamed Rafi, Fathima Anizul Fathool
+  Mohamed Buhary and Atif Ishaq Khan, Zenodo, 2025,
+  doi:[10.5281/zenodo.17182320](https://doi.org/10.5281/zenodo.17182320).
+- **Licence:** the Zenodo record states CC BY 4.0; the dataset's own README
+  states CC BY-NC 4.0. This project follows the stricter reading:
+  evaluation/training use only, attribution as above, images never
+  redistributed.
+
+The plate-detection evaluation also downloads the Kaggle dataset
+`muhammadaizaz1/pakistani-number-plates-yolov11`, published under CC0 1.0
+(`python tools/fetch_plpcd.py --detection-set`). The set is never committed;
+one photo from it is the demo sample (below).
+
 ## smoke_unet.pt — not third-party
 
 `ml_assets/smoke_unet.pt` is this project's own trained model (a U-Net
@@ -143,6 +166,16 @@ authoritative provenance table.
   independently by this project beyond Ultralytics' own distribution of it
   alongside the AGPL-3.0-licensed `ultralytics` package. Treated here as a
   test/demonstration fixture, not redistributed as a standalone dataset.
+
+## Number-plate demo photo — `sample_media/sample_car_smoking_plate.jpg`
+
+- **What it is / where it's used:** one photograph from the Kaggle set
+  `muhammadaizaz1/pakistani-number-plates-yolov11` (a Pakistani car with a
+  legible plate, no smoke of its own) plus a **synthetic** exhaust plume
+  composited by `tools/make_samples.py` ("real Pakistani car and plate,
+  synthetic smoke"). Used to demonstrate and self-test number-plate reading.
+- **Licence:** CC0 1.0 (public domain dedication) as published on Kaggle; no
+  attribution required. Details in `sample_media/SOURCES.md`.
 
 ## Python dependencies — copyleft (individually listed)
 

@@ -81,7 +81,7 @@ def _iou(a, b) -> float:
 def test_plate_config_defaults_and_paths():
     cfg = MLConfig()
     assert cfg.plate_enabled is True
-    assert cfg.plate_confidence_threshold == 0.70
+    assert cfg.plate_confidence_threshold == 0.99   # measured on P-LPCD
     assert cfg.plate_det_conf == 0.40
     assert cfg.plate_crops_per_track == 4
     assert PLATE_DETECTOR_WEIGHTS.name == DETECTOR_NAME
@@ -356,7 +356,7 @@ def test_decode_plates_strips_trailing_pad_and_its_confidences():
 
 
 def test_wrappers_load_nothing_until_used(tmp_path):
-    # Construction must be cheap and must not touch onnxruntime: Task 3 builds
+    # Construction must be cheap and must not touch onnxruntime: the pipeline builds
     # the reader once per analysis, after plate_runtime_status said yes.
     detector = PlateDetector(tmp_path / "missing.onnx")
     assert detector.detect(np.zeros((0, 10, 3), dtype=np.uint8)) == []
@@ -483,7 +483,7 @@ def test_ocr_rejects_a_bad_plate_config(tmp_path):
 
 
 def test_plate_modules_never_import_torch_or_ultralytics():
-    # Code rule (controller ruling R1): the plate stage stays a pure
+    # Code rule: the plate stage stays a pure
     # onnxruntime + numpy + OpenCV path.  mlcore/__init__ loads torch for the
     # rest of the package, so this is checked on the source, not sys.modules.
     for path in sorted((BACKEND_DIR / "mlcore" / "plates").glob("*.py")):

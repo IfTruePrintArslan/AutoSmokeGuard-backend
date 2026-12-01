@@ -98,7 +98,7 @@ class SystemSetting(models.Model):
         help_text='Read the number plate of every vehicle that has smoke.',
     )
     plate_confidence_threshold = models.FloatField(
-        default=0.70,
+        default=rules.PLATE_CONFIDENCE_DEFAULT,
         validators=[MinValueValidator(rules.PLATE_CONFIDENCE_MIN), MaxValueValidator(rules.PLATE_CONFIDENCE_MAX)],
         help_text='Plate confidence at or above which a reading counts as '
                   '"read"; below it the plate is "uncertain".',

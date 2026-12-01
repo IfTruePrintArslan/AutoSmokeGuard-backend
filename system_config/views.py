@@ -23,6 +23,7 @@ from rest_framework.views import APIView
 from common.exceptions import error_response
 from common.permissions import is_app_admin
 
+from . import rules
 from .models import SystemSetting
 from .serializers import SystemSettingSerializer
 
@@ -37,7 +38,7 @@ _EXAMPLE_SETTINGS = {
     'confidence_threshold': 0.35,
     'smoke_mask_threshold': 0.5,
     'plate_reading_enabled': True,
-    'plate_confidence_threshold': 0.70,
+    'plate_confidence_threshold': rules.PLATE_CONFIDENCE_DEFAULT,
     'severity_low_max': 0.50,
     'severity_moderate_max': 0.65,
     'frame_sample_rate': 5,

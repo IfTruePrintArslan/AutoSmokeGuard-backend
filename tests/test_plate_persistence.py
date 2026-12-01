@@ -118,10 +118,38 @@ def test_worker_tolerates_result_without_plate_keys(
 def test_settings_snapshot_includes_plate_settings(settings_row):
     snapshot = settings_row.as_snapshot()
     assert snapshot['plate_reading_enabled'] is True
-    assert snapshot['plate_confidence_threshold'] == pytest.approx(0.70)
+    assert snapshot['plate_confidence_threshold'] == pytest.approx(0.99)
     built = services.build_settings_snapshot(setting=settings_row)
     assert built['plate_reading_enabled'] is True
-    assert built['plate_confidence_threshold'] == pytest.approx(0.70)
+    assert built['plate_confidence_threshold'] == pytest.approx(0.99)
+
+
+def test_plate_threshold_default_is_the_measured_099_everywhere():
+    # Measured default: over the admin range 0.30-0.99 the lowest threshold
+    # whose `read` precision reached 90% on the P-LPCD evaluation split is
+    # 0.99 (87 of 96).  One value in every layer.
+    from mlcore import MLConfig
+    field = SystemSetting._meta.get_field('plate_confidence_threshold')
+    assert rules.PLATE_CONFIDENCE_DEFAULT == 0.99
+    assert field.default == rules.PLATE_CONFIDENCE_DEFAULT
+    assert MLConfig().plate_confidence_threshold == rules.PLATE_CONFIDENCE_DEFAULT
+    # Bounds unchanged.
+    assert (rules.PLATE_CONFIDENCE_MIN, rules.PLATE_CONFIDENCE_MAX) == (0.30, 0.99)
+
+
+@pytest.mark.django_db
+def test_plate_threshold_junk_and_missing_values_fall_back_to_the_default(settings_row):
+    settings_row.plate_confidence_threshold = 0.55
+    # A client cannot override the plate threshold per run: the stored value wins.
+    built = services.build_settings_snapshot(
+        setting=settings_row, overrides={'plate_confidence_threshold': 'junk'})
+    assert built['plate_confidence_threshold'] == pytest.approx(0.55)
+    # A junk stored value (written around the validators) gets the default.
+    settings_row.plate_confidence_threshold = float('nan')
+    built = services.build_settings_snapshot(setting=settings_row)
+    assert built['plate_confidence_threshold'] == pytest.approx(0.99)
+    # An old snapshot without the key gets the default too.
+    assert services.build_ml_config({}).plate_confidence_threshold == pytest.approx(0.99)
 
 
 @pytest.mark.django_db
