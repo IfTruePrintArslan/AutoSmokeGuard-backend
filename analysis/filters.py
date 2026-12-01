@@ -136,6 +136,11 @@ class AnalysisFilterSet(django_filters.FilterSet):
         method='filter_search',
         help_text='Case-insensitive substring match on the source filename.',
     )
+    plate = django_filters.CharFilter(
+        method='filter_plate',
+        help_text='Number plate, any spelling (LEA-1234, lea1234, LE): '
+                  'normalised, then a substring match on the plate text.',
+    )
     ordering = django_filters.OrderingFilter(
         fields=ORDERING_FIELDS,
         help_text='One of: ' + ', '.join(ALLOWED_ORDERING),
@@ -144,7 +149,7 @@ class AnalysisFilterSet(django_filters.FilterSet):
     class Meta:
         model = AnalysisResult
         fields = ('status', 'severity', 'vehicle_type', 'date_from',
-                  'date_to', 'tz_offset', 'search', 'ordering')
+                  'date_to', 'tz_offset', 'search', 'plate', 'ordering')
 
     def _day_start_utc(self, day):
         """UTC instant of local midnight at the start of ``day``."""
@@ -191,6 +196,24 @@ class AnalysisFilterSet(django_filters.FilterSet):
         return queryset.annotate(
             _filename_upper=Upper(Collate(F('media__filename'), ICU_COLLATION)),
         ).filter(_filename_upper__contains=value.upper())
+
+    def filter_plate(self, queryset, name, value):
+        """
+        Analyses with an identified vehicle whose plate contains ``value``.
+
+        The term is normalised exactly like stored plates; one that
+        normalises to nothing (``"!!!"``) matches nothing rather than
+        everything.  The plate text itself is never logged.
+        """
+        if not value or not value.strip():
+            return queryset
+        # Lazy: keeps this module importable without the ML package.
+        from mlcore.plates.formats import normalise
+        needle = normalise(value)
+        if not needle:
+            return queryset.none()
+        return queryset.filter(
+            identified_vehicles__plate_text__icontains=needle).distinct()
 
     def filter_vehicle_type(self, queryset, name, value):
         """

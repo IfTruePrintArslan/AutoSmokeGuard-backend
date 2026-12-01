@@ -30,6 +30,24 @@ media_logger = logging.getLogger('asg.media')
 IGNORED_PREFIXES = ('/static/', '/media/', '/favicon.ico')
 
 
+#: Query parameters whose values are personal data and must never be logged
+#: (a number plate identifies a vehicle's owner).
+REDACTED_QUERY_PARAMS = frozenset({'plate'})
+
+
+def _loggable_path(request):
+    """``request.get_full_path()`` with sensitive query values masked."""
+    query = request.META.get('QUERY_STRING', '')
+    if not query:
+        return request.path
+    parts = []
+    for pair in query.split('&'):
+        key, sep, _value = pair.partition('=')
+        parts.append(f'{key}=[redacted]' if sep and key in REDACTED_QUERY_PARAMS
+                     else pair)
+    return f'{request.path}?{"&".join(parts)}'
+
+
 class RequestLogMiddleware:
     """
     Log ``METHOD path -> status (duration_ms)`` for every non-static request.
@@ -69,7 +87,7 @@ class RequestLogMiddleware:
             level,
             '%s %s -> %s (%.2f ms) user=%s',
             request.method,
-            request.get_full_path(),
+            _loggable_path(request),
             status_code,
             duration_ms,
             self._user_label(request),

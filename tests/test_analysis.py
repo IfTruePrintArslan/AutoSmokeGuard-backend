@@ -1305,6 +1305,7 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
         'severity_counts', 'preview_url', 'report', 'settings_snapshot',
         'frames_processed', 'error_message', 'annotated_frames', 'vehicles',
         'segmenter_mode', 'device', 'report_status',
+        'identified_vehicles', 'plate_run', 'report_stale',
     }
     # With auto-PDF pinned off above, 'no report is coming' is the *only*
     # possible answer here — and the payload has to say so rather than leave
@@ -1336,7 +1337,7 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
     truck = next(v for v in body['vehicles'] if v['vehicle_type'] == 'truck')
     assert set(truck) == {'vehicle_id', 'vehicle_type', 'bounding_box',
                           'confidence', 'frame_number', 'timestamp_seconds',
-                          'crop_path', 'smoke'}
+                          'crop_path', 'smoke', 'identified_vehicle_id'}
     assert truck['bounding_box'] == {'x': 412, 'y': 233, 'w': 180, 'h': 140}
     assert signed_media_path(truck['crop_path']).startswith(
         f'analyses/{job_id}/crops/')
@@ -1614,7 +1615,7 @@ def test_history_row_matches_the_contract_shape(auth_client, history_rows):
         'analysis_id', 'media', 'status', 'progress', 'created_at',
         'start_time', 'end_time', 'duration_seconds', 'total_vehicles',
         'total_smoke', 'avg_confidence', 'overall_severity',
-        'severity_counts', 'preview_url', 'report',
+        'severity_counts', 'preview_url', 'report', 'owner', 'plates',
     }
     assert set(row['media']) == {
         'media_id', 'filename', 'media_type', 'url', 'width', 'height',
@@ -1823,12 +1824,13 @@ def test_history_has_no_n_plus_one(auth_client, history_rows,
     """
     The query count must not grow with the number of rows.
 
-    Three: authenticate the bearer token, count for the paginator, and fetch
-    the page (media and report joined in).
+    Four: authenticate the bearer token, count for the paginator, fetch the
+    page (media, report and owner joined in) and one prefetch of the page's
+    identified vehicles for the ``plates`` list.
     If this assertion ever fails after adding a field to the row serializer,
     the fix is another ``select_related`` — not a bigger number.
     """
-    with django_assert_num_queries(3):
+    with django_assert_num_queries(4):
         response = auth_client.get(reverse('analysis-history'),
                                    {'page_size': 50})
     assert response.json()['count'] == 3
