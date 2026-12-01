@@ -99,6 +99,8 @@ from system_config.models import SystemSetting
 
 from . import process_identity
 from .models import (
+    PLATE_RUN_CHOICES,
+    PLATE_STATUS_CHOICES,
     REPORT_FAILED,
     REPORT_GENERATING,
     REPORT_READY,
@@ -1012,9 +1014,8 @@ def _acquire_inference_lock(reporter):
         reporter.check_cancelled()
 
 
-_PLATE_STATUSES = frozenset(
-    {'read', 'uncertain', 'unreadable', 'not_found', 'skipped'})
-_PLATE_RUN_STATUSES = frozenset({'ran', 'off', 'unavailable', 'failed'})
+_PLATE_STATUSES = frozenset(code for code, _label in PLATE_STATUS_CHOICES)
+_PLATE_RUN_STATUSES = frozenset(code for code, _label in PLATE_RUN_CHOICES)
 
 
 def _persist(analysis, result, output_dir):
@@ -1065,34 +1066,44 @@ def _persist(analysis, result, output_dir):
     # pipeline that predates plate reading: no rows, plate_run_status ''.
     identified_by_track = {}
     plate_counts = {}
-    for item in result.get('identified_vehicles') or []:
+    raw_identified = result.get('identified_vehicles')
+    if not isinstance(raw_identified, (list, tuple)):
+        raw_identified = []
+    for item in raw_identified:
+        # Plate reading must never fail an analysis: a malformed item is
+        # skipped (its detections stay unlinked).  Never log plate content.
         try:
             track_index = int(item.get('track_index'))
-        except (TypeError, ValueError):
+            if track_index in identified_by_track:
+                continue
+            plate = item.get('plate')
+            if not isinstance(plate, dict):
+                raise TypeError('plate is not a mapping')
+            status = str(plate.get('status') or 'skipped')
+            if status not in _PLATE_STATUSES:
+                status = 'skipped'
+            confidence = plate.get('confidence')
+            row = IdentifiedVehicle(
+                analysis=analysis,
+                track_index=track_index,
+                vehicle_type=str(item.get('vehicle_type') or 'car')[:30],
+                crop_path=rebase(item.get('crop_path')) or None,
+                plate_image_path=rebase(plate.get('image_path')) or None,
+                plate_status=status,
+                plate_text_auto=str(plate.get('text') or '')[:10],
+                plate_text=str(plate.get('text') or '')[:10],
+                plate_year=str(plate.get('year') or '')[:2],
+                plate_confidence=(None if confidence is None
+                                  else float(confidence)),
+                plate_box=plate.get('box') or None,
+                frames_read=int(plate.get('frames_read') or 0),
+            )
+        except (TypeError, ValueError, AttributeError):
+            logger.warning(
+                'Analysis %s: skipped a malformed identified_vehicles item.',
+                analysis.analysis_id)
             continue
-        if track_index in identified_by_track:
-            continue
-        plate = item.get('plate') or {}
-        status = str(plate.get('status') or 'skipped')
-        if status not in _PLATE_STATUSES:
-            status = 'skipped'
-        text = str(plate.get('text') or '')[:10]
-        year = str(plate.get('year') or '')[:2]
-        confidence = plate.get('confidence')
-        identified_by_track[track_index] = (item, IdentifiedVehicle(
-            analysis=analysis,
-            track_index=track_index,
-            vehicle_type=str(item.get('vehicle_type') or 'car')[:30],
-            crop_path=rebase(item.get('crop_path')) or None,
-            plate_image_path=rebase(plate.get('image_path')) or None,
-            plate_status=status,
-            plate_text_auto=text,
-            plate_text=text,
-            plate_year=year,
-            plate_confidence=None if confidence is None else float(confidence),
-            plate_box=plate.get('box') or None,
-            frames_read=int(plate.get('frames_read') or 0),
-        ))
+        identified_by_track[track_index] = (item, row)
         plate_counts[status] = plate_counts.get(status, 0) + 1
 
     raw_vehicles = result.get('vehicles') or []
@@ -1106,8 +1117,11 @@ def _persist(analysis, result, output_dir):
             timestamp_seconds=record.get('timestamp_seconds'),
             crop_path=rebase(record.get('crop_path')),
         )
-        track = record.get('track_index')
-        if track is not None and track in identified_by_track:
+        try:
+            track = int(record.get('track_index'))
+        except (TypeError, ValueError):
+            track = None
+        if track in identified_by_track:
             vehicle.identified_vehicle = identified_by_track[track][1]
         vehicles.append(vehicle)
         confidences.append(vehicle.confidence)
@@ -1135,7 +1149,9 @@ def _persist(analysis, result, output_dir):
         if isinstance(representative, int) and 0 <= representative < len(vehicles):
             identified.representative_detection = vehicles[representative]
 
-    plate_run = result.get('plate_run') or {}
+    plate_run = result.get('plate_run')
+    if not isinstance(plate_run, dict):
+        plate_run = {}
     plate_run_status = str(plate_run.get('status') or '')
     if plate_run_status not in _PLATE_RUN_STATUSES:
         plate_run_status = ''

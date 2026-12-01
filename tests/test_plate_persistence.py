@@ -166,3 +166,67 @@ def test_snapshot_reaches_mlconfig(
     config = fake_mlcore.pipeline.calls[0]['config']
     assert config.kwargs['plate_enabled'] is enabled
     assert config.kwargs['plate_confidence_threshold'] == pytest.approx(threshold)
+
+
+def _run_persist(analysis, result, tmp_path):
+    from analysis import worker
+    analysis.refresh_from_db()
+    return worker._persist(analysis, result, tmp_path)
+
+
+def _running(analysis):
+    from analysis import worker
+    from analysis.models import STATUS_RUNNING
+    snapshot = worker.snapshot_with_owner(analysis.settings_snapshot or {})
+    AnalysisResult.objects.filter(pk=analysis.pk).update(
+        status=STATUS_RUNNING, settings_snapshot=snapshot)
+
+
+@pytest.fixture
+def running_analysis(auth_client, media, fake_mlcore):
+    from .test_analysis import make_analysis
+    analysis = make_analysis(auth_client.user, media, status='running')
+    _running(analysis)
+    return analysis
+
+
+@pytest.mark.django_db
+def test_repersist_replaces_identified_rows(running_analysis, tmp_path):
+    for _ in range(2):
+        _running(running_analysis)
+        assert _run_persist(running_analysis, plated_result(), tmp_path)
+    assert running_analysis.identified_vehicles.count() == 2
+    assert running_analysis.vehicles.count() == 5
+
+
+@pytest.mark.django_db
+def test_malformed_identified_items_are_skipped(running_analysis, tmp_path):
+    result = plated_result()
+    result['identified_vehicles'] += [
+        'x',
+        {'track_index': 5, 'plate': None},
+        {'track_index': 6, 'plate': {'status': 'read', 'confidence': 'abc'}},
+        {'track_index': 7, 'plate': {'status': 'read', 'frames_read': 'n'}},
+    ]
+    result['plate_run'] = 'garbage'
+    assert _run_persist(running_analysis, result, tmp_path)
+    running_analysis.refresh_from_db()
+    assert running_analysis.status == STATUS_DONE
+    assert {r.track_index for r in running_analysis.identified_vehicles.all()} == {0, 1}
+    assert running_analysis.plate_counts == {'read': 1, 'skipped': 1}
+    assert running_analysis.plate_run_status == ''
+
+
+@pytest.mark.django_db
+def test_duplicate_track_first_wins_and_unknown_status_coerced(
+        running_analysis, tmp_path):
+    result = plated_result()
+    dup = copy.deepcopy(result['identified_vehicles'][0])
+    dup['plate']['text'] = 'ZZZ999'
+    result['identified_vehicles'].append(dup)
+    result['identified_vehicles'][1]['plate']['status'] = 'bogus'
+    assert _run_persist(running_analysis, result, tmp_path)
+    rows = {r.track_index: r for r in running_analysis.identified_vehicles.all()}
+    assert len(rows) == 2
+    assert rows[0].plate_text == 'LEB1234'
+    assert rows[1].plate_status == 'skipped'
