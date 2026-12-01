@@ -30,7 +30,7 @@ from mlcore import pipeline as P
 from mlcore.config import DBNET_SHA256, DBNET_WEIGHTS, SAMPLE_MEDIA_DIR, MLConfig
 from mlcore.smoke_cver import STATUS_READY
 
-from .test_cver_parity import SPEC, _detections
+from .test_cver_parity import SPEC, _detections, platform_expected
 
 BACKEND = Path(__file__).resolve().parent.parent
 TRUCK = 'sample_truck_smoking.mp4'
@@ -409,7 +409,8 @@ def test_a_probe_that_under_reports_the_frames_still_gets_dbnet(monkeypatch, tmp
 
     assert result['frames_processed'] == len(spec['frames'])
     assert result['smoke_source']['status'] == 'dbnet_confirmed'
-    assert result['total_smoke'] == spec['expected']['1']['confirmed_detections']
+    # the offline replay's count, with this platform's borderline confirmations (test_cver_parity)
+    assert result['total_smoke'] == sum(len(c) for c in platform_expected(TRUCK, '1'))
     assert progress == sorted(progress) and progress[-1] == 100
     written = {v['smoke']['mask_path'] for v in result['vehicles'] if v['smoke'] and v['smoke']['mask_path']}
     assert {f'masks/{p.name}' for p in (tmp_path / 'out' / 'masks').iterdir()} == written
@@ -455,3 +456,76 @@ def test_a_smoke_unet_failure_on_the_dbnet_path_falls_back_for_the_run(monkeypat
     assert result['total_vehicles'] == sum(n for _fi, n in SPEC['videos'][TRUCK]['frames'])
     assert result['smoke_source']['status'] == 'fallback'
     assert 'RuntimeError' in result['smoke_source']['reason']
+
+
+def _frame_keyed(monkeypatch, video):
+    """Recorded boxes and grids looked up by the decoded frame itself (any pass, any order)."""
+    from mlcore.preprocess import enhance
+
+    from .test_cver_parity import _frames as decode
+
+    decoded = decode(video, cfg())
+    dets = _detections(SPEC['videos'][TRUCK])
+    by_working = {enhance(raw).tobytes(): seq for seq, (_fi, _ts, raw) in enumerate(decoded)}
+    by_raw = {raw.tobytes(): seq for seq, (_fi, _ts, raw) in enumerate(decoded)}
+    with np.load(Path(__file__).parent / 'fixtures' / 'cver' / 'grids.npz') as data:
+        grids = data[Path(TRUCK).stem].astype(np.float32)
+    monkeypatch.setattr(P.VehicleDetector, 'detect',
+                        lambda self, frame, conf=None: [dict(d) for d in dets[by_working[frame.tobytes()]]])
+    return decoded, (lambda raw: grids[by_raw[raw.tobytes()]])
+
+
+def _record_modes(monkeypatch):
+    modes = []
+    real = P._analyze_media
+
+    def spy(media_path, output_dir, config, progress_cb, started, gate_mode):
+        modes.append(gate_mode)
+        return real(media_path, output_dir, config, progress_cb, started, gate_mode)
+
+    monkeypatch.setattr(P, '_analyze_media', spy)
+    return modes
+
+
+def test_the_redo_chain_ends_on_the_still_path(monkeypatch, tmp_path):
+    """Probe says 1 frame, 3 come (redo without the probe), then only 1 comes (redo as a still)."""
+    video = sample(TRUCK)
+    decoded, grid_fn = _frame_keyed(monkeypatch, video)
+    yields = iter([decoded[:3], decoded[:1], decoded[:1]])
+    monkeypatch.setattr(P, 'iter_frames', lambda *a, **k: iter(next(yields)))
+    ready = P._SmokeGate(P.SMOKE_STATUS_DBNET, '', 1, 'cpu', grid_fn)
+    real_gate = P._smoke_gate
+    monkeypatch.setattr(P, '_planned_frames', lambda probe, c: 1)
+    monkeypatch.setattr(P, '_smoke_gate',
+                        lambda c, kind, planned=None: ready if planned is None else real_gate(c, kind, planned))
+    modes = _record_modes(monkeypatch)
+    progress = []
+    result = P.analyze_media(video, tmp_path / 'out', cfg(), progress_cb=lambda p, s: progress.append(p))
+
+    assert modes == ['probe', 'no_probe', 'still']
+    assert result['frames_processed'] == 1
+    assert result['smoke_source']['status'] == 'still_image'
+    assert result['smoke_source']['reason'] == P.SMOKE_REASON_SINGLE_FRAME
+    assert progress == sorted(progress) and progress[-1] == 100
+    written = {v['smoke']['mask_path'] for v in result['vehicles'] if v['smoke'] and v['smoke']['mask_path']}
+    assert {f'masks/{p.name}' for p in (tmp_path / 'out' / 'masks').iterdir()} == written
+    crops = {v['crop_path'] for v in result['vehicles'] if v['crop_path']}
+    assert {f'crops/{p.name}' for p in (tmp_path / 'out' / 'crops').iterdir()} == crops
+
+
+def test_no_redo_for_an_under_reported_probe_when_dbnet_cannot_run(monkeypatch, tmp_path):
+    video = sample(TRUCK)
+    _frame_keyed(monkeypatch, video)
+    monkeypatch.setattr(P, '_planned_frames', lambda probe, c: 1)
+    modes = _record_modes(monkeypatch)
+    result = P.analyze_media(video, tmp_path / 'out', cfg(dbnet_weights=str(tmp_path / 'missing.pth')))
+
+    assert modes == ['probe'], 'the redo would change nothing'
+    assert result['frames_processed'] == len(SPEC['videos'][TRUCK]['frames'])
+    assert result['smoke_source']['status'] == 'fallback'
+    assert result['smoke_source']['reason'].startswith('DB-Net weights not found')
+
+    monkeypatch.undo()
+    _frame_keyed(monkeypatch, video)
+    shipped = P.analyze_media(video, tmp_path / 'shipped', cfg(smoke_source='unet'))
+    assert smoke_view(result) == smoke_view(shipped)

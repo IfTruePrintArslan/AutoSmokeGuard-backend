@@ -10,6 +10,9 @@ region, assignment, confirmation, stride carry-over and persistence code, not
   and 2 the indices of the detections whose region the SmokeUNet confirmed;
   per video the media verdict after the persistence rule. `recipe` lists the
   operating point (it equals the `MLConfig` defaults).
+- `parity.json` also records, per sampled frame, the sha256 of the decoded
+  frame (`frame_sha256`) and every owned region's reference SmokeUNet result
+  (`regions`: `[region index, vehicle, max probability, pixels >= 0.5]`).
 - `grids.npz` — DB-Net "Coarse-to-fine" P(smoke) per 16×16 input block for
   every sampled frame, float16 (as the evaluation cached them), one array per
   video stem. Model outputs on this repository's own clips, not weights.
@@ -21,3 +24,12 @@ above-the-cab clause (every confirmation there is a plume above the box);
 the overlap and distance clauses are covered by `tests/test_cver_rules.py`.
 
 Re-record only together with a new evaluation of the operating point.
+
+**Recorded on arm64 macOS.** x86-64 Linux decodes these clips with up to 4 grey
+levels of difference on ~95 % of the pixels (the bundled FFmpeg), which moves a
+region's SmokeUNet maximum by up to 0.153; with identical frames the platforms
+agree to 0.0025. The parity tests therefore let a region whose reference
+maximum is within 0.2 of the 0.5 threshold (2 of 77) confirm differently, and
+require every other region and the resulting per-frame sets to match exactly
+(`tests/test_cver_parity.py`, `BORDERLINE`). The grid comparison runs only on
+frames that decode byte-identically to the recording.

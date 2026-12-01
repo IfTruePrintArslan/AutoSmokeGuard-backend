@@ -45,8 +45,11 @@ Stride (``dbnet_stride``): on a GPU DB-Net runs on every sampled frame; on CPU o
 every other one, and a vehicle on a skipped frame inherits the previous frame's
 confirmed region when its box overlaps a confirmed vehicle's box with IoU >=
 ``cver_carry_iou`` (same measurements; the region's box moves with the vehicle's
-box so the overlay is drawn where the vehicle now is; ``"carried": True``, and no
-second mask PNG is written for it).
+box so the overlay is drawn where the vehicle now is; ``"carried": True``).  No
+second mask PNG is written: the carried record points at the PNG written for the
+DB-Net frame's record it came from, placed (``mask_box``) at its own moved box,
+and has no mask when that PNG was never written (artifact budget spent, write
+error).
 
 Smoke record: ``roi`` is the region's crop box, ``mask`` the SmokeUNet
 probability inside the region (zero outside it), so the annotation overlay and

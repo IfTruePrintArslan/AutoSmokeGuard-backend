@@ -534,7 +534,8 @@ Google Drive link by the launcher (phase "ML assets — DB-Net video smoke
 detector"), by the Docker build (`--build-arg FETCH_DBNET=0` to skip; the
 build never copies a local copy in, see `.dockerignore`) or by
 `python tools/fetch_dbnet.py`, into `$ASG_ML_ASSETS/dbnet/` (default
-`backend/ml_assets/dbnet/`), and kept only if its size and sha256 match the
+`backend/ml_assets/dbnet/`; the launcher also honours `ASG_ML_ASSETS` from
+`backend/.env`, but not `${VAR}` interpolation there — write the path out), and kept only if its size and sha256 match the
 pins (`mlcore/config.py`, provenance in `ml_assets/dbnet/SOURCE.md`). It is
 read once and loaded from the verified bytes with `weights_only=True` and
 `strict=True`. When it is missing, fails

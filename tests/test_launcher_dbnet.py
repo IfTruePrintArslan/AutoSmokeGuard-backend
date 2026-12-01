@@ -168,3 +168,28 @@ def test_a_relative_env_value_is_relative_to_backend_and_the_process_env_wins(db
     monkeypatch.setenv('ASG_ML_ASSETS', str(tmp_path / 'from-shell'))   # like load_dotenv: no override
     assert launcher.ml_assets_env() == {}
     assert launcher.dbnet_weights() == dev_runner.DBNET_WEIGHTS
+
+
+def test_an_empty_process_value_wins_over_backend_env_like_on_the_server(dbnet_launcher, monkeypatch,
+                                                                       tmp_path):
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text(f'ASG_ML_ASSETS={tmp_path / "from-file"}\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    monkeypatch.setenv('ASG_ML_ASSETS', '')        # set but empty: load_dotenv keeps it -> default dir
+    launcher = dbnet_launcher()
+    assert launcher.ml_assets_env() == {}
+    assert launcher.dbnet_weights() == dev_runner.DBNET_WEIGHTS
+
+
+def test_an_interpolated_env_value_is_not_guessed(dbnet_launcher, monkeypatch, tmp_path, capsys):
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text('ASG_ML_ASSETS=${HOME}/asg-assets\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    launcher = dbnet_launcher()
+    assert launcher.dbnet_weights() == dev_runner.DBNET_WEIGHTS
+    assert launcher.ml_assets_env() == {}
+    run_phase(launcher)
+    (_cmd, kwargs), = launcher.calls
+    assert 'ASG_ML_ASSETS' not in kwargs['env'] or kwargs['env']['ASG_ML_ASSETS'] != '${HOME}/asg-assets'
+    warned = [w for w in launcher.warnings if 'interpolation' in w]
+    assert len(warned) == 1, 'warned once, not per lookup'

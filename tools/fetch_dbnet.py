@@ -35,6 +35,7 @@ import hashlib
 import html
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -55,8 +56,10 @@ DEADLINE_SECONDS = 15 * 60
 #: Temp files of an earlier fetch that was killed (SIGKILL, power loss) are
 #: removed by the next fetch once they are this old.
 STALE_TEMP_SECONDS = 60 * 60
-#: Mode of the installed checkpoint (readable by a server running as another user).
+#: Mode of the installed checkpoint and of a download directory this fetcher
+#: creates (readable by a server running as another user).
 INSTALLED_MODE = 0o644
+DIR_MODE = 0o755
 #: Cap on how much of an HTML interstitial page is read.
 _MAX_PAGE_BYTES = 2_000_000
 
@@ -125,8 +128,9 @@ def _temp_pattern(dest: Path) -> re.Pattern[str]:
 def remove_stale_temps(dest: Path, max_age_s: float = STALE_TEMP_SECONDS, now: float | None = None) -> list[Path]:
     """Delete this fetcher's own temp files next to *dest* that are older than *max_age_s*.
 
-    Only names matching :func:`_temp_pattern` are touched -- never *dest* itself
-    or anything else in the directory.  Returns what was removed.
+    Only regular files whose names match :func:`_temp_pattern` are touched --
+    never *dest* itself, anything else in the directory, or a symlink (it is not
+    followed, so neither its age nor its target counts).  Returns what was removed.
     """
     dest = Path(dest)
     pattern = _temp_pattern(dest)
@@ -140,12 +144,24 @@ def remove_stale_temps(dest: Path, max_age_s: float = STALE_TEMP_SECONDS, now: f
         if entry == dest or not pattern.fullmatch(entry.name):
             continue
         try:
-            if entry.is_file() and now - entry.stat().st_mtime > max_age_s:
+            info = entry.lstat()
+            if stat.S_ISREG(info.st_mode) and now - info.st_mtime > max_age_s:
                 entry.unlink()
                 removed.append(entry)
         except OSError:
             pass
     return removed
+
+
+def _make_download_dir(folder: Path) -> None:
+    """Create *folder* readable by other users (0755 whatever the umask) if it is missing.
+
+    An existing directory keeps its mode.
+    """
+    if folder.is_dir():
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(folder, DIR_MODE)
 
 
 def _open(url: str, timeout: float, opener):
@@ -175,7 +191,7 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
     part: Path | None = None
     installed = False
     try:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        _make_download_dir(dest.parent)
         remove_stale_temps(dest)
         response = _open(url, timeout, opener)
         if _is_html(response):

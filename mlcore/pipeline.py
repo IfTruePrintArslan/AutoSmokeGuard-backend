@@ -786,10 +786,16 @@ def _analyze_media(
         _remove_written_artifacts(all_vehicles, out_root)
         raise _SingleFrameRerun
     if probe_single and gate_mode == _GATE_BY_PROBE and frames_processed > 1:
-        _remove_written_artifacts(all_vehicles, out_root)
-        raise _MultiFrameRerun
+        unprobed = _smoke_gate(cfg, kind, None)
+        if unprobed.ready:
+            _remove_written_artifacts(all_vehicles, out_root)
+            raise _MultiFrameRerun
+        # DB-Net could not have run either (no weights, smoke_source "unet", ...):
+        # the shipped result stands; only the label changes to the real reason.
+        smoke_gate = unprobed
+        probe_single = False
     if (smoke_gate.ready or probe_single) and frames_processed == 0:
-        smoke_gate = _SmokeGate(SMOKE_STATUS_FALLBACK, SMOKE_REASON_NO_FRAMES)
+        smoke_gate = _SmokeGate(SMOKE_STATUS_FALLBACK, SMOKE_REASON_NO_FRAMES, detector="none")
         cver_failure = None
 
     if not segmenting_announced:
@@ -1123,16 +1129,15 @@ class _SmokeGate:
     stride: int = 0
     device: str = ""
     grid_fn: Callable[[np.ndarray], np.ndarray] | None = None
+    #: Overrides the reported detector (``"none"``: no frame was analysed).
+    detector: str | None = None
 
     @property
     def ready(self) -> bool:
         return self.grid_fn is not None
 
     def as_result(self) -> dict[str, Any]:
-        if self.reason == SMOKE_REASON_NO_FRAMES:
-            detector = "none"
-        else:
-            detector = "dbnet+smokeunet" if self.ready else "smokeunet_exhaust_roi"
+        detector = self.detector or ("dbnet+smokeunet" if self.ready else "smokeunet_exhaust_roi")
         return {
             "status": self.status,
             "detector": detector,
@@ -1468,10 +1473,12 @@ def _write_vehicle_artifacts(
     # mlcore.smoke_cver) wrote its mask PNG on that frame; no second copy.
     source_smoke = detection.get("smoke") or {}
     if smoking and source_smoke.get("carried"):
-        # Same region, same mask: point at the PNG of the DB-Net frame record.
+        # Same region, same mask PNG -- but mask_box places it on *this* record's
+        # frame, so its position is the carried region's own (moved) roi.
         written = source_smoke.get("_mask_artifact")
         if written:
-            smoke["mask_path"], smoke["mask_box"] = written[0], dict(written[1]) if written[1] else None
+            smoke["mask_path"] = written[0]
+            smoke["mask_box"] = _carried_mask_box(written[1], source_smoke.get("roi"))
         return
     if smoking and budget.masks < MAX_MASK_ARTIFACTS:
         raw = source_smoke.get("mask")
@@ -1489,6 +1496,16 @@ def _write_vehicle_artifacts(
                 detection["smoke"]["_mask_artifact"] = (smoke["mask_path"], smoke["mask_box"])
         except (OSError, cv2.error) as exc:
             logger.warning("Could not write smoke mask for frame %s: %s", frame_index, exc)
+
+
+def _carried_mask_box(written: Mapping[str, int] | None, roi: Mapping[str, Any] | None) -> dict[str, int] | None:
+    """The source frame's mask placement moved to a carried record's roi (same PNG, same frame size)."""
+    if not written or not roi:
+        return None
+    try:
+        return {**written, "x": int(roi["x"]), "y": int(roi["y"]), "width": int(roi["w"]), "height": int(roi["h"])}
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _mask_box(detection: Mapping[str, Any], mask_u8: np.ndarray, frame: np.ndarray) -> dict[str, int] | None:

@@ -1712,10 +1712,25 @@ class Launcher:
         The server reads backend/.env (``load_dotenv``, which never overrides the
         process environment); the launcher and its mlcore status child do not, so
         the value is passed on explicitly to keep all three looking in one place.
+
+        * Set in the process environment, even to an empty string: the server
+          keeps that value, so the file is not consulted here either.
+        * The launcher is standard library only (it runs before the virtual
+          environment exists), so it parses backend/.env with
+          ``dev_db.read_env_value`` rather than python-dotenv and does **not**
+          expand ``${VAR}`` the way the server does.  A value containing ``$`` is
+          therefore ignored here, with a warning to write the path out.
         """
-        if os.environ.get('ASG_ML_ASSETS'):
+        if 'ASG_ML_ASSETS' in os.environ:
             return {}
         value = dev_db.read_env_value(ENV_FILE, 'ASG_ML_ASSETS')
+        if value and '$' in value:
+            if not getattr(self, '_warned_ml_assets', False):
+                self._warned_ml_assets = True
+                self.warn('ASG_ML_ASSETS in %s uses $-interpolation, which the launcher does not '
+                          'expand; write the path out (or set it in the environment) so the launcher '
+                          'and the server use the same directory' % rel(ENV_FILE))
+            return {}
         return {'ASG_ML_ASSETS': value} if value else {}
 
     def dbnet_weights(self):

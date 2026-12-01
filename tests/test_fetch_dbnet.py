@@ -311,3 +311,39 @@ def test_a_new_fetch_removes_only_its_own_stale_temp_files(tmp_path):
         fetch_dbnet.fetch(dest, opener=Opener(urllib.error.URLError('offline')), **PINS)
     assert sorted(p.name for p in folder.iterdir()) == sorted(
         ['Coarse2fine.pth', 'Coarse2fine.pth.z81qq0me.part', 'Coarse2fine.pth.part', 'notes.k3x_9ab2.part'])
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX symlinks and permissions')
+def test_the_sweep_ignores_symlinks_and_directories(tmp_path):
+    folder = tmp_path / 'dbnet'
+    folder.mkdir()
+    dest = folder / 'Coarse2fine.pth'
+    old = time.time() - 2 * 3600
+    target = tmp_path / 'precious.bin'
+    target.write_bytes(b'keep me')
+    os.utime(target, (old, old))
+    link = folder / 'Coarse2fine.pth.l1nk0000.part'
+    link.symlink_to(target)
+    as_dir = folder / 'Coarse2fine.pth.d1r00000.part'
+    as_dir.mkdir()
+    os.utime(as_dir, (old, old))
+    assert fetch_dbnet.remove_stale_temps(dest) == []
+    assert link.is_symlink() and target.read_bytes() == b'keep me' and as_dir.is_dir()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX permissions')
+def test_a_created_download_directory_is_0755_whatever_the_umask(tmp_path):
+    dest = tmp_path / 'assets' / 'dbnet' / 'Coarse2fine.pth'
+    old = os.umask(0o077)
+    try:
+        fetch_dbnet.fetch(dest, opener=Opener(Response(PAYLOAD)), **PINS)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(dest.parent.stat().st_mode) == 0o755
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o644
+
+    existing = tmp_path / 'mine'
+    existing.mkdir(mode=0o700)
+    os.chmod(existing, 0o700)
+    fetch_dbnet.fetch(existing / 'Coarse2fine.pth', opener=Opener(Response(PAYLOAD)), **PINS)
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o700, 'an existing directory keeps its mode'
