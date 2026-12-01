@@ -44,6 +44,17 @@ def _patch(client, analysis, ident, text):
 
 
 @pytest.fixture
+def ticking_clock(monkeypatch):
+    """Strictly increasing ``timezone.now`` (coarse Windows clocks tick ~15.6 ms)."""
+    from datetime import timedelta
+    from django.utils import timezone as dj_timezone
+    real_now, ticks = dj_timezone.now, iter(range(1, 100_000))
+    monkeypatch.setattr(
+        dj_timezone, 'now',
+        lambda: real_now() + timedelta(microseconds=next(ticks)))
+
+
+@pytest.fixture
 def seeded(auth_client, media):  # noqa: F811
     analysis = make_analysis(auth_client.user, media)
     ident = _identified(analysis)
@@ -172,7 +183,7 @@ def test_patch_unknown_identified_vehicle_is_404(auth_client, seeded):
 
 @pytest.mark.django_db
 def test_patch_marks_report_stale_and_regenerate_clears(
-        auth_client, seeded, monkeypatch):
+        auth_client, seeded, monkeypatch, ticking_clock):
     analysis, ident = seeded
     # No report yet: the change is stamped, but nothing is "stale" to show.
     _patch(auth_client, analysis, ident, 'ABC 123')
@@ -311,15 +322,8 @@ def test_loggable_path_has_no_raw_newline():
 
 @pytest.mark.django_db
 def test_report_regeneration_keeps_correction_made_while_rendering(
-        auth_client, seeded, monkeypatch):
-    from datetime import timedelta
-    from django.utils import timezone as dj_timezone
+        auth_client, seeded, monkeypatch, ticking_clock):
     from reports import services as report_services
-    # Strictly increasing clock: independent of the platform's tick size.
-    real_now, ticks = dj_timezone.now, iter(range(1, 10_000))
-    monkeypatch.setattr(
-        dj_timezone, 'now',
-        lambda: real_now() + timedelta(microseconds=next(ticks)))
     analysis, ident = seeded
     GeneratedReport.objects.create(analysis=analysis, report_path='r/x.pdf')
     _patch(auth_client, analysis, ident, 'ABC 123')      # stale before render
