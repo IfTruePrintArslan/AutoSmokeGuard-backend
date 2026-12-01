@@ -8,6 +8,7 @@ the dataset's images are never committed).
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import random
@@ -126,6 +127,35 @@ def test_central_directory_reads_zip64_end_records(monkeypatch):
     assert len(entries) == len(_plpcd_like())
     one = next(e for e in entries if e.name.endswith("train/lp_0001.jpg"))
     assert one.crc32 == zlib.crc32(_plpcd_like()[one.name])
+
+
+def test_merged_ranges_are_capped_in_size(tmp_path):
+    # Close members are fetched in one range, but never more than max_span
+    # bytes at once (a dense archive must not become one huge request).
+    members = {f"{PR}/labels/train/lp_{i:04d}.txt": random.Random(i).randbytes(3000)
+               for i in range(1, 9)}
+    source = BytesSource(_zip(members, stored=tuple(members)))
+    fetch_plpcd.fetch_plpcd(tmp_path, source=source, max_gap=1 << 20, max_span=8000)
+    assert len(list((tmp_path / "labels").iterdir())) == 8
+    data_reads = source.reads[2:]          # after the tail and the central directory
+    assert len(data_reads) >= 3 and max(length for _, length in data_reads) <= 8000 + 4096
+
+
+def test_spans_split_at_the_default_64_mb_cap():
+    entry = lambda offset: fetch_plpcd.ZipEntry("x", 0, 0, 0, 10 << 20, 10 << 20, offset, 0)
+    entries = [entry(i * (11 << 20)) for i in range(12)]          # 12 x 10 MB, packed
+    groups = list(fetch_plpcd._spans(entries, max_gap=1 << 20))
+    assert len(groups) > 1
+    for group in groups:
+        span = fetch_plpcd._member_end(group[-1]) - group[0].header_offset
+        assert span <= fetch_plpcd.MAX_SPAN_BYTES or len(group) == 1
+
+
+def test_truncated_zip64_extra_is_a_fetch_error():
+    # A member claiming zip64 sizes whose extra field holds too few values.
+    extra = struct.pack("<HHQ", 0x0001, 8, 123)
+    with pytest.raises(fetch_plpcd.FetchError, match="zip64"):
+        fetch_plpcd._zip64_extra(extra, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
 
 
 def test_ssl_context_never_disables_verification():
@@ -291,6 +321,75 @@ def test_committed_plpcd_split_is_plate_disjoint():
     assert 0.25 <= share <= 0.35
 
 
+#: sha256 of the sorted test-split file names, one per line.  The test split
+#: is frozen: changing its membership invalidates every number measured on
+#: it (README, "Plate reading measured on Pakistani plates").
+TEST_MEMBERSHIP_SHA256 = "b8b79ffd03c80a6fbda96b53e229fd94cb07f55755c09c168f5eb8a87d8023cf"
+
+
+def test_test_split_membership_is_frozen():
+    names = sorted(r["file"] for r in json.loads(pe.SPLIT_PATH.read_text())["test"])
+    assert len(names) == 176
+    assert hashlib.sha256("\n".join(names).encode()).hexdigest() == TEST_MEMBERSHIP_SHA256
+
+
+def _split_doc(test_files, sha="0" * 64):
+    return {"note": "synthetic",
+            "test": [{"file": f, "sha256": sha, "text": "LED8531", "year": None}
+                     for f in test_files],
+            "trainable": [], "excluded": []}
+
+
+def test_save_split_refuses_to_change_test_membership(tmp_path):
+    path = tmp_path / "plpcd_split.json"
+    assert pe.save_split(_split_doc(["a.jpg", "b.jpg"]), path) == path      # new file
+    assert pe.save_split(_split_doc(["b.jpg", "a.jpg"]), path) == path      # same members
+    with pytest.raises(pe.SplitChangeError, match="--force-new-split"):
+        pe.save_split(_split_doc(["a.jpg", "c.jpg"]), path)
+    assert {r["file"] for r in json.loads(path.read_text())["test"]} == {"a.jpg", "b.jpg"}
+
+
+def test_forced_new_split_goes_to_a_new_file_by_default(tmp_path):
+    path = tmp_path / "plpcd_split.json"
+    pe.save_split(_split_doc(["a.jpg", "b.jpg"]), path)
+
+    written = pe.save_split(_split_doc(["a.jpg", "c.jpg"]), path, force_new=True)
+
+    assert written == tmp_path / "plpcd_split.new.json"
+    assert {r["file"] for r in json.loads(path.read_text())["test"]} == {"a.jpg", "b.jpg"}
+    assert {r["file"] for r in json.loads(written.read_text())["test"]} == {"a.jpg", "c.jpg"}
+    other = tmp_path / "chosen.json"
+    assert pe.save_split(_split_doc(["c.jpg"]), path, force_new=True, out=other) == other
+
+
+def test_test_split_sha256s_lists_every_test_image():
+    hashes = pe.test_split_sha256s()
+    data = json.loads(pe.SPLIT_PATH.read_text())
+    assert hashes == frozenset(r["sha256"] for r in data["test"])
+    assert len(hashes) == 176
+
+
+def test_assert_disjoint_from_test_catches_copies_of_test_images(tmp_path):
+    # PS-LPCD's images/test_150, test_500 and test_650 folders are
+    # byte-identical copies of the real PR-LPCD photos: a training set built
+    # from PS-LPCD must be checked file by file against the test split.
+    leaked = tmp_path / "ps" / "test_650" / "lp_0001.jpg"
+    leaked.parent.mkdir(parents=True)
+    leaked.write_bytes(b"a real test photo")
+    fine = tmp_path / "ps" / "train" / "lp_synth_1.jpg"
+    fine.parent.mkdir(parents=True)
+    fine.write_bytes(b"a synthetic plate")
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps(_split_doc(
+        ["lp_0001.jpg"], sha=hashlib.sha256(b"a real test photo").hexdigest())))
+
+    assert pe.assert_disjoint_from_test([fine], split_path=split) == 1
+    with pytest.raises(pe.SplitLeakError, match="lp_0001.jpg"):
+        pe.assert_disjoint_from_test([fine, leaked], split_path=split)
+    with pytest.raises(pe.SplitLeakError):               # directories are walked
+        pe.assert_disjoint_from_test([tmp_path / "ps"], split_path=split)
+
+
 # --------------------------------------------------------------------------- #
 # Metrics and the threshold rule
 # --------------------------------------------------------------------------- #
@@ -364,12 +463,42 @@ def test_threshold_rule_best_precision_tie_takes_the_lowest_threshold():
 def test_threshold_rule_ignores_thresholds_with_no_reads():
     rows = _scored([(0.55, True), (0.55, False)])
     choice = pe.select_threshold(pe.status_table(rows))
-    assert (choice.threshold, choice.provisional, choice.read_precision) == (0.5, True, 0.5)
+    assert (choice.threshold, choice.provisional, choice.read_precision) == (0.3, True, 0.5)
 
 
 def test_threshold_rule_without_any_reading_takes_the_highest_threshold():
     choice = pe.select_threshold(pe.status_table(_scored([(None, None)] * 3)))
-    assert (choice.threshold, choice.provisional, choice.read_precision) == (0.9, True, None)
+    assert (choice.threshold, choice.provisional, choice.read_precision) == (0.99, True, None)
+
+
+def test_threshold_candidates_span_the_admin_range():
+    # Ruling R18: the rule runs over the whole range an admin can set.
+    from mlcore.config import PLATE_CONFIDENCE_MAX, PLATE_CONFIDENCE_MIN
+    assert pe.THRESHOLDS[0] == PLATE_CONFIDENCE_MIN and pe.THRESHOLDS[-1] == PLATE_CONFIDENCE_MAX
+    assert {0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.97, 0.99} <= set(pe.THRESHOLDS)
+    assert list(pe.THRESHOLDS) == sorted(set(pe.THRESHOLDS))
+
+
+def test_threshold_rule_reaches_into_the_top_of_the_range():
+    rows = _scored([(0.995, True)] * 9 + [(0.995, False)] + [(0.98, False)] * 2
+                   + [(0.85, True)] * 3 + [(0.85, False)] * 3)
+    # precision: 0.99 -> 9/10, 0.97 -> 9/12, 0.9 -> 9/12, 0.8 -> 12/18
+    choice = pe.select_threshold(pe.status_table(rows))
+    assert (choice.threshold, choice.provisional) == (0.99, False)
+    assert choice.read_precision == pytest.approx(0.9)
+
+
+def test_summary_keys_keep_two_decimals():
+    keys = list(pe.summarise(_scored([(0.96, True), (0.5, False)]))["by_threshold"])
+    assert keys == [f"{t:.2f}" for t in pe.THRESHOLDS] and "0.95" in keys and "0.97" in keys
+
+
+def test_each_run_writes_its_own_report(tmp_path):
+    import datetime as dt
+    first = pe.default_report_path(tmp_path, dt.datetime(2026, 12, 1, 8, 15, 3))
+    second = pe.default_report_path(tmp_path, dt.datetime(2026, 12, 1, 9, 2, 44))
+    assert first == tmp_path / "eval_2026-12-01T081503.json"
+    assert first != second
 
 
 # --------------------------------------------------------------------------- #

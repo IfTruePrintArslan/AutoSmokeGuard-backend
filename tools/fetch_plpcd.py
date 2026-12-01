@@ -19,7 +19,11 @@ Output (``ml_assets/datasets/plpcd/`` by default, git- and docker-ignored)::
 
 ``shipped_split.json`` records the dataset's own train/val folders only for
 reference: that split leaks plates across it, so the evaluation re-splits by
-plate (``mlcore/training/plpcd_split.json``).  Re-running is cheap: members
+plate (``mlcore/training/plpcd_split.json``).  PS-LPCD (the synthetic half,
+not fetched here) also ships ``images/test_150``, ``test_500`` and
+``test_650``: byte-identical copies of these real photos.  Anything trained
+on PS-LPCD must exclude them -- see
+``mlcore.training.plates_eval.assert_disjoint_from_test``.  Re-running is cheap: members
 already on disk with the right CRC are not fetched again.
 
 Licence: the Zenodo record says CC BY 4.0 but the dataset's README says
@@ -85,6 +89,8 @@ TAIL_BYTES = 128 * 1024
 MAX_CENTRAL_DIRECTORY = 64 * 1024 * 1024
 #: Wanted members closer together than this are fetched in one range request.
 DEFAULT_MAX_GAP = 1024 * 1024
+#: ...but one range request never spans more than this (held in memory).
+MAX_SPAN_BYTES = 64 * 1024 * 1024
 #: Bytes read past a member's central-directory sizes, for a local header whose
 #: extra field is longer than the central directory's copy.
 _SLACK = 1024
@@ -230,12 +236,15 @@ def _zip64_extra(extra: bytes, size: int, csize: int, offset: int) -> tuple[int,
         body = extra[pos + 4:pos + 4 + length]
         if tag == 0x0001:
             fields = iter(struct.unpack(f"<{len(body) // 8}Q", body[:len(body) // 8 * 8]))
-            if size == 0xFFFFFFFF:
-                size = next(fields)
-            if csize == 0xFFFFFFFF:
-                csize = next(fields)
-            if offset == 0xFFFFFFFF:
-                offset = next(fields)
+            try:
+                if size == 0xFFFFFFFF:
+                    size = next(fields)
+                if csize == 0xFFFFFFFF:
+                    csize = next(fields)
+                if offset == 0xFFFFFFFF:
+                    offset = next(fields)
+            except StopIteration:
+                raise FetchError("zip64 extra field is shorter than its member needs") from None
             break
         pos += 4 + length
     return size, csize, offset
@@ -293,14 +302,21 @@ def _member_payload(blob: bytes, entry: ZipEntry, blob_start: int,
     return data
 
 
-def _spans(entries: list[ZipEntry], max_gap: int) -> Iterator[list[ZipEntry]]:
-    """Group members (by archive offset) whose byte ranges are close together."""
+def _spans(entries: list[ZipEntry], max_gap: int,
+           max_span: int = MAX_SPAN_BYTES) -> Iterator[list[ZipEntry]]:
+    """Group members (by archive offset) whose byte ranges are close together.
+
+    A group never spans more than *max_span* bytes unless it is a single
+    member (members are capped at ``MAX_MEMBER_BYTES`` anyway).
+    """
     group: list[ZipEntry] = []
     end = -1
     for entry in sorted(entries, key=lambda e: e.header_offset):
-        if group and entry.header_offset - end > max_gap:
+        if group and (entry.header_offset - end > max_gap
+                      or max(end, _member_end(entry)) - group[0].header_offset > max_span):
             yield group
             group = []
+            end = -1
         group.append(entry)
         end = max(end, _member_end(entry))
     if group:
@@ -313,9 +329,10 @@ def _member_end(entry: ZipEntry) -> int:
 
 
 def fetch_members(source: ByteSource, entries: list[ZipEntry], *,
-                  max_gap: int = DEFAULT_MAX_GAP) -> Iterator[tuple[ZipEntry, bytes]]:
+                  max_gap: int = DEFAULT_MAX_GAP, max_span: int = MAX_SPAN_BYTES
+                  ) -> Iterator[tuple[ZipEntry, bytes]]:
     """``(entry, content)`` for every entry, reading close members in one request."""
-    for group in _spans(entries, max_gap):
+    for group in _spans(entries, max_gap, max_span):
         start = group[0].header_offset
         end = min(source.size, max(_member_end(e) for e in group))
         blob = source.read(start, end - start)
@@ -355,7 +372,7 @@ def _select(entries: Iterable[ZipEntry], pattern: re.Pattern[str]
 
 
 def fetch_dataset(out_dir: Path, source: ByteSource, pattern: re.Pattern[str], *,
-                  max_gap: int = DEFAULT_MAX_GAP,
+                  max_gap: int = DEFAULT_MAX_GAP, max_span: int = MAX_SPAN_BYTES,
                   log: Callable[[str], None] = lambda _msg: None) -> dict[str, int]:
     """Fetch every member matching *pattern* to ``out_dir/{images,labels}/``."""
     out_dir = Path(out_dir)
@@ -373,7 +390,7 @@ def fetch_dataset(out_dir: Path, source: ByteSource, pattern: re.Pattern[str], *
     log(f"{len(targets)} members, {len(missing)} to fetch "
         f"({sum(e.compressed_size for e in missing) / 1e6:.1f} MB compressed)")
     written = 0
-    for entry, data in fetch_members(source, missing, max_gap=max_gap):
+    for entry, data in fetch_members(source, missing, max_gap=max_gap, max_span=max_span):
         _write_atomic(by_entry[id(entry)], data)
         written += 1
     splits = {stem: split for _, kind, stem, split in chosen if kind == "images"}
@@ -384,19 +401,21 @@ def fetch_dataset(out_dir: Path, source: ByteSource, pattern: re.Pattern[str], *
 
 
 def fetch_plpcd(out_dir: Path, source: ByteSource | None = None, *,
-                max_gap: int = DEFAULT_MAX_GAP,
+                max_gap: int = DEFAULT_MAX_GAP, max_span: int = MAX_SPAN_BYTES,
                 log: Callable[[str], None] = lambda _msg: None) -> dict[str, int]:
     """Fetch PR-LPCD's real plate crops and labels into *out_dir*."""
     source = source if source is not None else HttpRangeSource(PLPCD_URL)
-    return fetch_dataset(out_dir, source, PLPCD_MEMBER, max_gap=max_gap, log=log)
+    return fetch_dataset(out_dir, source, PLPCD_MEMBER, max_gap=max_gap, max_span=max_span,
+                         log=log)
 
 
 def fetch_detection_set(out_dir: Path, source: ByteSource | None = None, *,
-                        max_gap: int = DEFAULT_MAX_GAP,
+                        max_gap: int = DEFAULT_MAX_GAP, max_span: int = MAX_SPAN_BYTES,
                         log: Callable[[str], None] = lambda _msg: None) -> dict[str, int]:
     """Fetch the Kaggle CC0 Pakistani car-plate detection set into *out_dir*."""
     source = source if source is not None else HttpRangeSource(DETECTION_SET_URL)
-    return fetch_dataset(out_dir, source, DETECTION_MEMBER, max_gap=max_gap, log=log)
+    return fetch_dataset(out_dir, source, DETECTION_MEMBER, max_gap=max_gap, max_span=max_span,
+                         log=log)
 
 
 def _default_datasets_dir() -> Path:

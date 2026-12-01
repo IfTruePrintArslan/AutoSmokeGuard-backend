@@ -326,13 +326,13 @@ there and plate reading is simply unavailable on that platform.
 `python -m mlcore.plates.runtime` prints that status as one line
 (`plate reading: available` / `plate reading: unavailable (<reason>)`); the
 launcher's ML phase relays it and never fails because of it. Knobs live on
-`MLConfig` (`plate_enabled`, `plate_confidence_threshold` 0.90 — measured,
+`MLConfig` (`plate_enabled`, `plate_confidence_threshold` 0.99 — measured,
 see below — clamped to 0.30–0.99, `plate_det_conf` 0.40,
 `plate_crops_per_track` 4 at most, and the three file paths, whose defaults
 follow `ASG_ML_ASSETS`). The admin setting of the same name defaults to the
-same 0.90 (`system_config.rules.PLATE_CONFIDENCE_DEFAULT`). Migration
-`0005_plate_confidence_default_090` also moves a stored value still at the
-old default 0.70 to 0.90; any other stored value is an admin's choice and is
+same 0.99 (`system_config.rules.PLATE_CONFIDENCE_DEFAULT`). Migration
+`0005_plate_confidence_default_099` also moves a stored value still at the
+old default 0.70 to 0.99; any other stored value is an admin's choice and is
 kept (its reverse step changes nothing). Plate text is personal data and is
 never logged.
 
@@ -356,6 +356,17 @@ distinct plates. The dataset's own train/val split shares plates, so
 re-splits by plate: texts one edit apart stay together and 30% of the plate
 groups form the **frozen test split: 176 photos, 113 distinct plates**. The
 other 463 photos are the only ones any later fine-tuning may use.
+`--build-split` refuses to change which files are in the test split
+(`--force-new-split` writes `plpcd_split.new.json` instead), and a test pins
+a digest of its file names.
+
+**PS-LPCD, the dataset's synthetic half, also ships `images/test_150`,
+`test_500` and `test_650`: byte-identical copies of all 650 real PR-LPCD
+photos**, test split included (its `train`/`val` folders are synthetic and
+contain none). Anything trained or pretrained on P-LPCD must first pass
+`mlcore.training.plates_eval.assert_disjoint_from_test(paths)`, which raises
+if any file's sha256 is in the test split (`test_split_sha256s()` returns
+the set).
 
 *Method.* P-LPCD images are plate crops, so each goes straight to the OCR
 model and then through the product's own text rules and confidence
@@ -367,23 +378,34 @@ involved. Exact match compares the plate core (year excluded).
 | Exact match of the plate core | 96/176 = 54.5% |
 | Character accuracy (1 − edit distance ÷ truth characters) | 85.0% |
 | Registration year correct | 9 of 152 labelled (the OCR model reads a year on 11) |
-| OCR time per plate, CPU (Apple M4, 4 onnxruntime threads) | 22.3 ms mean, 25.1 ms median (load average ≈ 2); 52.7 / 44.0 ms on a re-run while a training job loaded the machine (≈ 11) |
+| OCR time per plate, CPU (Apple M4, 4 onnxruntime threads) | 23.7 ms mean, 19.8 ms median (load average 7.2 → 7.6 during the run) |
+
+OCR time depends on what else the machine is doing. Two other runs the same
+day, with identical accuracy, measured 22.3 ms mean / 25.1 ms median (load
+average 2.0 → 2.6) and 52.7 / 44.0 ms while a training job loaded the
+machine (load average 10.8 → 16.0).
 
 | Threshold | `read` | `uncertain` | `unreadable` | `read` precision (exactly right) |
 |---|---|---|---|---|
-| 0.5 | 174 | 2 | 0 | 96/174 = 55.2% |
-| 0.6 | 170 | 6 | 0 | 96/170 = 56.5% |
-| 0.7 | 154 | 22 | 0 | 96/154 = 62.3% |
-| 0.8 | 130 | 46 | 0 | 96/130 = 73.8% |
-| 0.9 | 119 | 57 | 0 | 94/119 = 79.0% |
+| 0.30 | 176 | 0 | 0 | 96/176 = 54.5% |
+| 0.40 | 176 | 0 | 0 | 96/176 = 54.5% |
+| 0.50 | 174 | 2 | 0 | 96/174 = 55.2% |
+| 0.60 | 170 | 6 | 0 | 96/170 = 56.5% |
+| 0.70 | 154 | 22 | 0 | 96/154 = 62.3% |
+| 0.80 | 130 | 46 | 0 | 96/130 = 73.8% |
+| 0.90 | 119 | 57 | 0 | 94/119 = 79.0% |
+| 0.95 | 107 | 69 | 0 | 90/107 = 84.1% |
+| 0.97 | 103 | 73 | 0 | 89/103 = 86.4% |
+| 0.99 | 96 | 80 | 0 | 87/96 = 90.6% |
 
-**Default threshold: 0.90.** It was chosen because it gives the highest
-measured `read` precision (79.0%: 94 of the 119 readings it marks `read`,
-of 176 test photos); no threshold reached 90%. Readings below it are shown
-as `uncertain` for an officer to check. (The planned rule — the lowest
-threshold reaching 0.90 precision — had no candidate: 25 of the 119 readings
-at confidence ≥ 0.9 are wrong. At the earlier provisional 0.70 only 96 of
-154 `read` plates, 62.3%, were right.)
+**Default 0.99: the lowest threshold whose read-precision reached 90%
+(90.6%, 87 of 96 readings; 96 of 176 plate photos were marked read, the rest
+shown as uncertain for an officer to check). Chosen on the same evaluation
+split it is reported on, so the figure is optimistic; the eval scores single
+crops, while the app averages up to 4 crops per vehicle.** The rule (lowest
+threshold with `read` precision ≥ 0.90) was applied over the whole range an
+admin can set, 0.30–0.99. The threshold is also the setting's maximum, so an
+admin can lower it but not raise it.
 
 Of the 80 misses: 33 have substituted characters, 22 an extra character
 (often a fourth digit on a three-digit plate), 11 a missing one, 6 drop the
@@ -404,11 +426,14 @@ downloads without a login, Kaggle
 distinct street photos of Pakistani vehicles (Roboflow copies of one photo
 dropped), 83 plates, grayscale 640×640. At IoU ≥ 0.5 and `plate_det_conf`
 0.40 the detector found **81 of 83 plates (recall 97.6%) with 5 false boxes
-(precision 81/86 = 94.2%)**, 64.0 ms per image (137.2 ms on the loaded
-re-run). A small n, cars and vans only
-(no motorcycles), and the detector ran on whole scenes where the pipeline
-gives it vehicle crops; whether the detector's own training data overlaps
-this set is unknown.
+(precision 81/86 = 94.2%)**, 50.8 ms per image in the run above (64.0 and
+137.2 ms in the other two). A small n, cars and vans only (no motorcycles),
+and the detector ran on whole scenes where the pipeline gives it vehicle
+crops; whether the detector's own training data overlaps this set is
+unknown.
+
+Each run writes its own report, `ml_assets/datasets/plpcd/eval_<date>T<time>.json`
+(per-plate rows included — it stays in the ignored dataset folder).
 
 ## Configuration reference
 

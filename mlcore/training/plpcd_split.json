@@ -2,7 +2,7 @@
  "dataset": "P-LPCD, PR-LPCD real plate crops (Zenodo doi:10.5281/zenodo.17182320). Images are not in this repository: python tools/fetch_plpcd.py",
  "licence": "CC BY 4.0 on Zenodo, CC BY-NC 4.0 in the dataset README: evaluation and training only; never commit the images",
  "text_rule": "rows read left to right along the plate's tilt; year = the 2 digits after the letter group on row 1 or the small digits beside it; core = letter group + series letter (if any, wherever printed) + main digits; PUNJAB boxes ignored; labels that fit no Pakistani plate are excluded",
- "split_rule": "plate-disjoint: texts grouped (one edit apart = same group), groups shuffled with seed 20261201, 30% of groups to test; the dataset's own train/val split leaks plates and is ignored. Never train or tune on test.",
+ "split_rule": "plate-disjoint: texts grouped (one edit apart = same group), groups shuffled with seed 20261201, 30% of groups to test; the dataset's own train/val split leaks plates and is ignored. Never train or tune on test. PS-LPCD's images/test_150, test_500 and test_650 are byte-identical copies of these real photos: check any P-LPCD training set with plates_eval.assert_disjoint_from_test.",
  "seed": 20261201,
  "test_fraction": 0.3,
  "counts": {"files": 650, "excluded": 11, "usable": 639, "plates": 378, "plate_groups": 363, "test_images": 176, "test_plates": 113, "test_groups": 109, "trainable_images": 463, "trainable_plates": 265},

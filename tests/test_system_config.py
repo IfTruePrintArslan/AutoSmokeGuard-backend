@@ -17,6 +17,8 @@ from django.conf import settings as django_settings
 
 from system_config.models import SystemSetting
 
+from .utils import migrate_to_latest
+
 SETTINGS_URL = '/api/settings'
 
 #: Every top-level key the contract's ``SettingsObj`` promises.
@@ -609,14 +611,13 @@ def _migrate_to(target):
 @pytest.mark.django_db(transaction=True)
 class TestPlateThresholdDefaultMigration:
     """0005 moves a row still on the old default 0.70 (never changed by an
-    admin) to the measured 0.90; any other value is the admin's and stays.
+    admin) to the measured 0.99; any other value is the admin's and stays.
     The reverse step is a no-op."""
 
     BEFORE = ('sysconfig', '0004_plate_settings')
-    AFTER = ('sysconfig', '0005_plate_confidence_default_090')
+    AFTER = ('sysconfig', '0005_plate_confidence_default_099')
 
     def teardown_method(self):
-        from .test_severity_score import migrate_to_latest
         migrate_to_latest()
 
     @staticmethod
@@ -630,7 +631,7 @@ class TestPlateThresholdDefaultMigration:
             pk=1).plate_confidence_threshold
 
     @pytest.mark.parametrize('stored, expected', [
-        (0.70, 0.90),     # the old default: never changed by an admin
+        (0.70, 0.99),     # the old default: never changed by an admin
         (0.55, 0.55),     # an admin's value is left alone
         (0.71, 0.71),
         (0.90, 0.90),
@@ -641,5 +642,5 @@ class TestPlateThresholdDefaultMigration:
 
     def test_reverse_leaves_stored_values_alone(self):
         self._store(_migrate_to(self.BEFORE), 0.70)
-        assert self._stored(_migrate_to(self.AFTER)) == pytest.approx(0.90)
-        assert self._stored(_migrate_to(self.BEFORE)) == pytest.approx(0.90)
+        assert self._stored(_migrate_to(self.AFTER)) == pytest.approx(0.99)
+        assert self._stored(_migrate_to(self.BEFORE)) == pytest.approx(0.99)

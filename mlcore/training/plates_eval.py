@@ -25,7 +25,17 @@ Split
     texts one edit apart are grouped too (a mislabelled character must not
     leak a plate across the split), and ~30% of the groups go to ``test``.
     The dataset's own train/val split leaks plates and is ignored.  The test
-    split is frozen: never train or tune on it.
+    split is frozen: never train or tune on it.  ``--build-split`` refuses to
+    change which files are in it (``--force-new-split`` writes a different
+    file instead), and a test pins a digest of its file names.
+
+    **PS-LPCD's ``images/test_150``, ``test_500`` and ``test_650`` folders are
+    byte-identical copies of the PR-LPCD photos** (all 650; checked by CRC32
+    and size in the archive's central directory).  PS-LPCD's ``train`` and
+    ``val`` folders are synthetic and contain none.  Any training or
+    pretraining set built from P-LPCD must pass
+    :func:`assert_disjoint_from_test` (sha256 against the test split), or the
+    test numbers below stop meaning anything.
 
 Evaluation
     The OCR model reads whole plate crops and P-LPCD images *are* plate
@@ -35,10 +45,13 @@ Evaluation
     :class:`~mlcore.plates.reader.PlateReader` treats a detected plate.
     Reported: exact-match rate and character accuracy of the plate core, year
     accuracy, the read/uncertain/unreadable split and the precision of
-    ``read`` at thresholds 0.5-0.9, and mean OCR time per plate on the CPU.
-    The default threshold is the lowest of those whose ``read`` precision is
-    at least 0.90; if none is, the one with the highest measured ``read``
-    precision, marked provisional (the 0.90 target was not met).
+    ``read`` at :data:`THRESHOLDS` (0.30-0.99, the range an admin can set),
+    and mean OCR time per plate on the CPU.  The default threshold is the
+    lowest of those whose ``read`` precision is at least 0.90; if none is,
+    the one with the highest measured ``read`` precision, marked provisional.
+    The threshold is chosen on the same split it is reported on, so its
+    precision is an optimistic figure; and each crop is scored alone, while
+    the app averages up to 4 crops per vehicle.
 
     When ``ml_assets/datasets/pk_plate_det/`` is present (``python
     tools/fetch_plpcd.py --detection-set``: 100 CC0 street photos of
@@ -53,6 +66,7 @@ Run::
 
     python -m mlcore.training.plates_eval --split test
     python -m mlcore.training.plates_eval --build-split    # re-derive plpcd_split.json
+    # (refuses to change the test files; --force-new-split writes plpcd_split.new.json)
 """
 
 from __future__ import annotations
@@ -103,7 +117,9 @@ _ROW1 = re.compile(r"([A-Z]{2,4})(\d*)([A-Z]?)", re.ASCII)
 _ROW2 = re.compile(r"(\d{1,4})([A-Z]?)", re.ASCII)
 _ONE_ROW = re.compile(r"([A-Z]{2,4})(\d{1,4})([A-Z]?)", re.ASCII)
 
-THRESHOLDS: tuple[float, ...] = (0.5, 0.6, 0.7, 0.8, 0.9)
+#: Candidate thresholds: the admin range (``PLATE_CONFIDENCE_MIN``..``_MAX``,
+#: 0.30-0.99) in 0.1 steps, plus the top of it where precision climbs.
+THRESHOLDS: tuple[float, ...] = (0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 0.95, 0.97, 0.99)
 MIN_READ_PRECISION = 0.90
 TEST_FRACTION = 0.30
 SPLIT_SEED = 20261201
@@ -119,6 +135,14 @@ class EvaluationError(RuntimeError):
 
 class IrregularLabel(ValueError):
     """A label whose characters do not form a Pakistani plate."""
+
+
+class SplitLeakError(ValueError):
+    """A file meant for training is one of the frozen test-split images."""
+
+
+class SplitChangeError(RuntimeError):
+    """A rebuilt split would change which files are in the frozen test split."""
 
 
 # --------------------------------------------------------------------------- #
@@ -352,7 +376,9 @@ def build_split(data_dir: Path = PLPCD_DIR) -> dict[str, Any]:
         "split_rule": (f"plate-disjoint: texts grouped (one edit apart = same group), groups "
                        f"shuffled with seed {SPLIT_SEED}, {TEST_FRACTION:.0%} of groups to test; "
                        "the dataset's own train/val split leaks plates and is ignored. Never "
-                       "train or tune on test."),
+                       "train or tune on test. PS-LPCD's images/test_150, test_500 and test_650 "
+                       "are byte-identical copies of these real photos: check any P-LPCD "
+                       "training set with plates_eval.assert_disjoint_from_test."),
         "seed": SPLIT_SEED,
         "test_fraction": TEST_FRACTION,
         "counts": {
@@ -507,7 +533,7 @@ def summarise(rows: Sequence[ScoredRead]) -> dict[str, Any]:
             "read": sum(1 for r in with_year if r.year),
             "correct": sum(1 for r in with_year if r.year == r.truth_year),
         },
-        "by_threshold": {f"{t:.1f}": v for t, v in table.items()},
+        "by_threshold": {f"{t:.2f}": v for t, v in table.items()},
         "threshold": asdict(choice),
     }
 
@@ -655,6 +681,64 @@ def load_split(path: Path = SPLIT_PATH) -> dict[str, Any]:
         return json.load(handle)
 
 
+def save_split(data: Mapping[str, Any], split_path: Path = SPLIT_PATH, *,
+               force_new: bool = False, out: Path | None = None) -> Path:
+    """Write a (re)built split; returns the path written.
+
+    The test split is frozen: if *split_path* exists and *data* would change
+    which files are in ``test``, this raises :class:`SplitChangeError` --
+    unless *force_new*, which writes to *out* or, by default, to
+    ``<split_path stem>.new.json`` beside it, leaving the frozen split alone.
+    Same membership (e.g. a reworded rule) rewrites *split_path* (or *out*).
+    """
+    split_path = Path(split_path)
+    new_test = {r["file"] for r in data["test"]}
+    target = Path(out) if out is not None else split_path
+    if split_path.is_file():
+        old_test = {r["file"] for r in load_split(split_path)["test"]}
+        if old_test != new_test:
+            if not force_new:
+                raise SplitChangeError(
+                    f"{split_path.name}: the rebuilt split would move "
+                    f"{len(old_test ^ new_test)} file(s) in or out of the frozen test split; "
+                    "every reported number was measured on it. Pass --force-new-split to "
+                    "write a new split file instead.")
+            if out is None:
+                target = split_path.with_name(f"{split_path.stem}.new.json")
+    target.write_text(dump_split(data), encoding="utf-8")
+    return target
+
+
+def test_split_sha256s(split_path: Path = SPLIT_PATH) -> frozenset[str]:
+    """sha256 of every image in the frozen test split."""
+    return frozenset(r["sha256"] for r in load_split(split_path)["test"])
+
+
+def assert_disjoint_from_test(paths: Iterable[Path | str], *,
+                              split_path: Path = SPLIT_PATH) -> int:
+    """Refuse a training set that contains a test-split image; returns files checked.
+
+    Directories are walked recursively.  Compares file contents (sha256), so
+    renamed or moved copies -- such as PS-LPCD's ``images/test_*`` folders,
+    which hold every PR-LPCD photo -- are caught too.
+    """
+    frozen = test_split_sha256s(split_path)
+    checked = 0
+    leaks: list[str] = []
+    for raw in paths:
+        root = Path(raw)
+        files = sorted(p for p in root.rglob("*") if p.is_file()) if root.is_dir() else [root]
+        for path in files:
+            checked += 1
+            if _sha256(path) in frozen:
+                leaks.append(str(path))
+    if leaks:
+        raise SplitLeakError(
+            f"{len(leaks)} file(s) are images of the frozen P-LPCD test split and must not be "
+            f"used for training, e.g. {leaks[0]}")
+    return checked
+
+
 def evaluate_ocr(records: Sequence[Mapping[str, Any]], data_dir: Path, ocr
                  ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Score every record's image; ``(summary, per-plate rows)``."""
@@ -721,6 +805,12 @@ def _environment() -> dict[str, Any]:
     }
 
 
+def default_report_path(data_dir: Path, now: _dt.datetime | None = None) -> Path:
+    """``<data_dir>/eval_<YYYY-MM-DD>T<HHMMSS>.json``: each run keeps its own report."""
+    now = now or _dt.datetime.now()
+    return Path(data_dir) / f"eval_{now:%Y-%m-%dT%H%M%S}.json"
+
+
 def _fmt(value: float | None, pct: bool = False) -> str:
     if value is None:
         return "n/a"
@@ -759,7 +849,7 @@ def run(split_name: str, *, data_dir: Path = PLPCD_DIR, split_path: Path = SPLIT
     environment["load_average_after"] = _environment()["load_average"]
     report["environment"] = environment
     report["plates"] = rows
-    out = out or (Path(data_dir) / f"eval_{report['date']}.json")
+    out = out or default_report_path(data_dir)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     report["written_to"] = str(out)
@@ -805,7 +895,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--split", choices=("test", "trainable"), default="test")
     parser.add_argument("--build-split", action="store_true",
-                        help="rebuild texts from the labels and rewrite plpcd_split.json")
+                        help="rebuild texts from the labels and rewrite plpcd_split.json "
+                             "(refused if the test files would change)")
+    parser.add_argument("--force-new-split", action="store_true",
+                        help="with --build-split: allow a different test split, written to "
+                             "--split-out or plpcd_split.new.json (never over the frozen one)")
+    parser.add_argument("--split-out", type=Path, default=None,
+                        help="with --build-split: where to write the rebuilt split")
     parser.add_argument("--data-dir", type=Path, default=PLPCD_DIR)
     parser.add_argument("--split-file", type=Path, default=SPLIT_PATH)
     parser.add_argument("--detection-dir", type=Path, default=DETECTION_DIR)
@@ -814,9 +910,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.build_split:
             data = build_split(args.data_dir)
-            args.split_file.write_text(dump_split(data), encoding="utf-8")
+            written = save_split(data, args.split_file, force_new=args.force_new_split,
+                                 out=args.split_out)
             counts = data["counts"]
-            print(f"{args.split_file}: {counts['usable']} usable of {counts['files']} files "
+            print(f"{written}: {counts['usable']} usable of {counts['files']} files "
                   f"({counts['excluded']} excluded), {counts['plates']} plates in "
                   f"{counts['plate_groups']} groups; test {counts['test_images']} images / "
                   f"{counts['test_plates']} plates, trainable {counts['trainable_images']} / "
@@ -824,7 +921,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         print_report(run(args.split, data_dir=args.data_dir, split_path=args.split_file,
                          det_dir=args.detection_dir, out=args.out))
-    except EvaluationError as exc:
+    except (EvaluationError, SplitChangeError) as exc:
         print(f"plates_eval: {exc}", file=sys.stderr)
         return 1
     return 0

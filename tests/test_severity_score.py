@@ -20,6 +20,8 @@ from mlcore import intensity as I
 from mlcore import pipeline as P
 from mlcore.config import MLConfig
 
+from .utils import migrate_to_latest
+
 REF_SHAPE = (480, 854, 3)
 
 
@@ -257,17 +259,6 @@ def _migrate(target):
     executor.migrate([target])
     executor.loader.build_graph()
     return executor.loader.project_state([target]).apps
-
-
-def migrate_to_latest():
-    """Every app forward to its latest migration (leaves of the graph), so a
-    test that rolled migrations back never leaves later tests with pending
-    ones -- whatever the test order, and without naming the newest file."""
-    from django.db import connection
-    from django.db.migrations.executor import MigrationExecutor
-
-    executor = MigrationExecutor(connection)
-    executor.migrate(executor.loader.graph.leaf_nodes())
 
 
 @pytest.mark.django_db(transaction=True)
