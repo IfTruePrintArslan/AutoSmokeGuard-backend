@@ -1,14 +1,12 @@
 # Number-Plate Reading (Part 1) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** For every vehicle AutoSmokeGuard flags with smoke, find and read its number plate, store it once per physical vehicle, show it (with plate image, confidence and status) in the API, results screen and PDF, let an officer correct it, and let admins search plates across all users.
 
 **Architecture:** A new `mlcore/plates/` package runs two committed MIT ONNX models (open-image-models YOLOv9 plate detector, fast-plate-ocr `cct-s-v2-global`) through thin onnxruntime wrappers. The pipeline keeps a few raw crops per tracked vehicle, reads plates after the persistence decision only for vehicles that end up with smoke, and emits `identified_vehicles` + `plate_run` in its result. The worker persists a new `IdentifiedVehicle` model; API, PDF and SPA read from it.
 
 **Tech Stack:** Python 3.12–3.14, Django 6 / DRF, onnxruntime 1.32, numpy, opencv-python 5.0 (existing), ReportLab, React 19 / RTK / Vitest, PostgreSQL 16.
 
-**Spec:** `/private/tmp/claude-501/-Users-arslan-Desktop-FYP/d25eee65-12ea-45b1-8201-0c7740d61a02/scratchpad/specs/2026-12-01-plate-reading-design.md` (committed with PR 1 as `backend/docs/superpowers/specs/2026-12-01-plate-reading-design.md`; this plan as `backend/docs/superpowers/plans/2026-12-01-plate-reading.md`).
+**Spec:** `docs/superpowers/specs/2026-12-01-plate-reading-design.md` (committed with PR 1, together with this plan, `docs/superpowers/plans/2026-12-01-plate-reading.md`).
 
 ## Global Constraints
 
@@ -20,7 +18,7 @@
 - `plate_text` = normalised core (A–Z, 0–9, no separators, no 2-digit registration year), 2–10 chars. Year in `plate_year`. Display form hyphenated (`LEA-1234`).
 - Plate text is never written to logs.
 - Default `plate_confidence_threshold` 0.70 (provisional until Task 7 measures it), bounds 0.30–0.99; `plate_reading_enabled` default `True`.
-- Git: one branch per PR, merge commit, CI green before merge, no AI attribution in commits/PRs. Coding agents never commit; Nova does git. Never `git stash`.
+- Git: one branch per PR, merge commit, CI green before merge.
 - Tests run on PostgreSQL: `DATABASE_URL=postgresql://asg:asg-local-dev@127.0.0.1:5432/autosmokeguard ASG_TEST_DB_NAME=test_asg_<task>`.
 - P-LPCD images are never committed (licence conflict CC BY vs CC BY-NC); only file lists/hashes.
 
@@ -86,7 +84,7 @@ Branch from backend `origin/main` **after** the `--skip-ml` fix PR (branch `fix/
 - Both wrappers create one `onnxruntime.InferenceSession` (CPUExecutionProvider, `intra_op_num_threads` from existing torch thread setting if any) lazily and are safe to call from the worker threads (guarded by the existing `_INFERENCE_LOCK` at call sites in Task 3).
 
 - [ ] **Step 1:** Download the three model files from the fast-plate-ocr `arg-plates` release and open-image-models `assets` release with `curl -L` (python urllib fails SSL here), record sha256 in `SOURCE.md` and `config.py`.
-- [ ] **Step 2:** In a throwaway venv in the scratchpad (not the project venv), `pip install "fast-plate-ocr[onnx]==1.1.0" "open-image-models==0.6.0"`; run `make_fixtures.py` to render 8 synthetic plates (`LEA-1234`, `ABC-123`, `AB-1234`, `LEM 16 A / 6660` 2-row, etc.) plus 2 fixture scenes (plate pasted on a vehicle-sized grey canvas); record the reference libraries' detector boxes and OCR outputs into `golden.json`.
+- [ ] **Step 2:** In a throwaway venv outside the project (not the project venv), `pip install "fast-plate-ocr[onnx]==1.1.0" "open-image-models==0.6.0"`; run `make_fixtures.py` to render 8 synthetic plates (`LEA-1234`, `ABC-123`, `AB-1234`, `LEM 16 A / 6660` 2-row, etc.) plus 2 fixture scenes (plate pasted on a vehicle-sized grey canvas); record the reference libraries' detector boxes and OCR outputs into `golden.json`.
 - [ ] **Step 3: Write failing tests** in `tests/test_plate_runtime.py`:
   - `test_status_reports_missing_runtime` (monkeypatch import of `onnxruntime` to fail) → `available is False`, reason `"onnxruntime is not installed"`.
   - `test_status_reports_missing_and_corrupt_model` (point `ASG_ML_ASSETS` at a tmp dir; then a copy with one byte changed) → exact reasons above.
@@ -128,7 +126,7 @@ Branch from backend `origin/main` **after** the `--skip-ml` fix PR (branch `fix/
 - [ ] **Step 3:** Implement `crops.py`, `reader.py`; wire the pipeline: keep `track_index` on each vehicle record; offer **raw (un-enhanced)** vehicle crops to the bank only for detections whose frame showed a smoke response; after the persistence gate run the plate stage (under `_INFERENCE_LOCK` semantics already used for warm-up/inference), honour the existing cancel checks, write plate images, build `identified_vehicles` and `plate_run`. Plate text never logged.
 - [ ] **Step 4:** Run → PASS; run `tests/test_smoke_persistence.py tests/test_analysis.py tests/test_robustness.py` → PASS unchanged.
 - [ ] **Step 5:** `selftest.py`: report a `plates` line — `skipped (runtime unavailable: <reason>)` or `ran` with per-status counts; never fail the self-test because synthetic samples have no legible plate. Run `python -m mlcore.selftest` → `SELFTEST PASSED`, NFR timings still within limits (record before/after timings in the PR body).
-- [ ] **Step 6:** Full suite → PASS. Nova: commit spec + plan under `docs/superpowers/`, push `feat/plate-reader-core`, open PR, wait for CI, merge.
+- [ ] **Step 6:** Full suite → PASS. Commit spec + plan under `docs/superpowers/`, push `feat/plate-reader-core`, open a PR, wait for CI, merge.
 
 ## PR 2 — backend `feat/plate-results-api` (Tasks 4–6)
 
@@ -190,7 +188,7 @@ Branch from backend `origin/main` **after** the `--skip-ml` fix PR (branch `fix/
 
 - [ ] **Step 1: Write failing tests:** `test_pdf_has_plate_column_and_identified_section` (extract text with the existing helper used in `test_reports.py`), `test_pdf_marks_officer_correction`, `test_pdf_pre_feature_analysis_renders` (Review Focus 1), `test_pdf_plate_off_explains`, `test_pdf_caps_identified_vehicles_at_50`.
 - [ ] **Step 2:** FAIL → **Step 3:** implement → **Step 4:** PASS. Full suite PASS.
-- [ ] **Step 5:** Nova: push `feat/plate-results-api`, PR, CI green, merge.
+- [ ] **Step 5:** Push `feat/plate-results-api`, open a PR, CI green, merge.
 
 ## PR 3 — backend `feat/plate-eval-and-demo` (Tasks 7–8)
 
@@ -214,7 +212,7 @@ Branch from backend `origin/main` **after** the `--skip-ml` fix PR (branch `fix/
 - Create: `backend/sample_media/sample_car_smoking_plate.<jpg|mp4>` (or under `sample_media_real/` if it is not suitable for the self-test), `backend/sample_media/SOURCES.md` entry (URL, author, licence, date fetched, what is real vs synthetic)
 - Modify: `backend/mlcore/selftest.py` (`check_sample` expects a `read` or `uncertain` plate for files named `*_plate*` when the plate runtime is available), `backend/tools/make_samples.py` only if the synthetic-smoke fallback is used
 
-- [ ] Steps: search Roboflow Universe, Kaggle, Wikimedia Commons, Pexels, Pixabay, Zenodo for a freely licensed photo/video of a vehicle emitting visible smoke with a legible plate (Pakistani preferred). Licence must allow repo redistribution. If none: real freely licensed Pakistani vehicle photo with a clear plate + synthetic exhaust smoke via `make_samples.py`'s method, labelled "real plate, synthetic smoke". Run the self-test → `SELFTEST PASSED` with the plate read. Nova: PR, CI, merge.
+- [ ] Steps: search Roboflow Universe, Kaggle, Wikimedia Commons, Pexels, Pixabay, Zenodo for a freely licensed photo/video of a vehicle emitting visible smoke with a legible plate (Pakistani preferred). Licence must allow repo redistribution. If none: real freely licensed Pakistani vehicle photo with a clear plate + synthetic exhaust smoke via `make_samples.py`'s method, labelled "real plate, synthetic smoke". Run the self-test → `SELFTEST PASSED` with the plate read. Open a PR, CI green, merge.
 
 ## PR 4 — frontend `feat/plate-results-ui` (Task 9)
 
@@ -229,16 +227,16 @@ Branch from backend `origin/main` **after** the `--skip-ml` fix PR (branch `fix/
 - Consumes Task 5 JSON exactly. Chip labels: `read` → "Read", `uncertain` → "Check", `unreadable` → "Unreadable", `not_found` → "No plate found", officer source → "Corrected". `uncertain` visually distinct (existing warning token), never the same style as `read`.
 - Inline edit (no modal): Edit → text input prefilled with display text → Save/Cancel; server 400 message shown under the input; empty Save reverts to auto (button label "Use automatic reading").
 
-- [ ] Failing tests first: renders list only for vehicles with smoke; old analysis (empty `identified_vehicles`, `plate_run.status == ""`) renders "—" and no list (Review Focus 1); `plate_run.status == "unavailable"` shows the reason note (Review Focus 2); edit → PATCH called with typed text → chip becomes "Corrected" → stale banner appears; 400 shows message; history search sends `plate` param; settings fields validate 0.30–0.99. → implement → `npm run lint && npm test && npm run build` PASS. Nova: PR, CI, merge.
+- [ ] Failing tests first: renders list only for vehicles with smoke; old analysis (empty `identified_vehicles`, `plate_run.status == ""`) renders "—" and no list (Review Focus 1); `plate_run.status == "unavailable"` shows the reason note (Review Focus 2); edit → PATCH called with typed text → chip becomes "Corrected" → stale banner appears; 400 shows message; history search sends `plate` param; settings fields validate 0.30–0.99. → implement → `npm run lint && npm test && npm run build` PASS. Open a PR, CI green, merge.
 
 ## PR 5 — umbrella `docs/plate-reading` (Task 10) and Phase 3 document (Task 11)
 
 ### Task 10: Umbrella docs
 
-**Files (branch from umbrella `origin/main`, in a worktree; never touch the owner's checked-out branch):** `API_CONTRACT.md` (vehicle example, `identified_vehicles`, `plate_run`, `report_stale`, PATCH endpoint, history `plate` param + admin scope, `owner`/`plates` fields), `USER_MANUAL.md` (plate list, statuses, correcting a plate, regenerating the report, admin plate search, limits: Punjab-only evaluation, Intel-Mac unavailability; remove the "License plate redaction — Not implemented" lines at ~l.103–104 and ~l.355), `README.md` (feature list), `docs/TRACEABILITY.md` (SRS/SDS plate recognition → built, with test names), `docs/REAL_DATA_EVALUATION.md` (Task 7 numbers verbatim).
-- [ ] Backend contract guard passes against the updated contract (run backend `tests/test_review_fixes.py` with `ASG_CONTRACT_PATH` pointing at the worktree's file). Nova: PR, merge.
+**Files (branch from umbrella `origin/main`):** `API_CONTRACT.md` (vehicle example, `identified_vehicles`, `plate_run`, `report_stale`, PATCH endpoint, history `plate` param + admin scope, `owner`/`plates` fields), `USER_MANUAL.md` (plate list, statuses, correcting a plate, regenerating the report, admin plate search, limits: Punjab-only evaluation, Intel-Mac unavailability; remove the "License plate redaction — Not implemented" lines at ~l.103–104 and ~l.355), `README.md` (feature list), `docs/TRACEABILITY.md` (SRS/SDS plate recognition → built, with test names), `docs/REAL_DATA_EVALUATION.md` (Task 7 numbers verbatim).
+- [ ] Backend contract guard passes against the updated contract (run backend `tests/test_review_fixes.py` with `ASG_CONTRACT_PATH` pointing at the updated file). Open a PR, merge.
 
 ### Task 11: Phase 3 document
 
-**Files:** scratchpad `phase3/build_odt.py`, then re-export to `/Users/arslan/Desktop/FYP/docs/FYP Phase 3 - AutoSmokeGuard.{odt,docx,pdf}`.
+**Files:** the Phase 3 document build script (kept outside this repo), then re-export the umbrella repo's `docs/FYP Phase 3 - AutoSmokeGuard.{odt,docx,pdf}`.
 - [ ] Section 2.4 row 5 rewritten: current decision = plate detection + reading for smoking vehicles with officer correction, evidence reports, no challan issuance; reason = committed in Phase 1/2 and required for enforcement; sprint 10. New backlog story US-22 "As an officer, I want the plate number of each smoking vehicle read automatically so that I can identify it for a challan." (Done, PR links), Kanban, Gantt bar, Sprint 10 plan row, revision history v3.0 text, test counts from the final CI runs, Task 7 accuracy numbers. Rebuild, verify TOC/page render as before.

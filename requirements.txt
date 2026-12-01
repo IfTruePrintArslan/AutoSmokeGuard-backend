@@ -44,11 +44,16 @@ numpy==2.5.3
 pillow==13.0.0                         # image decode/encode + upload probing
 # Number-plate detector + OCR (the two ONNX models in ml_assets/anpr/).  Its
 # macOS wheels are Apple Silicon only and need macOS 14+ (Darwin 23+), so the
-# marker skips it on Intel Macs and on older macOS instead of failing the
+# marker skips it on Intel Macs and on macOS 11-13 (Darwin 20-22, the only
+# releases Apple Silicon shipped with before 14) instead of failing the
 # install; plate reading then reports itself unavailable and the smoke
-# analysis runs as before.  (PEP 508 has no `not`, and compares
-# platform_release as a version when both sides parse as one.)
-onnxruntime==1.32.0; sys_platform != "darwin" or (platform_machine != "x86_64" and platform_release >= "23")
+# analysis runs as before.  The marker uses string tests only: PEP 508 has
+# no `not`, and pip < 26 (packaging <= 25) evaluates every clause -- a
+# version comparison on platform_release raises InvalidVersion on Linux
+# kernels such as "6.11.0-1018-azure" even though the darwin test is false.
+onnxruntime==1.32.0; sys_platform != "darwin" or (platform_machine == "arm64" and "Kernel Version 20." not in platform_version and "Kernel Version 21." not in platform_version and "Kernel Version 22." not in platform_version)
+# Plate OCR config reader (mlcore/plates/ocr.py); also pulled in by ultralytics.
+PyYAML==6.0.3
 
 # --- PDF reporting ---------------------------------------------------------
 reportlab==5.0.1

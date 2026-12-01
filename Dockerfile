@@ -35,6 +35,11 @@ WORKDIR /app
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
+# A fresh venv carries the pip bundled with the base image, which can lag
+# well behind; a current pip evaluates requirements.txt's environment
+# markers the way the CI and developer installs do.
+RUN pip install --no-cache-dir --upgrade pip
+
 # ---------------------------------------------------------------------------
 # Torch / torchvision get their own layer, installed from PyTorch's CPU wheel
 # index instead of PyPI.

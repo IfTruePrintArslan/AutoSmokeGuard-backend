@@ -300,7 +300,8 @@ and darkness; bands from `SystemSetting.severity_low_max` /
 `severity_moderate_max`, edges inclusive) → write annotated
 artifacts (crops, masks, up to 12 annotated frames, one preview image).
 Progress is reported at 5 (loading), 15 (detecting), 40→72 (segmenting,
-scaled across the frame loop), 90 (writing artifacts), 100 (done). See
+scaled across the frame loop), 75 (aggregating), 76→88 (reading plates, one
+tick per vehicle with smoke), 90 (writing artifacts), 100 (done). See
 [`mlcore/README.md`](mlcore/README.md) for the full technical detail —
 architecture, dataset generation, training recipe, the four fixes that
 reached the 0.80 NFR, the classical fallback's measured 13% recall, and the

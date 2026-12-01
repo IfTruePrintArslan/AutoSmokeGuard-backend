@@ -16,6 +16,7 @@ import os
 import time
 import traceback
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -35,8 +36,9 @@ from .intensity import (
     smoke_density,
 )
 # Only the crop bank here: the plate runtime and the ONNX wrappers are
-# imported inside the plate stage (see _read_plates), so importing this module
-# -- and with it ``mlcore`` -- never loads ``mlcore.plates.runtime``.
+# imported inside the functions that use them (_plate_gate, _run_plate_reader),
+# so importing this module -- and with it ``mlcore`` -- never loads
+# ``mlcore.plates.runtime``.
 from .plates.crops import CropBank, crop_quality
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
@@ -337,10 +339,12 @@ MAX_CLEAN_CROP_ARTIFACTS = 80
 # --------------------------------------------------------------------------- #
 # Number-plate reading
 #
-# During the scan every detection with a smoke response offers a crop of its
-# vehicle, cut from the *raw* frame, to a per-track CropBank (at most
-# MLConfig.plate_crops_per_track crops per vehicle).  After the persistence
-# decision, every tracked vehicle that ends up with a smoke region in the
+# Before the scan, the setting and the plate runtime are checked once; if
+# either says no, no crop is ever kept.  During the scan every detection with
+# a smoke response offers a crop of its vehicle, cut from the *raw* frame, to
+# a per-track CropBank (at most MLConfig.plate_crops_per_track crops per
+# vehicle, each at most crops.MAX_CROP_SIDE px on its long side).  After the
+# persistence decision, every tracked vehicle that ends up with a smoke region in the
 # result -- including one that failed the rule itself but kept its regions
 # because another vehicle passed it -- has its plate read from those crops.
 # Every other vehicle is "skipped".  Plate reading never changes or fails the
@@ -589,8 +593,11 @@ def analyze_media(
     segmenting_announced = False
     budget = _ArtifactBudget()
     tracker = VehicleTracker()
-    # Raw crops of vehicles seen with a smoke response, for plate reading.
-    plate_bank = CropBank(cfg.plate_crops_per_track) if cfg.plate_enabled else None
+    # Plate reading is decided once, before the scan: when it is switched off
+    # or its runtime is unavailable, no crop is ever cut or kept.  Otherwise
+    # the bank collects raw crops of vehicles seen with a smoke response.
+    plate_gate = _plate_gate(cfg)
+    plate_bank = CropBank(cfg.plate_crops_per_track) if plate_gate.ready else None
 
     for frame_index, timestamp, raw_frame in frames:
         try:
@@ -692,7 +699,7 @@ def analyze_media(
 
     # -- number plates ------------------------------------------------------ #
     # After the verdict, so only vehicles that keep a smoke region are read.
-    identified_vehicles, plate_run = _read_plates(all_vehicles, plate_bank, cfg, out_root, progress_cb)
+    identified_vehicles, plate_run = _read_plates(all_vehicles, plate_bank, plate_gate, cfg, out_root, progress_cb)
     del plate_bank  # release the crops before the artifact pass
 
     # -- artifacts --------------------------------------------------------- #
@@ -920,9 +927,48 @@ def _where(exc: BaseException) -> str:
     return f"{Path(last.filename).name}:{last.lineno} in {last.name}"
 
 
+@dataclass(frozen=True)
+class _PlateGate:
+    """Whether the plate stage can run, decided once before the scan."""
+
+    #: ``"ready"``, or the ``plate_run`` status it will report: ``"off"``,
+    #: ``"unavailable"`` or ``"failed"``.
+    status: str
+    reason: str
+    #: Time the check took; counted in ``plate_run["elapsed_s"]``.
+    seconds: float
+
+    @property
+    def ready(self) -> bool:
+        return self.status == "ready"
+
+
+def _plate_gate(cfg: MLConfig) -> _PlateGate:
+    """Check the plate setting and runtime once; never raises an ``Exception``."""
+    if not cfg.plate_enabled:
+        return _PlateGate("off", PLATE_REASON_OFF, 0.0)
+    started = time.perf_counter()
+    # Imported here, not at module level: importing mlcore must not load
+    # mlcore.plates.runtime (``python -m mlcore.plates.runtime`` would then
+    # find itself already in sys.modules and warn).
+    try:
+        from .plates.runtime import plate_runtime_status
+
+        runtime = plate_runtime_status(cfg)
+    except Exception as exc:  # noqa: BLE001 - no plate is in hand yet
+        logger.warning("Plate runtime check failed; plates skipped, smoke results unaffected.", exc_info=True)
+        return _PlateGate("failed", f"plate runtime check failed ({type(exc).__name__})",
+                          time.perf_counter() - started)
+    if not runtime.available:
+        logger.info("Plate reading unavailable: %s", runtime.reason)
+        return _PlateGate("unavailable", runtime.reason, time.perf_counter() - started)
+    return _PlateGate("ready", "", time.perf_counter() - started)
+
+
 def _read_plates(
     records: Sequence[dict[str, Any]],
     bank: CropBank | None,
+    gate: _PlateGate,
     cfg: MLConfig,
     out_root: Path,
     progress_cb: ProgressCallback | None,
@@ -937,8 +983,10 @@ def _read_plates(
       confident row with a crop, smoking rows first), "crop_path" (the
       representative's), "plate": {"status", "text", "year", "confidence",
       "frames_read", "box", "image_path"}}``.  ``box`` is ``[x1, y1, x2, y2]``
-      in pixels of the raw vehicle crop the plate was read from (relative to
-      that detection's vehicle box); ``image_path`` is ``plates/p<track>.jpg``.
+      in pixels of the banked crop the plate was read from: the raw vehicle
+      crop (origin = that detection's vehicle box), downscaled only if its
+      longest side exceeded ``crops.MAX_CROP_SIDE``; ``image_path`` is
+      ``plates/p<track>.jpg``.
       Vehicles with no smoke region, and every vehicle when the stage did not
       run, are ``"skipped"``.
     * ``plate_run`` -- ``{"status": "ran" | "off" | "unavailable" | "failed",
@@ -955,13 +1003,13 @@ def _read_plates(
     smoky = [track for track, rows in tracks.items() if any(_has_smoke(records[i]) for i in rows)]
 
     plates: dict[int, dict[str, Any]] = {}
-    if not cfg.plate_enabled:
-        status, reason = "off", PLATE_REASON_OFF
-    else:
+    if gate.ready:
         status, reason, plates = _run_plate_reader(smoky, bank, cfg, out_root, progress_cb)
+    else:
+        status, reason = gate.status, gate.reason
 
     identified = [_identified_vehicle(track, rows, records, plates.get(track)) for track, rows in tracks.items()]
-    elapsed = time.perf_counter() - started
+    elapsed = time.perf_counter() - started + gate.seconds
     plate_run = {"status": status, "reason": reason, "elapsed_s": round(elapsed, 3)}
 
     counts = Counter(entry["plate"]["status"] for entry in identified)
@@ -980,24 +1028,12 @@ def _run_plate_reader(
     out_root: Path,
     progress_cb: ProgressCallback | None,
 ) -> tuple[str, str, dict[int, dict[str, Any]]]:
-    """``(status, reason, {track: plate})`` for an enabled plate stage."""
-    # Imported here, not at module level: importing mlcore must not load
-    # mlcore.plates.runtime (``python -m mlcore.plates.runtime`` would then
-    # find itself already in sys.modules and warn), and the ONNX wrappers are
-    # only needed when there is something to read.
-    try:
-        from .plates.runtime import plate_runtime_status
-
-        runtime = plate_runtime_status(cfg)
-    except Exception as exc:  # noqa: BLE001 - no plate is in hand yet
-        logger.warning("Plate runtime check failed; plates skipped, smoke results unaffected.", exc_info=True)
-        return "failed", f"plate runtime check failed ({type(exc).__name__})", {}
-    if not runtime.available:
-        logger.info("Plate reading unavailable: %s", runtime.reason)
-        return "unavailable", runtime.reason, {}
+    """``(status, reason, {track: plate})`` once :func:`_plate_gate` said ready."""
     if not smoky:
         return "ran", "", {}
 
+    # Imported lazily for the same reason as the runtime (see _plate_gate),
+    # and the ONNX wrappers are only needed when there is something to read.
     try:
         from .plates.reader import PlateReader
 

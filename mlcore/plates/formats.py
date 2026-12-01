@@ -9,20 +9,22 @@ _STOP_WORDS = frozenset(
 _TO_LETTER = str.maketrans({"0": "O", "1": "I", "8": "B", "5": "S", "2": "Z"})
 _TO_DIGIT = str.maketrans({"O": "0", "I": "1", "B": "8", "S": "5", "Z": "2"})
 
-_STANDARD = re.compile(r"^([A-Z]{2,4})(\d{1,4})$")
-_LOOSE = re.compile(r"^[A-Z0-9]{2,10}$")
-_BIKE_TWO_ROW = re.compile(r"^([A-Z]{2,4})(\d{2})([A-Z])(\d{1,4})$")
-_TRAILING_YEAR = re.compile(r"^([A-Z]{2,4})(\d{3,4})(\d{2})$")
-_LEADING_YEAR = re.compile(r"^(\d{2})([A-Z]{2,4}\d{1,4})$")
+# re.ASCII throughout: a Unicode \d would accept Arabic-Indic and other
+# non-ASCII digits, and a plate core is ASCII A-Z0-9 only.
+_STANDARD = re.compile(r"^([A-Z]{2,4})(\d{1,4})$", re.ASCII)
+_LOOSE = re.compile(r"^[A-Z0-9]{2,10}$", re.ASCII)
+_BIKE_TWO_ROW = re.compile(r"^([A-Z]{2,4})(\d{2})([A-Z])(\d{1,4})$", re.ASCII)
+_TRAILING_YEAR = re.compile(r"^([A-Z]{2,4})(\d{3,4})(\d{2})$", re.ASCII)
+_LEADING_YEAR = re.compile(r"^(\d{2})([A-Z]{2,4}\d{1,4})$", re.ASCII)
 
 
 def normalise(raw: str) -> str:
     """Uppercase, drop province/decorative words, keep only A-Z and 0-9."""
-    tokens = re.split(r"[^A-Za-z0-9]+", raw.upper())
+    tokens = re.split(r"[^A-Za-z0-9]+", raw.upper(), flags=re.ASCII)
     return "".join(t for t in tokens if t and t not in _STOP_WORDS)
 
 
-_TWO_ROW_ANY = re.compile(r"^([A-Z]{2,4})(\d{2})([A-Z]?)(\d{3,4})$")
+_TWO_ROW_ANY = re.compile(r"^([A-Z]{2,4})(\d{2})([A-Z]?)(\d{3,4})$", re.ASCII)
 
 
 def split_year(text: str, layout: str | None = None) -> tuple[str, str | None]:
