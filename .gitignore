@@ -86,3 +86,13 @@ ml_assets/*candidate*.pt
 !ml_assets/smoke_unet.pt
 !ml_assets/yolo11n.pt
 !ml_assets/yolov8n.pt
+
+# Number-plate reading models (MIT; provenance in ml_assets/anpr/SOURCE.md)
+# ARE tracked as well: each is pinned by sha256 in mlcore/config.py and the
+# app never downloads them.  .gitattributes keeps git from rewriting their
+# bytes (line endings) on checkout, which would break those pins.
+!ml_assets/anpr/
+!ml_assets/anpr/yolo-v9-t-512-license-plate-end2end.onnx
+!ml_assets/anpr/cct_s_v2_global.onnx
+!ml_assets/anpr/cct_s_v2_global_plate_config.yaml
+!ml_assets/anpr/SOURCE.md

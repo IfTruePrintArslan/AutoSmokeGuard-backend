@@ -34,7 +34,9 @@ from django.db.models.functions import Collate, Upper
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 
-from .models import STATUS_CHOICES, AnalysisResult, DetectedVehicle
+from .models import (
+    STATUS_CHOICES, AnalysisResult, DetectedVehicle, IdentifiedVehicle,
+)
 
 #: ICU's root-locale collation.  initdb creates it on every PostgreSQL built
 #: with ICU, which is the default from PostgreSQL 16 on (and what the
@@ -136,6 +138,11 @@ class AnalysisFilterSet(django_filters.FilterSet):
         method='filter_search',
         help_text='Case-insensitive substring match on the source filename.',
     )
+    plate = django_filters.CharFilter(
+        method='filter_plate',
+        help_text='Number plate, any spelling (LEA-1234, lea1234, LE): '
+                  'normalised, then a substring match on the plate text.',
+    )
     ordering = django_filters.OrderingFilter(
         fields=ORDERING_FIELDS,
         help_text='One of: ' + ', '.join(ALLOWED_ORDERING),
@@ -144,7 +151,7 @@ class AnalysisFilterSet(django_filters.FilterSet):
     class Meta:
         model = AnalysisResult
         fields = ('status', 'severity', 'vehicle_type', 'date_from',
-                  'date_to', 'tz_offset', 'search', 'ordering')
+                  'date_to', 'tz_offset', 'search', 'plate', 'ordering')
 
     def _day_start_utc(self, day):
         """UTC instant of local midnight at the start of ``day``."""
@@ -191,6 +198,27 @@ class AnalysisFilterSet(django_filters.FilterSet):
         return queryset.annotate(
             _filename_upper=Upper(Collate(F('media__filename'), ICU_COLLATION)),
         ).filter(_filename_upper__contains=value.upper())
+
+    def filter_plate(self, queryset, name, value):
+        """
+        Analyses with an identified vehicle whose plate contains ``value``.
+
+        The term is normalised exactly like stored plates; one that
+        normalises to nothing (``"!!!"``) matches nothing rather than
+        everything.  The plate text itself is never logged.
+        """
+        if not value or not value.strip():
+            return queryset
+        # Lazy: keeps this module importable without the ML package.
+        from mlcore.plates.formats import normalise, split_year
+        # Search on the core: "LEA-1234-24" finds a stored "LEA1234".
+        needle, _year = split_year(normalise(value))
+        if not needle:
+            return queryset.none()
+        # Subquery, not a join + distinct (see the module docstring).
+        matching = IdentifiedVehicle.objects.filter(
+            plate_text__icontains=needle).values('analysis_id')
+        return queryset.filter(pk__in=matching)
 
     def filter_vehicle_type(self, queryset, name, value):
         """

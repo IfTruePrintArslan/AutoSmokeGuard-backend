@@ -300,11 +300,140 @@ and darkness; bands from `SystemSetting.severity_low_max` /
 `severity_moderate_max`, edges inclusive) → write annotated
 artifacts (crops, masks, up to 12 annotated frames, one preview image).
 Progress is reported at 5 (loading), 15 (detecting), 40→72 (segmenting,
-scaled across the frame loop), 90 (writing artifacts), 100 (done). See
+scaled across the frame loop), 75 (aggregating), 76→88 (reading plates, one
+tick per vehicle with smoke), 90 (writing artifacts), 100 (done). See
 [`mlcore/README.md`](mlcore/README.md) for the full technical detail —
 architecture, dataset generation, training recipe, the four fixes that
 reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 `largest_blob_ratio` calibration gate.
+
+**Number-plate reading (`mlcore/plates/`).** Two committed MIT models in
+`ml_assets/anpr/` — the open-image-models YOLOv9-t plate detector and the
+fast-plate-ocr `cct_s_v2_global` recogniser plus its plate config (URLs,
+sizes, sha256 and licence in `ml_assets/anpr/SOURCE.md`) — run through
+`onnxruntime` on the CPU. `PlateDetector` and `PlateOCR` are thin wrappers
+that reproduce the two upstream libraries' pre/post-processing (neither
+library is installed; `tests/test_plate_runtime.py` checks the wrappers
+against their recorded outputs in `tests/fixtures/plates/golden.json`).
+Each session uses at most 4 intra-op threads and no inter-op pool so it does
+not fight torch for cores. Nothing is downloaded at runtime: every file is
+pinned by sha256 in `mlcore/config.py` (`PLATE_ASSET_SHA256`, the only copy),
+and `plate_runtime_status()` reports plate reading *unavailable* — with the
+reason `onnxruntime is not installed`, `model file missing: <name>` or
+`model checksum mismatch: <name>` — instead of failing an analysis.
+`onnxruntime` has no wheel for Intel macOS, so `requirements.txt` skips it
+there and plate reading is simply unavailable on that platform.
+`python -m mlcore.plates.runtime` prints that status as one line
+(`plate reading: available` / `plate reading: unavailable (<reason>)`); the
+launcher's ML phase relays it and never fails because of it. Knobs live on
+`MLConfig` (`plate_enabled`, `plate_confidence_threshold` 0.99 — measured,
+see below — clamped to 0.30–0.99, `plate_det_conf` 0.40,
+`plate_crops_per_track` 4 at most, and the three file paths, whose defaults
+follow `ASG_ML_ASSETS`). The admin setting of the same name defaults to the
+same 0.99 (`system_config.rules.PLATE_CONFIDENCE_DEFAULT`). Migration
+`0005_plate_confidence_default_099` also moves a stored value still at the
+old default 0.70 to 0.99; any other stored value is an admin's choice and is
+kept (its reverse step changes nothing). Plate text is personal data and is
+never logged.
+
+### Plate reading measured on Pakistani plates
+
+`python -m mlcore.training.plates_eval --split test` scores the stock models
+on real Pakistani plates (2026-12-01). **Caveat: Punjab-only, mostly
+motorcycle (two-row) plates** — 166 of the 176 test crops are two-row.
+
+*Data.* P-LPCD's real half, PR-LPCD (Zenodo doi:10.5281/zenodo.17182320):
+650 photos, each cropped to the plate, labelled per character.
+`python tools/fetch_plpcd.py` range-reads just those ~13 MB out of the
+1.24 GB archive into `ml_assets/datasets/plpcd/` (git- and docker-ignored —
+the images are CC BY-NC per the dataset README and must never be committed).
+Plate text is rebuilt from the character boxes row by row along the plate's
+tilt, the 2-digit registration year split off and a series letter placed
+after the letter group (`LEM 16-over-A / 6660` → `LEMA6660`, year `16`); 11
+labels that fit no Pakistani plate are excluded, leaving 639 photos of 378
+distinct plates. The dataset's own train/val split shares plates, so
+`mlcore/training/plpcd_split.json` (file, sha256, text, year — no images)
+re-splits by plate: texts one edit apart stay together and 30% of the plate
+groups form the **frozen test split: 176 photos, 113 distinct plates**. The
+other 463 photos are the only ones any later fine-tuning may use.
+`--build-split` refuses to change which files are in the test split
+(`--force-new-split` writes `plpcd_split.new.json` instead), and a test pins
+a digest of its file names.
+
+**PS-LPCD, the dataset's synthetic half, also ships `images/test_150`,
+`test_500` and `test_650`: byte-identical copies of all 650 real PR-LPCD
+photos**, test split included (its `train`/`val` folders are synthetic and
+contain none). Anything trained or pretrained on P-LPCD must first pass
+`mlcore.training.plates_eval.assert_disjoint_from_test(paths)`, which raises
+if any file's sha256 is in the test split (`test_split_sha256s()` returns
+the set).
+
+*Method.* P-LPCD images are plate crops, so each goes straight to the OCR
+model and then through the product's own text rules and confidence
+(`combine`, layout from the crop's height/width) — the detector is not
+involved. Exact match compares the plate core (year excluded).
+
+| P-LPCD test split (n = 176 photos, 113 plates) | Measured |
+|---|---|
+| Exact match of the plate core | 96/176 = 54.5% |
+| Character accuracy (1 − edit distance ÷ truth characters) | 85.0% |
+| Registration year correct | 9 of 152 labelled (the OCR model reads a year on 11) |
+| OCR time per plate, CPU (Apple M4, 4 onnxruntime threads) | 23.7 ms mean, 19.8 ms median (load average 7.2 → 7.6 during the run) |
+
+OCR time depends on what else the machine is doing. Two other runs the same
+day, with identical accuracy, measured 22.3 ms mean / 25.1 ms median (load
+average 2.0 → 2.6) and 52.7 / 44.0 ms while a training job loaded the
+machine (load average 10.8 → 16.0).
+
+| Threshold | `read` | `uncertain` | `unreadable` | `read` precision (exactly right) |
+|---|---|---|---|---|
+| 0.30 | 176 | 0 | 0 | 96/176 = 54.5% |
+| 0.40 | 176 | 0 | 0 | 96/176 = 54.5% |
+| 0.50 | 174 | 2 | 0 | 96/174 = 55.2% |
+| 0.60 | 170 | 6 | 0 | 96/170 = 56.5% |
+| 0.70 | 154 | 22 | 0 | 96/154 = 62.3% |
+| 0.80 | 130 | 46 | 0 | 96/130 = 73.8% |
+| 0.90 | 119 | 57 | 0 | 94/119 = 79.0% |
+| 0.95 | 107 | 69 | 0 | 90/107 = 84.1% |
+| 0.97 | 103 | 73 | 0 | 89/103 = 86.4% |
+| 0.99 | 96 | 80 | 0 | 87/96 = 90.6% |
+
+**Default 0.99: the lowest threshold whose read-precision reached 90%
+(90.6%, 87 of 96 readings; 96 of 176 plate photos were marked read, the rest
+shown as uncertain for an officer to check). Chosen on the same evaluation
+split it is reported on, so the figure is optimistic; the eval scores single
+crops, while the app averages up to 4 crops per vehicle.** The rule (lowest
+threshold with `read` precision ≥ 0.90) was applied over the whole range an
+admin can set, 0.30–0.99. The threshold is also the setting's maximum, so an
+admin can lower it but not raise it.
+
+Of the 80 misses: 33 have substituted characters, 22 an extra character
+(often a fourth digit on a three-digit plate), 11 a missing one, 6 drop the
+series letter, and 8 print a series letter set level with row 2 after the
+digits (`LEA8674A` rather than `LEAA8674`; counting those as right gives
+104/176).
+
+*Limitations.* The series letter can be read in different positions
+(`LEA8674A` / `LEAA8674`), so the same plate may occasionally be stored or
+searched under two texts; this will be addressed with the Pakistani
+fine-tuning. The registration year is rarely read (9 of 152 labelled years
+correct), so the year field is optional and usually empty.
+
+*Plate detection* was measured on a box-labelled Pakistani set that
+downloads without a login, Kaggle
+`muhammadaizaz1/pakistani-number-plates-yolov11` (CC0;
+`python tools/fetch_plpcd.py --detection-set`): 100 files, of which 82
+distinct street photos of Pakistani vehicles (Roboflow copies of one photo
+dropped), 83 plates, grayscale 640×640. At IoU ≥ 0.5 and `plate_det_conf`
+0.40 the detector found **81 of 83 plates (recall 97.6%) with 5 false boxes
+(precision 81/86 = 94.2%)**, 50.8 ms per image in the run above (64.0 and
+137.2 ms in the other two). A small n, cars and vans only (no motorcycles),
+and the detector ran on whole scenes where the pipeline gives it vehicle
+crops; whether the detector's own training data overlaps this set is
+unknown.
+
+Each run writes its own report, `ml_assets/datasets/plpcd/eval_<date>T<time>.json`
+(per-plate rows included — it stays in the ignored dataset folder).
 
 ## Configuration reference
 
@@ -328,9 +457,9 @@ reached the 0.80 NFR, the classical fallback's measured 13% recall, and the
 | `ASG_DEV_PG_PORT`, `ASG_DEV_DOCKER_PORT`, `ASG_DEV_DB_NAME`, … | see `tools/dev_db.py` | launcher-only overrides for where it looks for / provisions the development database |
 | `ASG_WORKER_THREADS` | `2` | analysis worker pool size |
 | `ASG_WORKER_ENABLED` | `True` | `False` accepts uploads but never processes them (used by CI/tests) |
-| `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets |
+| `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets, including the plate-reading models in `anpr/` (copy them with their names unchanged: they are checked against sha256 pins) |
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
-| `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely |
+| `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely. The launcher's setup steps (`migrate`, `import_sqlite`, `tools/seed.py`, sample media) always set it, so only the servers start the worker |
 | `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |
 | `ASG_MEDIA_URL_TTL_SECONDS` | `21600` (6 h) | minimum lifetime of a signed `/media/` link. Positive integer; anything else refuses to boot |
 | `ASG_MEDIA_URL_BUCKET_SECONDS` | `3600` | a link's `exp` is rounded *up* to a multiple of this so responses within one bucket return identical (cacheable) URLs; a link lives between TTL and TTL + bucket. Positive integer; anything else refuses to boot |

@@ -19,15 +19,41 @@ import json
 import logging
 import posixpath
 import time
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_plus
 
 from django.http import HttpResponseNotFound
+from django.utils.encoding import escape_uri_path
 
 logger = logging.getLogger('asg.request')
 media_logger = logging.getLogger('asg.media')
 
 # Paths that would otherwise flood the log with no diagnostic value.
 IGNORED_PREFIXES = ('/static/', '/media/', '/favicon.ico')
+
+
+#: Query parameters whose values are personal data and must never be logged
+#: (a number plate identifies a vehicle's owner).
+REDACTED_QUERY_PARAMS = frozenset({'plate'})
+
+
+def redact_query_string(query):
+    """Mask the values of :data:`REDACTED_QUERY_PARAMS` (keys may be encoded)."""
+    parts = []
+    for pair in query.split('&'):
+        key, sep, _value = pair.partition('=')
+        redact = sep and unquote_plus(key).strip().lower() in REDACTED_QUERY_PARAMS
+        parts.append(f'{key}=[redacted]' if redact else pair)
+    return '&'.join(parts)
+
+
+def _loggable_path(request):
+    """``request.get_full_path()`` with sensitive query values masked."""
+    # escape_uri_path: a decoded newline in the path must not reach the log.
+    path = escape_uri_path(request.path)
+    query = request.META.get('QUERY_STRING', '')
+    if not query:
+        return path
+    return f'{path}?{redact_query_string(query)}'
 
 
 class RequestLogMiddleware:
@@ -69,7 +95,7 @@ class RequestLogMiddleware:
             level,
             '%s %s -> %s (%.2f ms) user=%s',
             request.method,
-            request.get_full_path(),
+            _loggable_path(request),
             status_code,
             duration_ms,
             self._user_label(request),

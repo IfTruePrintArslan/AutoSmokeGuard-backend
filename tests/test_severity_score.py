@@ -20,6 +20,8 @@ from mlcore import intensity as I
 from mlcore import pipeline as P
 from mlcore.config import MLConfig
 
+from .utils import migrate_to_latest
+
 REF_SHAPE = (480, 854, 3)
 
 
@@ -274,7 +276,7 @@ class TestMigrationOnData:
         return row.severity_low_max, row.severity_moderate_max
 
     def teardown_method(self):
-        _migrate(self.NEW)
+        migrate_to_latest()
 
     def test_old_defaults_become_new_defaults_and_back(self):
         apps = _migrate(self.OLD)

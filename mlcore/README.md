@@ -22,8 +22,9 @@ exactly one function, `mlcore.analyze_media`, from `analysis/worker.py`.
 | `intensity.py` | Turns a probability mask into `area_ratio` / `mean_opacity` / `edge_density` / `darkness` / `compactness` / `largest_blob_ratio` / `largest_blob_pixels` features; `smoke_density` (the detection-floor score); `severity_score` (the severity of a region: detector confidence × (0.6 × log plume size + 0.4 × darkness)); `classify_severity` (inclusive band edges); `aggregate` (worst-case-present media verdict) |
 | `tracking.py` | `VehicleTracker` — greedy IoU association of detections into per-vehicle tracks across sampled frames, plus `track_is_persistent`, the rule that decides whether a vehicle's smoke responses persisted long enough to count (see "Why one firing ROI is not an emission" below) |
 | `annotate.py` | Draws vehicle boxes, smoke overlays and severity chips onto frames for the PDF/UI artifacts |
-| `pipeline.py` | `analyze_media` — the single entry point; orchestrates detection → segmentation → density gating → **persistence confirmation** → artifact writing → progress reporting for one image or video |
-| `selftest.py` | `python -m mlcore.selftest` — runs the real pipeline against `backend/sample_media/`, asserts the NFR budgets and the clean/smoking expectations per file |
+| `pipeline.py` | `analyze_media` — the single entry point; orchestrates detection → segmentation → density gating → **persistence confirmation** → number-plate reading for vehicles with smoke (stage `reading plates`, progress 76–88) → artifact writing → progress reporting for one image or video |
+| `plates/` | Number-plate reading: Pakistani plate text rules (`formats.py`), multi-frame combination (`combine.py`), the ONNX plate detector/OCR wrappers and runtime check (`detector.py`, `ocr.py`, `runtime.py`), the per-vehicle crop bank (`crops.py`) and `PlateReader` (`reader.py`) |
+| `selftest.py` | `python -m mlcore.selftest` — runs the real pipeline against `backend/sample_media/`, asserts the NFR budgets, the clean/smoking expectations per file, and (for files named `*_plate*`, e.g. `sample_car_smoking_plate.jpg`) a `read`/`uncertain` plate when the plate runtime is available |
 | `training/synth_dataset.py` | Procedural dataset generator |
 | `training/train_unet.py` | Training loop, loss, dataset class, augmentation |
 | `training/evaluate.py` | Threshold sweep, `metrics.json` writer, per-group breakdown |
@@ -274,13 +275,13 @@ not a law of nature — and it **must be re-measured if the segmenter is
 retrained**, since a retrained network's probability calibration on the bus
 crop specifically is not guaranteed to reproduce 0.0207.
 
-As of this writing, running `python -m mlcore.selftest` against the four
+As of this writing, running `python -m mlcore.selftest` against the five
 bundled sample files (on `mps`) passes all checks with these gates in place
 (including the resolution-scaled blob floor and the severity score):
 `sample_bus_smoking.jpg` reports 1 smoke region (high), `sample_car_clean.mp4`
 (0 of 49 vehicle judgements) and `sample_street_clean.jpg` report 0, and
 `sample_truck_smoking.mp4` reports 17 smoke judgements across its sampled
-frames (moderate) — all within the NFR budgets (see "Performance" below).
+frames (moderate), and `sample_car_smoking_plate.jpg` reports 1 smoke region (low) with plate `AFB769` read — all within the NFR budgets (see "Performance" below).
 
 ## The resolution-scaled blob floor
 
@@ -417,6 +418,7 @@ over `backend/sample_media/` (`MAX_IMAGE_SECONDS = 10.0`, `MIN_VIDEO_FPS =
 |---|---|---|---|---|---|
 | `sample_bus_smoking.jpg` | image | 1 | 0.37 s | — | PASS (< 10 s) |
 | `sample_street_clean.jpg` | image | 1 | 0.42 s | — | PASS (< 10 s) |
+| `sample_car_smoking_plate.jpg` | image | 1 | 0.07 s | — | PASS (< 10 s); asserts a `read`/`uncertain` plate |
 | `sample_car_clean.mp4` | video | 24 | 1.46 s | 16.5 | PASS (≥ 5 fps) |
 | `sample_truck_smoking.mp4` | video | 24 | 1.21 s | 19.9 | PASS (≥ 5 fps) |
 

@@ -93,6 +93,17 @@ class SystemSetting(models.Model):
         help_text='Probability cut-off that binarises the smoke mask (0-1).',
     )
 
+    plate_reading_enabled = models.BooleanField(
+        default=True,
+        help_text='Read the number plate of every vehicle that has smoke.',
+    )
+    plate_confidence_threshold = models.FloatField(
+        default=rules.PLATE_CONFIDENCE_DEFAULT,
+        validators=[MinValueValidator(rules.PLATE_CONFIDENCE_MIN), MaxValueValidator(rules.PLATE_CONFIDENCE_MAX)],
+        help_text='Plate confidence at or above which a reading counts as '
+                  '"read"; below it the plate is "uncertain".',
+    )
+
     # -- severity banding ---------------------------------------------------
     severity_low_max = models.FloatField(
         default=rules.SEVERITY_LOW_MAX_DEFAULT,
@@ -249,6 +260,8 @@ class SystemSetting(models.Model):
         return {
             'confidence_threshold': self.confidence_threshold,
             'smoke_mask_threshold': self.smoke_mask_threshold,
+            'plate_reading_enabled': self.plate_reading_enabled,
+            'plate_confidence_threshold': self.plate_confidence_threshold,
             'severity_low_max': self.severity_low_max,
             'severity_moderate_max': self.severity_moderate_max,
             'frame_sample_rate': self.frame_sample_rate,

@@ -26,6 +26,8 @@ JSON; :class:`AnalysisDetailSerializer` lifts them to the top level and
 removes the key, so the ``settings_snapshot`` the API exposes stays pure
 configuration.
 """
+import re
+
 from django.core.exceptions import ObjectDoesNotExist
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -40,8 +42,15 @@ from .models import (
     public_severity,
     STATUS_CHOICES,
     VEHICLE_TYPE_CHOICES,
+    PLATE_READ,
+    PLATE_SKIPPED,
+    PLATE_SOURCE_CHOICES,
+    PLATE_SOURCE_OFFICER,
+    PLATE_STATUS_CHOICES,
+    PLATE_UNCERTAIN,
     AnalysisResult,
     DetectedVehicle,
+    IdentifiedVehicle,
     SmokeRegion,
 )
 from .services import RUNTIME_KEY
@@ -179,11 +188,14 @@ class DetectedVehicleSerializer(serializers.ModelSerializer):
     bounding_box = BoundingBoxSerializer(read_only=True)
     crop_path = serializers.SerializerMethodField()
     smoke = serializers.SerializerMethodField()
+    identified_vehicle_id = serializers.UUIDField(read_only=True,
+                                                  allow_null=True)
 
     class Meta:
         model = DetectedVehicle
         fields = ('vehicle_id', 'vehicle_type', 'bounding_box', 'confidence',
-                  'frame_number', 'timestamp_seconds', 'crop_path', 'smoke')
+                  'frame_number', 'timestamp_seconds', 'crop_path', 'smoke',
+                  'identified_vehicle_id')
         read_only_fields = fields
 
     def get_crop_path(self, vehicle) -> str | None:
@@ -197,6 +209,144 @@ class DetectedVehicleSerializer(serializers.ModelSerializer):
         if not regions:
             return None
         return SmokeRegionSerializer(regions[0], context=self.context).data
+
+
+# ---------------------------------------------------------------------------
+# Number plates
+# ---------------------------------------------------------------------------
+
+#: The one 400 message for an unusable officer-entered plate.
+PLATE_INPUT_MESSAGE = 'Enter 2–10 letters and digits, e.g. LEA-1234.'
+_PLATE_CORE = re.compile(r'^[A-Z0-9]{2,10}$')
+
+
+def _plate_formats():
+    """``mlcore.plates.formats``, imported lazily (pure Python, no models)."""
+    from mlcore.plates import formats
+    return formats
+
+
+def clean_officer_plate(raw):
+    """
+    Parse an officer-typed plate into ``(text, year)``.
+
+    Officers are authoritative, so the rule is deliberately looser than the
+    automatic reader's: after normalisation the core only has to be 2-10 of
+    A-Z0-9 (personalised plates exist).  Raises ``ValueError`` otherwise.
+    """
+    formats = _plate_formats()
+    text, year = formats.split_year(formats.normalise(raw))
+    if not _PLATE_CORE.match(text):
+        raise ValueError(PLATE_INPUT_MESSAGE)
+    return text, year or ''
+
+
+def plate_display(text):
+    """Human form of a stored plate, e.g. ``LEA1234`` -> ``LEA-1234``."""
+    return _plate_formats().display(text) if text else ''
+
+
+class PlateSerializer(serializers.Serializer):
+    """The plate half of an identified vehicle."""
+
+    text = serializers.CharField()
+    display = serializers.CharField()
+    text_auto = serializers.CharField()
+    year = serializers.CharField()
+    year_auto = serializers.CharField()
+    status = serializers.ChoiceField(choices=PLATE_STATUS_CHOICES)
+    confidence = serializers.FloatField(allow_null=True)
+    source = serializers.ChoiceField(choices=PLATE_SOURCE_CHOICES)
+    image = serializers.CharField(allow_null=True)
+    corrected_at = serializers.DateTimeField(allow_null=True)
+    corrected_by = serializers.CharField(allow_null=True)
+
+
+class IdentifiedVehicleSerializer(serializers.ModelSerializer):
+    """
+    One physical vehicle with its plate.
+
+    Reads ``detection_count`` / ``has_smoke_flag`` annotations when the
+    queryset carries them (see ``views.identified_queryset``) and falls back
+    to per-row queries otherwise.
+    """
+
+    detections = serializers.SerializerMethodField()
+    has_smoke = serializers.SerializerMethodField()
+    crop = serializers.SerializerMethodField()
+    plate = serializers.SerializerMethodField()
+
+    class Meta:
+        model = IdentifiedVehicle
+        fields = ('id', 'track_index', 'vehicle_type', 'detections',
+                  'has_smoke', 'crop', 'plate')
+        read_only_fields = fields
+
+    def get_detections(self, obj) -> int:
+        count = getattr(obj, 'detection_count', None)
+        return obj.detections.count() if count is None else count
+
+    def get_has_smoke(self, obj) -> bool:
+        flag = getattr(obj, 'has_smoke_flag', None)
+        if flag is None:
+            return SmokeRegion.objects.filter(vehicle__identified_vehicle=obj).exists()
+        return bool(flag)
+
+    def get_crop(self, obj) -> str | None:
+        return media_url(obj.crop_path)
+
+    @extend_schema_field(PlateSerializer)
+    def get_plate(self, obj):
+        corrector = obj.plate_corrected_by
+        return {
+            'text': obj.plate_text,
+            'display': plate_display(obj.plate_text),
+            'text_auto': obj.plate_text_auto,
+            'year': obj.plate_year,
+            'year_auto': obj.plate_year_auto,
+            'status': obj.plate_status,
+            'confidence': obj.plate_confidence,
+            'source': obj.plate_source,
+            'image': media_url(obj.plate_image_path),
+            'corrected_at': (
+                serializers.DateTimeField().to_representation(
+                    obj.plate_corrected_at)
+                if obj.plate_corrected_at else None),
+            'corrected_by': corrector.get_full_name() if corrector else None,
+        }
+
+
+class PlateRunSerializer(serializers.Serializer):
+    status = serializers.CharField(allow_blank=True)
+    reason = serializers.CharField(allow_blank=True)
+    counts = serializers.DictField(child=serializers.IntegerField())
+
+
+class PlateCorrectionSerializer(serializers.Serializer):
+    """Body of ``PATCH .../identified-vehicles/{id}/plate``."""
+
+    plate_text = serializers.CharField(allow_blank=True, trim_whitespace=False)
+
+    # The body is required even on PATCH.  drf-spectacular marks a PATCH
+    # serializer ``partial`` (every field optional, "Patched" component);
+    # this one is never partial, so ignore that assignment.
+    @property
+    def partial(self):
+        return False
+
+    @partial.setter
+    def partial(self, value):
+        pass
+
+    def validate(self, attrs):
+        raw = attrs['plate_text']
+        if not raw.strip():
+            return {'revert': True}
+        try:
+            text, year = clean_officer_plate(raw)
+        except ValueError:
+            raise serializers.ValidationError({'plate_text': [PLATE_INPUT_MESSAGE]})
+        return {'revert': False, 'text': text, 'year': year}
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +404,53 @@ class AnalysisRowSerializer(serializers.ModelSerializer):
         return ReportBriefSerializer(report).data
 
 
+class HistoryPlateSerializer(serializers.Serializer):
+    """A plate on a history row: never shown without its status."""
+
+    display = serializers.CharField()
+    status = serializers.ChoiceField(choices=PLATE_STATUS_CHOICES)
+    source = serializers.ChoiceField(choices=PLATE_SOURCE_CHOICES)
+
+
+class HistoryRowSerializer(AnalysisRowSerializer):
+    """
+    History row: the list shape plus the owner and up to five plates.
+
+    Requires ``select_related('user')`` and ``prefetch_related(
+    'identified_vehicles')`` on the queryset.
+    """
+
+    owner = serializers.SerializerMethodField()
+    plates = serializers.SerializerMethodField()
+
+    class Meta(AnalysisRowSerializer.Meta):
+        fields = AnalysisRowSerializer.Meta.fields + ('owner', 'plates')
+        read_only_fields = fields
+
+    def get_owner(self, analysis) -> str:
+        return analysis.user.get_full_name()
+
+    @extend_schema_field(HistoryPlateSerializer(many=True))
+    def get_plates(self, analysis):
+        """Up to five distinct plates, each with the status it carries."""
+        shown, seen = [], set()
+        for iv in analysis.identified_vehicles.all():
+            if not iv.plate_text:
+                continue
+            if not (iv.plate_status in (PLATE_READ, PLATE_UNCERTAIN)
+                    or iv.plate_source == PLATE_SOURCE_OFFICER):
+                continue
+            display = plate_display(iv.plate_text)
+            if display in seen:
+                continue
+            seen.add(display)
+            shown.append({'display': display, 'status': iv.plate_status,
+                          'source': iv.plate_source})
+            if len(shown) == 5:
+                break
+        return shown
+
+
 class AnalysisDetailSerializer(AnalysisRowSerializer):
     """
     The full result: the row plus every detection and the run's provenance.
@@ -268,6 +465,10 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
     segmenter_mode = serializers.SerializerMethodField()
     device = serializers.SerializerMethodField()
     report_status = serializers.SerializerMethodField()
+    identified_vehicles = IdentifiedVehicleSerializer(many=True,
+                                                      read_only=True)
+    plate_run = serializers.SerializerMethodField()
+    report_stale = serializers.SerializerMethodField()
 
     class Meta(AnalysisRowSerializer.Meta):
         # ``report_status`` is appended, never inserted: the key is additive
@@ -275,9 +476,29 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
         fields = AnalysisRowSerializer.Meta.fields + (
             'settings_snapshot', 'frames_processed', 'error_message',
             'annotated_frames', 'vehicles', 'segmenter_mode', 'device',
-            'report_status',
+            'report_status', 'identified_vehicles', 'plate_run',
+            'report_stale',
         )
         read_only_fields = fields
+
+    @extend_schema_field(PlateRunSerializer)
+    def get_plate_run(self, analysis):
+        """Whether plate reading ran; blank status = pre-feature analysis."""
+        return {
+            'status': analysis.plate_run_status,
+            'reason': analysis.plate_run_reason,
+            'counts': analysis.plate_counts or {},
+        }
+
+    def get_report_stale(self, analysis) -> bool:
+        """A plate was corrected and a PDF exists that does not reflect it.
+
+        ``report_stale_at`` is stamped on every effective correction and
+        cleared when a render that began after it finishes, so "stamp set and
+        a report exists" is exactly "the PDF is out of date".
+        """
+        return (analysis.report_stale_at is not None
+                and self._report_of(analysis) is not None)
 
     @staticmethod
     def _runtime(analysis):

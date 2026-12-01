@@ -77,6 +77,7 @@ signal is a ``BaseException``.
 """
 import atexit
 import logging
+import math
 import os
 import socket
 import sys
@@ -99,6 +100,8 @@ from system_config.models import SystemSetting
 
 from . import process_identity
 from .models import (
+    PLATE_RUN_CHOICES,
+    PLATE_STATUS_CHOICES,
     REPORT_FAILED,
     REPORT_GENERATING,
     REPORT_READY,
@@ -116,6 +119,7 @@ from .models import (
     TERMINAL_STATUSES,
     AnalysisResult,
     DetectedVehicle,
+    IdentifiedVehicle,
     SmokeRegion,
 )
 from .services import (
@@ -193,7 +197,8 @@ INTERRUPTED_MESSAGE = 'interrupted by server restart'
 NON_SERVING_COMMANDS = frozenset({
     'check', 'collectstatic', 'compilemessages', 'createcachetable',
     'createsuperuser', 'dbshell', 'diffsettings', 'dumpdata', 'flush',
-    'inspectdb', 'loaddata', 'makemessages', 'makemigrations', 'migrate',
+    'import_sqlite', 'inspectdb', 'loaddata', 'makemessages',
+    'makemigrations', 'migrate',
     'sendtestemail', 'shell', 'showmigrations', 'spectacular', 'sqlflush',
     'sqlmigrate', 'sqlsequencereset', 'squashmigrations', 'startapp',
     'startproject', 'test', 'testserver',
@@ -1010,6 +1015,10 @@ def _acquire_inference_lock(reporter):
         reporter.check_cancelled()
 
 
+_PLATE_STATUSES = frozenset(code for code, _label in PLATE_STATUS_CHOICES)
+_PLATE_RUN_STATUSES = frozenset(code for code, _label in PLATE_RUN_CHOICES)
+
+
 def _persist(analysis, result, output_dir):
     """
     Write the pipeline's output to the database in one transaction.
@@ -1053,7 +1062,57 @@ def _persist(analysis, result, output_dir):
     counts = {'low': 0, 'moderate': 0, 'high': 0}
     confidences = []
 
-    for record in result.get('vehicles') or []:
+    # -- number plates -----------------------------------------------------
+    # One IdentifiedVehicle per tracked identity.  Absent in results from a
+    # pipeline that predates plate reading: no rows, plate_run_status ''.
+    identified_by_track = {}
+    plate_counts = {}
+    raw_identified = result.get('identified_vehicles')
+    if not isinstance(raw_identified, (list, tuple)):
+        raw_identified = []
+    for item in raw_identified:
+        # Plate reading must never fail an analysis: a malformed item is
+        # skipped (its detections stay unlinked).  Never log plate content.
+        try:
+            track_index = int(item.get('track_index'))
+            if track_index in identified_by_track:
+                continue
+            plate = item.get('plate')
+            if not isinstance(plate, dict):
+                raise TypeError('plate is not a mapping')
+            status = str(plate.get('status') or 'skipped')
+            if status not in _PLATE_STATUSES:
+                status = 'skipped'
+            confidence = plate.get('confidence')
+            if confidence is not None:
+                confidence = float(confidence)
+                if not math.isfinite(confidence):
+                    confidence = None
+            row = IdentifiedVehicle(
+                analysis=analysis,
+                track_index=track_index,
+                vehicle_type=str(item.get('vehicle_type') or 'car')[:30],
+                crop_path=rebase(item.get('crop_path')) or None,
+                plate_image_path=rebase(plate.get('image_path')) or None,
+                plate_status=status,
+                plate_text_auto=str(plate.get('text') or '')[:10],
+                plate_text=str(plate.get('text') or '')[:10],
+                plate_year=str(plate.get('year') or '')[:2],
+                plate_year_auto=str(plate.get('year') or '')[:2],
+                plate_confidence=confidence,
+                plate_box=plate.get('box') or None,
+                frames_read=int(plate.get('frames_read') or 0),
+            )
+        except (TypeError, ValueError, AttributeError):
+            logger.warning(
+                'Analysis %s: skipped a malformed identified_vehicles item.',
+                analysis.analysis_id)
+            continue
+        identified_by_track[track_index] = (item, row)
+        plate_counts[status] = plate_counts.get(status, 0) + 1
+
+    raw_vehicles = result.get('vehicles') or []
+    for record in raw_vehicles:
         vehicle = DetectedVehicle(
             analysis=analysis,
             vehicle_type=str(record.get('vehicle_type') or 'car')[:30],
@@ -1063,6 +1122,12 @@ def _persist(analysis, result, output_dir):
             timestamp_seconds=record.get('timestamp_seconds'),
             crop_path=rebase(record.get('crop_path')),
         )
+        try:
+            track = int(record.get('track_index'))
+        except (TypeError, ValueError):
+            track = None
+        if track in identified_by_track:
+            vehicle.identified_vehicle = identified_by_track[track][1]
         vehicles.append(vehicle)
         confidences.append(vehicle.confidence)
 
@@ -1083,6 +1148,19 @@ def _persist(analysis, result, output_dir):
             area_ratio=float(smoke.get('area_ratio') or 0.0),
             opacity=float(smoke.get('opacity') or 0.0),
         ))
+
+    for item, identified in identified_by_track.values():
+        representative = item.get('representative')
+        if isinstance(representative, int) and 0 <= representative < len(vehicles):
+            identified.representative_detection = vehicles[representative]
+
+    plate_run = result.get('plate_run')
+    if not isinstance(plate_run, dict):
+        plate_run = {}
+    plate_run_status = str(plate_run.get('status') or '')
+    if plate_run_status not in _PLATE_RUN_STATUSES:
+        plate_run_status = ''
+    plate_run_reason = str(plate_run.get('reason') or '')[:200]
 
     annotated_frames = [
         rebase(frame) for frame in (result.get('annotated_frames') or [])
@@ -1113,6 +1191,9 @@ def _persist(analysis, result, output_dir):
     analysis.frames_processed = int(result.get('frames_processed') or 0)
     analysis.avg_confidence = round(float(reported_confidence or 0.0), 6)
     analysis.severity_counts = counts
+    analysis.plate_run_status = plate_run_status
+    analysis.plate_run_reason = plate_run_reason
+    analysis.plate_counts = plate_counts
 
     # Single source of truth for the media-level verdict: whatever mlcore's
     # aggregate() decided (worst-case-present), not a second computation here.
@@ -1212,6 +1293,15 @@ def _persist(analysis, result, output_dir):
             # Re-running an analysis in place must not duplicate its children.
             # SmokeRegion rows cascade off the vehicles.
             analysis.vehicles.all().delete()
+            analysis.identified_vehicles.all().delete()
+            if identified_by_track:
+                # UUID primary keys are assigned at construction and Django's
+                # FK constraints are deferred to commit, so the two-way
+                # pointers (detection -> identified, identified ->
+                # representative detection) can be written in any order.
+                IdentifiedVehicle.objects.bulk_create(
+                    [row for _item, row in identified_by_track.values()],
+                    batch_size=500)
             if vehicles:
                 DetectedVehicle.objects.bulk_create(vehicles, batch_size=500)
             if smoke_regions:
@@ -1219,6 +1309,7 @@ def _persist(analysis, result, output_dir):
             analysis.save(update_fields=[
                 'total_vehicles', 'total_smoke', 'frames_processed',
                 'avg_confidence', 'severity_counts', 'overall_severity',
+                'plate_run_status', 'plate_run_reason', 'plate_counts',
                 'preview_path', 'settings_snapshot', 'status', 'progress',
                 'stage', 'error_message', 'end_time',
             ])

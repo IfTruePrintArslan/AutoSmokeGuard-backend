@@ -41,6 +41,8 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'config.settings')
+# A one-shot setup script: never start the worker's boot sweep or torch warm-up.
+os.environ.setdefault('ASG_WORKER_BOOTSTRAP', 'False')
 
 import django  # noqa: E402  (must follow the sys.path / env setup above)
 
