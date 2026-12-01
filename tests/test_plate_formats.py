@@ -84,3 +84,14 @@ def test_combine_enforces_length_bounds():
     assert combine([_r("A", 0.9)]).text == ""
     out = combine([_r("ABCD1234567", 0.99), _r("LEA1234", 0.5)])
     assert out.text == "LEA1234"
+
+
+def test_non_ascii_digits_never_pass_as_plate_digits():
+    # "١٢٣٤" are Arabic-Indic digits: str.isdigit() and a Unicode \d accept
+    # them, but a plate core is ASCII A-Z0-9 only.
+    arabic = "LEA١٢٣٤"
+    assert plausibility(arabic) == 0.0
+    assert display(arabic) == arabic
+    assert fix_confusions("LE0١٢٣٤") == "LE0١٢٣٤"
+    assert split_year("LEA١٢٣٤٠٧") == ("LEA١٢٣٤٠٧", None)
+    assert split_year("٠٧LEA1234") == ("٠٧LEA1234", None)

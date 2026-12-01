@@ -15,9 +15,11 @@ Status rules, in order:
 ``skipped`` is never produced here: it is the pipeline's status for vehicles
 it does not read.
 
-Coordinates: ``PlateResult.box`` is ``(x1, y1, x2, y2)`` in pixels of the raw
-vehicle crop the plate was found on (``crop_index`` into the crops passed),
-i.e. relative to the top-left of that detection's vehicle bounding box.
+Coordinates: ``PlateResult.box`` is ``(x1, y1, x2, y2)`` in pixels of the
+crop the plate was found on (``crop_index`` into the crops passed).  In the
+pipeline that is a raw vehicle crop -- origin at the top-left of that
+detection's vehicle box -- downscaled only if its longest side exceeded
+``mlcore.plates.crops.MAX_CROP_SIDE``.
 
 Plate text is personal data: nothing in this module logs it.
 """
@@ -152,7 +154,7 @@ class PlateReader:
                 plate_area=f.area,
                 layout=plate_layout(f.box),
             )
-            for f, (text, confidences) in zip(found, texts)
+            for f, (text, confidences) in zip(found, texts, strict=True)
         ]
         combined = combine(readings)
 

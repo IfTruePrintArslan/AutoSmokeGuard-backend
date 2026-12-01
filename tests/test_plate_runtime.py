@@ -12,6 +12,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -107,26 +108,82 @@ def test_plate_config_coerces_and_clamps():
     assert cfg.plate_crops_per_track == 1
 
 
-def test_onnxruntime_requirement_is_skipped_where_no_wheel_exists():
-    # onnxruntime 1.32's macOS wheels are arm64-only and need macOS 14
-    # (Darwin 23): elsewhere on macOS pip must skip it, never fail the install.
+def _marker_env(sys_platform, machine, release, version):
+    """A complete PEP 508 environment, so nothing leaks in from this machine."""
+    system = {"linux": "Linux", "win32": "Windows", "darwin": "Darwin"}[sys_platform]
+    return {
+        "implementation_name": "cpython",
+        "implementation_version": "3.12.8",
+        "os_name": "nt" if sys_platform == "win32" else "posix",
+        "platform_machine": machine,
+        "platform_python_implementation": "CPython",
+        "platform_release": release,
+        "platform_system": system,
+        "platform_version": version,
+        "python_full_version": "3.12.8",
+        "python_version": "3.12",
+        "sys_platform": sys_platform,
+    }
+
+
+#: (environment, onnxruntime installed?) -- real platform strings.
+MARKER_CASES = [
+    # Linux kernel releases are not PEP 440 versions; pip < 26 used to raise on them.
+    (_marker_env("linux", "x86_64", "6.11.0-1018-azure",
+                 "#18~24.04.1-Ubuntu SMP Sat Jun 28 04:46:03 UTC 2025"), True),
+    (_marker_env("linux", "aarch64", "6.10.14-linuxkit",
+                 "#1 SMP Thu Oct 24 19:28:55 UTC 2024"), True),
+    (_marker_env("win32", "AMD64", "2022Server", "10.0.20348"), True),
+    (_marker_env("win32", "AMD64", "10", "10.0.19045"), True),
+    # macOS 13 (Darwin 22) on Apple Silicon: no wheel.
+    (_marker_env("darwin", "arm64", "22.6.0",
+                 "Darwin Kernel Version 22.6.0: Wed Jul  5 22:17:35 PDT 2023; "
+                 "root:xnu-8796.141.3~6/RELEASE_ARM64_T8112"), False),
+    (_marker_env("darwin", "arm64", "21.6.0",
+                 "Darwin Kernel Version 21.6.0: Mon Aug 22 20:20:07 PDT 2022; "
+                 "root:xnu-8020.140.49~2/RELEASE_ARM64_T8101"), False),
+    # macOS 14 and 26 (Darwin 23 / 25) on Apple Silicon: wheel exists.
+    (_marker_env("darwin", "arm64", "23.4.0",
+                 "Darwin Kernel Version 23.4.0: Fri Mar 15 00:10:42 PDT 2024; "
+                 "root:xnu-10063.101.17~1/RELEASE_ARM64_T6020"), True),
+    (_marker_env("darwin", "arm64", "25.5.0",
+                 "Darwin Kernel Version 25.5.0: Tue Oct 14 21:52:13 PDT 2025; "
+                 "root:xnu-12377.41.6~2/RELEASE_ARM64_T6041"), True),
+    # Intel Mac: no wheel at all.
+    (_marker_env("darwin", "x86_64", "24.0.0",
+                 "Darwin Kernel Version 24.0.0: Tue Sep 24 23:39:07 PDT 2024; "
+                 "root:xnu-11215.1.12~1/RELEASE_X86_64"), False),
+]
+
+
+def _onnxruntime_requirement():
     from packaging.requirements import Requirement
 
     lines = [line.split(" #")[0].strip()
              for line in (BACKEND_DIR / "requirements.txt").read_text(encoding="utf-8").splitlines()]
     (line,) = [line for line in lines if line.startswith("onnxruntime")]
-    req = Requirement(line)          # raises on an invalid PEP 508 marker
+    return Requirement(line)          # raises on an invalid PEP 508 marker
+
+
+def test_onnxruntime_requirement_is_skipped_where_no_wheel_exists():
+    # onnxruntime 1.32's macOS wheels are arm64-only and need macOS 14
+    # (Darwin 23): elsewhere on macOS pip must skip it, never fail the install.
+    req = _onnxruntime_requirement()
     assert str(req.specifier) == "==1.32.0"
-    cases = [
-        ({"sys_platform": "darwin", "platform_machine": "arm64", "platform_release": "22.6.0"}, False),
-        ({"sys_platform": "darwin", "platform_machine": "arm64", "platform_release": "23.0.0"}, True),
-        ({"sys_platform": "darwin", "platform_machine": "arm64", "platform_release": "25.5.0"}, True),
-        ({"sys_platform": "darwin", "platform_machine": "x86_64", "platform_release": "24.0.0"}, False),
-        ({"sys_platform": "linux", "platform_machine": "x86_64"}, True),
-        ({"sys_platform": "win32", "platform_machine": "AMD64"}, True),
-    ]
-    for env, installed in cases:
+    for env, installed in MARKER_CASES:
         assert req.marker.evaluate(env) is installed, env
+
+
+def test_onnxruntime_marker_never_compares_platform_release_as_a_version():
+    """pip < 26 evaluates every clause, and an ordering comparison on
+    platform_release raises InvalidVersion on a Linux kernel string such as
+    ``6.11.0-1018-azure`` -- which broke ``pip install`` in the Docker image
+    (python:3.12-slim ships pip 25).  String tests only."""
+    marker = str(_onnxruntime_requirement().marker)
+    ordering = r"(<=|>=|<|>)"
+    assert not re.search(rf"platform_release\s*{ordering}", marker), marker
+    assert not re.search(rf"{ordering}\s*platform_release", marker), marker
+    assert not re.search(rf"platform_version\s*{ordering}|{ordering}\s*platform_version", marker), marker
 
 
 def test_committed_plate_assets_match_their_pinned_checksums():

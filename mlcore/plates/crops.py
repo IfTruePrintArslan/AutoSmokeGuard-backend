@@ -12,7 +12,11 @@ help find smoke smear plate characters -- and the bank keeps only the best
 Laplacian.  Bigger is closer, and Laplacian variance is the standard
 cheap sharpness measure, so the product prefers the large, sharp appearances
 a plate is most likely to be legible on.  Memory is bounded by
-``per_track`` crops per vehicle that ever showed a smoke response.
+``per_track`` crops per vehicle that ever showed a smoke response, each
+downscaled (INTER_AREA) so its longest side is at most ``MAX_CROP_SIDE``
+pixels -- a vehicle filling a 4K frame would otherwise bank ~25 MB a crop.
+At 1280 px a plate still spans far more pixels than the plate detector
+(512 px input) or the OCR (a few hundred px wide) ever look at.
 """
 
 from __future__ import annotations
@@ -24,7 +28,10 @@ import math
 import cv2
 import numpy as np
 
-__all__ = ["CropBank", "crop_quality"]
+__all__ = ["CropBank", "MAX_CROP_SIDE", "crop_quality"]
+
+#: Longest side, in pixels, of a crop as stored in the bank.
+MAX_CROP_SIDE = 1280
 
 
 def crop_quality(crop: np.ndarray) -> float:
@@ -51,12 +58,15 @@ def crop_quality(crop: np.ndarray) -> float:
 class CropBank:
     """Keeps the ``per_track`` highest-quality crops offered for each track.
 
-    Crops are copied when kept, so the caller may hand in a view of a frame
-    buffer that the decoder will reuse.  Ties keep the earlier crop.
+    Crops are copied when kept (and downscaled to ``max_side``), so the
+    caller may hand in a view of a frame buffer that the decoder will reuse.
+    Ties keep the earlier crop.  Quality is the caller's measure of the crop
+    as offered, before any downscale.
     """
 
-    def __init__(self, per_track: int) -> None:
+    def __init__(self, per_track: int, max_side: int = MAX_CROP_SIDE) -> None:
         self.per_track = max(1, int(per_track))
+        self.max_side = max(1, int(max_side))
         # track -> min-heap of (quality, sequence, crop): the root is the
         # weakest kept crop, the one a better offer replaces.
         self._heaps: dict[int, list[tuple[float, int, np.ndarray]]] = {}
@@ -71,9 +81,19 @@ class CropBank:
             quality = 0.0
         heap = self._heaps.setdefault(int(track_index), [])
         if len(heap) < self.per_track:
-            heapq.heappush(heap, (quality, next(self._sequence), np.array(crop_bgr, copy=True)))
+            heapq.heappush(heap, (quality, next(self._sequence), self._stored(crop_bgr)))
         elif quality > heap[0][0]:
-            heapq.heapreplace(heap, (quality, next(self._sequence), np.array(crop_bgr, copy=True)))
+            heapq.heapreplace(heap, (quality, next(self._sequence), self._stored(crop_bgr)))
+
+    def _stored(self, crop: np.ndarray) -> np.ndarray:
+        """An owned copy of *crop*, its longest side at most ``max_side``."""
+        height, width = crop.shape[:2]
+        longest = max(height, width)
+        if longest <= self.max_side:
+            return np.array(crop, copy=True)
+        scale = self.max_side / float(longest)
+        size = (max(1, int(round(width * scale))), max(1, int(round(height * scale))))
+        return cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
 
     def crops(self, track_index: int) -> list[np.ndarray]:
         """The kept crops of *track_index*, best first (earlier first on ties)."""
