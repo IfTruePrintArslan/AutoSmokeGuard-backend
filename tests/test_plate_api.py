@@ -179,8 +179,11 @@ def test_patch_marks_report_stale_and_regenerate_clears(
     body = auth_client.get(f'/api/analysis/{analysis.analysis_id}').json()
     assert body['report_stale'] is True
 
-    from analysis import services
-    monkeypatch.setattr(services, 'generate_report', lambda a: report)
+    from reports import services as report_services
+    monkeypatch.setattr(
+        report_services, 'build_report',
+        lambda a, rid, t: (t.parent.mkdir(parents=True, exist_ok=True),
+                           t.write_bytes(b'%PDF-'), 1)[2])
     r = auth_client.post(f'/api/analysis/{analysis.analysis_id}/report')
     assert r.status_code == 201, r.content
     analysis.refresh_from_db()
@@ -264,3 +267,124 @@ def test_plate_text_not_logged(auth_client, seeded, caplog):
     text = caplog.text
     assert 'QWE9876' not in text and 'QWE-9876' not in text
     assert 'QWE 9876' not in text and 'LEA1234' not in text
+
+
+# ---------------------------------------------------------------------------
+# Review fix round 1
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+def test_request_log_escapes_path_and_redacts_plate_variants(
+        auth_client, caplog):
+    caplog.set_level(logging.DEBUG)
+    auth_client.get('/api/x%0A2026-12-01%20ERROR%20forged')
+    for line in caplog.text.splitlines():
+        assert not line.startswith('2026-12-01')
+    assert '\n2026-12-01' not in caplog.text
+    caplog.clear()
+    auth_client.get('/api/history?%70late=QWE9876&PLATE=ASD4567&page=1')
+    assert 'QWE9876' not in caplog.text and 'ASD4567' not in caplog.text
+    assert 'page=1' in caplog.text
+
+
+@pytest.mark.django_db
+def test_loggable_path_has_no_raw_newline():
+    from django.test import RequestFactory
+    from common.middleware import _loggable_path
+    request = RequestFactory().get('/api/x\n2026 ERROR forged?plate=ABC123')
+    out = _loggable_path(request)
+    assert '\n' not in out and 'ABC123' not in out
+
+
+@pytest.mark.django_db
+def test_report_regeneration_keeps_correction_made_while_rendering(
+        auth_client, seeded, monkeypatch):
+    from reports import services as report_services
+    analysis, ident = seeded
+    GeneratedReport.objects.create(analysis=analysis, report_path='r/x.pdf')
+    _patch(auth_client, analysis, ident, 'ABC 123')      # stale before render
+    analysis.refresh_from_db()
+    assert analysis.report_stale_at is not None
+
+    def fake_build(a, report_id, target):
+        # A second correction lands while the PDF is being rendered.
+        _patch(auth_client, analysis, ident, 'ABC 124')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b'%PDF-')
+        return 1
+
+    monkeypatch.setattr(report_services, 'build_report', fake_build)
+    analysis.refresh_from_db()
+    report_services.generate_report_for_analysis(analysis, force=True)
+    analysis.refresh_from_db()
+    assert analysis.report_stale_at is not None
+
+    # A regeneration with no concurrent correction clears it.
+    monkeypatch.setattr(report_services, 'build_report',
+                        lambda a, rid, t: (t.write_bytes(b'%PDF-'), 1)[1])
+    report_services.generate_report_for_analysis(analysis, force=True)
+    analysis.refresh_from_db()
+    assert analysis.report_stale_at is None
+
+
+@pytest.mark.django_db
+def test_year_only_correction_marks_report_stale(auth_client, seeded):
+    analysis, ident = seeded
+    GeneratedReport.objects.create(analysis=analysis, report_path='r/x.pdf')
+    r = _patch(auth_client, analysis, ident, 'LEA 1234 25')
+    assert r.json()['plate']['year'] == '25'
+    analysis.refresh_from_db()
+    assert analysis.report_stale_at is not None
+
+
+@pytest.mark.django_db
+def test_corrected_at_uses_z_suffix(auth_client, seeded):
+    analysis, ident = seeded
+    r = _patch(auth_client, analysis, ident, 'ABC 123')
+    assert r.json()['plate']['corrected_at'].endswith('Z')
+
+
+@pytest.mark.django_db
+def test_patch_vehicle_of_another_analysis_is_404(auth_client, seeded, media_factory):  # noqa: F811
+    analysis, _ = seeded
+    second = make_analysis(auth_client.user,
+                           media_factory(auth_client.user, 'z.mp4'))
+    foreign = _identified(second, 3, text='ZZZ999')
+    assert _patch(auth_client, analysis, foreign, 'ABC123').status_code == 404
+
+
+@pytest.mark.django_db
+def test_patch_anonymous_is_401(api, seeded):
+    analysis, ident = seeded
+    assert _patch(api, analysis, ident, 'ABC123').status_code == 401
+
+
+@pytest.mark.django_db
+def test_analysis_list_plate_param_stays_own_only_for_admin(
+        user_factory, history_data):
+    from rest_framework.test import APIClient
+    admin = authenticate(APIClient(), user_factory(role='admin'))
+    r = admin.get('/api/analysis', {'plate': 'LEA1234'})
+    assert r.json()['results'] == []
+
+
+@pytest.mark.django_db
+def test_history_with_year_in_search_term(auth_client, history_data):
+    mine, _ = history_data
+    r = auth_client.get('/api/history', {'plate': 'LEA-1234-24'})
+    assert [x['analysis_id'] for x in r.json()['results']] == [
+        str(mine.analysis_id)]
+
+
+@pytest.mark.django_db
+def test_history_query_count_constant_with_identified_vehicles(
+        auth_client, media_factory, django_assert_num_queries):  # noqa: F811
+    for i in range(3):
+        a = make_analysis(auth_client.user,
+                          media_factory(auth_client.user, f'h{i}.mp4'))
+        _identified(a, 0)
+        _identified(a, 1, text='LEB5678')
+    with django_assert_num_queries(4):
+        r = auth_client.get('/api/history', {'page_size': 50})
+    assert r.json()['count'] == 3
+    assert r.json()['results'][0]['plates']

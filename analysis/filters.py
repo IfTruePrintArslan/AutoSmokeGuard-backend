@@ -34,7 +34,9 @@ from django.db.models.functions import Collate, Upper
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 
-from .models import STATUS_CHOICES, AnalysisResult, DetectedVehicle
+from .models import (
+    STATUS_CHOICES, AnalysisResult, DetectedVehicle, IdentifiedVehicle,
+)
 
 #: ICU's root-locale collation.  initdb creates it on every PostgreSQL built
 #: with ICU, which is the default from PostgreSQL 16 on (and what the
@@ -208,12 +210,15 @@ class AnalysisFilterSet(django_filters.FilterSet):
         if not value or not value.strip():
             return queryset
         # Lazy: keeps this module importable without the ML package.
-        from mlcore.plates.formats import normalise
-        needle = normalise(value)
+        from mlcore.plates.formats import normalise, split_year
+        # Search on the core: "LEA-1234-24" finds a stored "LEA1234".
+        needle, _year = split_year(normalise(value))
         if not needle:
             return queryset.none()
-        return queryset.filter(
-            identified_vehicles__plate_text__icontains=needle).distinct()
+        # Subquery, not a join + distinct (see the module docstring).
+        matching = IdentifiedVehicle.objects.filter(
+            plate_text__icontains=needle).values('analysis_id')
+        return queryset.filter(pk__in=matching)
 
     def filter_vehicle_type(self, queryset, name, value):
         """

@@ -304,8 +304,10 @@ class IdentifiedVehicleSerializer(serializers.ModelSerializer):
             'confidence': obj.plate_confidence,
             'source': obj.plate_source,
             'image': media_url(obj.plate_image_path),
-            'corrected_at': (obj.plate_corrected_at.isoformat()
-                             if obj.plate_corrected_at else None),
+            'corrected_at': (
+                serializers.DateTimeField().to_representation(
+                    obj.plate_corrected_at)
+                if obj.plate_corrected_at else None),
             'corrected_by': corrector.get_full_name() if corrector else None,
         }
 

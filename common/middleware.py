@@ -19,9 +19,10 @@ import json
 import logging
 import posixpath
 import time
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_plus
 
 from django.http import HttpResponseNotFound
+from django.utils.encoding import escape_uri_path
 
 logger = logging.getLogger('asg.request')
 media_logger = logging.getLogger('asg.media')
@@ -37,15 +38,17 @@ REDACTED_QUERY_PARAMS = frozenset({'plate'})
 
 def _loggable_path(request):
     """``request.get_full_path()`` with sensitive query values masked."""
+    # escape_uri_path: a decoded newline in the path must not reach the log.
+    path = escape_uri_path(request.path)
     query = request.META.get('QUERY_STRING', '')
     if not query:
-        return request.path
+        return path
     parts = []
     for pair in query.split('&'):
         key, sep, _value = pair.partition('=')
-        parts.append(f'{key}=[redacted]' if sep and key in REDACTED_QUERY_PARAMS
-                     else pair)
-    return f'{request.path}?{"&".join(parts)}'
+        redact = sep and unquote_plus(key).strip().lower() in REDACTED_QUERY_PARAMS
+        parts.append(f'{key}=[redacted]' if redact else pair)
+    return f'{path}?{"&".join(parts)}'
 
 
 class RequestLogMiddleware:

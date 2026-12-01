@@ -23,7 +23,9 @@ is filtered by owner and a mismatch falls out as a 404.  Returning 403 would
 confirm that somebody else's analysis exists.  Administrators may read and
 delete any single object (support work) but their *lists* and their dashboard
 stay scoped to their own rows, so "my numbers" never silently changes meaning
-when an account is promoted.
+when an account is promoted.  The one exception is the history screen's number
+plate search: an administrator who sends ``plate`` searches every user's
+analyses (without it, history stays their own).
 
 **Every response body is contract-shaped**, including failures: the standard
 ``{detail, code, errors}`` envelope from :mod:`common.exceptions`.  The
@@ -33,6 +35,7 @@ instead of showing a dead end.
 """
 import logging
 
+from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Prefetch
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
@@ -62,6 +65,8 @@ from .models import (
     STATUS_DONE,
     STATUS_QUEUED,
     AnalysisResult,
+    PLATE_SOURCE_AUTO,
+    PLATE_SOURCE_OFFICER,
     IdentifiedVehicle,
     SmokeRegion,
     public_severity,
@@ -95,7 +100,9 @@ def owned_analyses(user, allow_admin=False):
     Base queryset for one requester.
 
     ``allow_admin`` widens it to every row for administrators; it is passed
-    only by the single-object endpoints, never by a list or the dashboard.
+    only by the single-object endpoints and by the history view when an
+    administrator searches by ``plate`` -- never by a plain list or the
+    dashboard.
     """
     queryset = AnalysisResult.objects.all()
     if allow_admin and _is_admin(user):
@@ -473,7 +480,7 @@ class AnalysisListView(ListAPIView):
     filterset_class = AnalysisFilterSet
 
     def get_queryset(self):
-        """Own rows only — history is never widened for administrators."""
+        """Own rows only -- never widened for administrators (see HistoryView for the plate-search exception)."""
         return row_queryset(self.request.user).order_by('-created_at')
 
     @extend_schema(
@@ -557,6 +564,7 @@ class HistoryView(AnalysisListView):
         the default history stays "my analyses" for everyone.
         """
         user = self.request.user
+        # Plate search is the one place an administrator's list spans users.
         searching = bool(
             (self.request.query_params.get('plate') or '').strip())
         queryset = (
@@ -691,8 +699,6 @@ class AnalysisReportView(APIView):
                 'The report could not be generated.', 'report_failed',
                 http_status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-        AnalysisResult.objects.filter(pk=analysis.pk).update(
-            report_stale_at=None)
         return Response(report_payload(report, request=request),
                         status=http_status.HTTP_201_CREATED)
 
@@ -711,7 +717,8 @@ class IdentifiedVehiclePlateView(APIView):
         description=(
             'Sets the plate text by hand (`source` becomes `officer`). The '
             'input is normalised; an empty or blank string reverts to the '
-            'automatic reading. If a report already exists it is marked '
+            'automatic reading (the current `plate_year` is kept: there is '
+            'no separate automatic year). If a report already exists it is marked '
             'stale (`report_stale`) until regenerated.'
         ),
         request=PlateCorrectionSerializer,
@@ -733,27 +740,29 @@ class IdentifiedVehiclePlateView(APIView):
         body.is_valid(raise_exception=True)
         data = body.validated_data
 
-        before = vehicle.plate_text
-        now = timezone.now()
-        if data['revert']:
-            vehicle.plate_text = vehicle.plate_text_auto
-            vehicle.plate_source = 'auto'
-            vehicle.plate_corrected_by = None
-            vehicle.plate_corrected_at = None
-        else:
-            vehicle.plate_text = data['text']
-            if data['year']:
-                vehicle.plate_year = data['year']
-            vehicle.plate_source = 'officer'
-            vehicle.plate_corrected_by = request.user
-            vehicle.plate_corrected_at = now
-        vehicle.save(update_fields=[
-            'plate_text', 'plate_year', 'plate_source',
-            'plate_corrected_by', 'plate_corrected_at'])
+        before = (vehicle.plate_text, vehicle.plate_year)
+        with transaction.atomic():
+            now = timezone.now()
+            if data['revert']:
+                vehicle.plate_text = vehicle.plate_text_auto
+                vehicle.plate_source = PLATE_SOURCE_AUTO
+                vehicle.plate_corrected_by = None
+                vehicle.plate_corrected_at = None
+            else:
+                vehicle.plate_text = data['text']
+                if data['year']:
+                    vehicle.plate_year = data['year']
+                vehicle.plate_source = PLATE_SOURCE_OFFICER
+                vehicle.plate_corrected_by = request.user
+                vehicle.plate_corrected_at = now
+            vehicle.save(update_fields=[
+                'plate_text', 'plate_year', 'plate_source',
+                'plate_corrected_by', 'plate_corrected_at'])
 
-        if vehicle.plate_text != before and hasattr(analysis, 'report'):
-            analysis.report_stale_at = now
-            analysis.save(update_fields=['report_stale_at'])
+            if ((vehicle.plate_text, vehicle.plate_year) != before
+                    and hasattr(analysis, 'report')):
+                analysis.report_stale_at = now
+                analysis.save(update_fields=['report_stale_at'])
 
         # Never log the plate itself (privacy); ids only.
         logger.info('User %s corrected a plate on identified vehicle %s.',
