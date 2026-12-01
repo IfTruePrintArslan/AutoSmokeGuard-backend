@@ -46,6 +46,7 @@ class Migration(migrations.Migration):
                 ('plate_text_auto', models.CharField(blank=True, max_length=10)),
                 ('plate_text', models.CharField(blank=True, max_length=10)),
                 ('plate_year', models.CharField(blank=True, max_length=2)),
+                ('plate_year_auto', models.CharField(blank=True, max_length=2)),
                 ('plate_confidence', models.FloatField(blank=True, null=True)),
                 ('plate_box', models.JSONField(blank=True, help_text='Plate box in raw vehicle-crop pixels.', null=True)),
                 ('frames_read', models.IntegerField(default=0)),
@@ -59,7 +60,7 @@ class Migration(migrations.Migration):
                 'verbose_name': 'identified vehicle',
                 'verbose_name_plural': 'identified vehicles',
                 'db_table': 'analysis_identified_vehicle',
-                'ordering': ('analysis', 'track_index'),
+                'ordering': ('analysis_id', 'track_index'),
             },
         ),
         migrations.AddField(

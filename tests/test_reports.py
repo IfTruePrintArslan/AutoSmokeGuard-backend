@@ -1448,13 +1448,35 @@ class TestPlatesInPdf:
         assert 'Read automatically' not in text
 
     def test_pdf_plate_off_explains(self, auth_client):
+        from mlcore.pipeline import PLATE_REASON_OFF
         analysis = _make_analysis(
             auth_client.user, plate_run_status='off',
-            plate_run_reason='Plate reading was switched off for this analysis.')
+            plate_run_reason=PLATE_REASON_OFF)
         _populate_vehicles(analysis, 2)
         text = _report_text(analysis)
         assert 'Plate reading was switched off for this analysis.' in text
+        assert PLATE_REASON_OFF in text
         assert 'Plate readings are automatic' not in text
+
+    def test_pdf_unavailable_shows_friendly_then_technical_reason(self, auth_client):
+        from mlcore.plates.runtime import REASON_NO_RUNTIME
+        analysis = _make_analysis(
+            auth_client.user, plate_run_status='unavailable',
+            plate_run_reason=REASON_NO_RUNTIME)
+        text = _report_text(analysis)
+        assert 'Plate reading was not available for this analysis.' in text
+        assert REASON_NO_RUNTIME in text
+
+    def test_pdf_lists_officer_corrections_when_reading_did_not_run(self, auth_client):
+        user = auth_client.user
+        analysis = _make_analysis(user, plate_run_status='off')
+        _add_identified(
+            analysis, 0, 'ABC567', plate_text_auto='', plate_source='officer',
+            plate_corrected_by=user, plate_corrected_at=timezone.now())
+        text = _report_text(analysis)
+        assert 'Plate reading was switched off for this analysis.' in text
+        assert 'ABC-567' in text
+        assert 'Corrected by officer' in text
 
     def test_pdf_caps_identified_vehicles_at_50(self, auth_client):
         analysis = _make_analysis(auth_client.user, plate_run_status='ran')
@@ -1504,7 +1526,10 @@ class TestPlatesInPdf:
         outside = tmp_path / 'outside.jpg'
         Image.new('RGB', (100, 40), (1, 2, 3)).save(outside, format='JPEG')
         link = analysis_artifact_dir(analysis.analysis_id, 'plates') / 'evil.jpg'
-        link.symlink_to(outside)
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            pytest.skip('symlinks are not available here (Windows without privilege)')
         _add_identified(analysis, 0, 'LEA1234', plate_image_path=to_media_relative(link))
         assert 'No plate image' in _report_text(analysis)
 

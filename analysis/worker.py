@@ -77,6 +77,7 @@ signal is a ``BaseException``.
 """
 import atexit
 import logging
+import math
 import os
 import socket
 import sys
@@ -1083,6 +1084,10 @@ def _persist(analysis, result, output_dir):
             if status not in _PLATE_STATUSES:
                 status = 'skipped'
             confidence = plate.get('confidence')
+            if confidence is not None:
+                confidence = float(confidence)
+                if not math.isfinite(confidence):
+                    confidence = None
             row = IdentifiedVehicle(
                 analysis=analysis,
                 track_index=track_index,
@@ -1093,8 +1098,8 @@ def _persist(analysis, result, output_dir):
                 plate_text_auto=str(plate.get('text') or '')[:10],
                 plate_text=str(plate.get('text') or '')[:10],
                 plate_year=str(plate.get('year') or '')[:2],
-                plate_confidence=(None if confidence is None
-                                  else float(confidence)),
+                plate_year_auto=str(plate.get('year') or '')[:2],
+                plate_confidence=confidence,
                 plate_box=plate.get('box') or None,
                 frames_read=int(plate.get('frames_read') or 0),
             )

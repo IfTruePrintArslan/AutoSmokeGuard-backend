@@ -430,6 +430,7 @@ class IdentifiedVehicle(models.Model):
     plate_text_auto = models.CharField(max_length=10, blank=True)
     plate_text = models.CharField(max_length=10, blank=True)
     plate_year = models.CharField(max_length=2, blank=True)
+    plate_year_auto = models.CharField(max_length=2, blank=True)
     plate_confidence = models.FloatField(null=True, blank=True)
     plate_box = models.JSONField(
         null=True, blank=True,
@@ -449,13 +450,15 @@ class IdentifiedVehicle(models.Model):
 
     class Meta:
         db_table = 'analysis_identified_vehicle'
-        ordering = ('analysis', 'track_index')
+        ordering = ('analysis_id', 'track_index')
         constraints = [
             models.UniqueConstraint(
                 fields=['analysis', 'track_index'],
                 name='identified_vehicle_track_uniq'),
         ]
         indexes = [
+            # Serves exact/prefix lookups only; the history search uses
+            # icontains, which cannot use a b-tree index.
             models.Index(fields=['plate_text'],
                          name='identified_plate_text_idx'),
         ]

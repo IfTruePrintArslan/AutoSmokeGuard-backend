@@ -44,7 +44,9 @@ from .models import (
     VEHICLE_TYPE_CHOICES,
     PLATE_READ,
     PLATE_SKIPPED,
+    PLATE_SOURCE_CHOICES,
     PLATE_SOURCE_OFFICER,
+    PLATE_STATUS_CHOICES,
     PLATE_UNCERTAIN,
     AnalysisResult,
     DetectedVehicle,
@@ -251,9 +253,10 @@ class PlateSerializer(serializers.Serializer):
     display = serializers.CharField()
     text_auto = serializers.CharField()
     year = serializers.CharField()
-    status = serializers.CharField()
+    year_auto = serializers.CharField()
+    status = serializers.ChoiceField(choices=PLATE_STATUS_CHOICES)
     confidence = serializers.FloatField(allow_null=True)
-    source = serializers.CharField()
+    source = serializers.ChoiceField(choices=PLATE_SOURCE_CHOICES)
     image = serializers.CharField(allow_null=True)
     corrected_at = serializers.DateTimeField(allow_null=True)
     corrected_by = serializers.CharField(allow_null=True)
@@ -300,6 +303,7 @@ class IdentifiedVehicleSerializer(serializers.ModelSerializer):
             'display': plate_display(obj.plate_text),
             'text_auto': obj.plate_text_auto,
             'year': obj.plate_year,
+            'year_auto': obj.plate_year_auto,
             'status': obj.plate_status,
             'confidence': obj.plate_confidence,
             'source': obj.plate_source,
@@ -322,6 +326,17 @@ class PlateCorrectionSerializer(serializers.Serializer):
     """Body of ``PATCH .../identified-vehicles/{id}/plate``."""
 
     plate_text = serializers.CharField(allow_blank=True, trim_whitespace=False)
+
+    # The body is required even on PATCH.  drf-spectacular marks a PATCH
+    # serializer ``partial`` (every field optional, "Patched" component);
+    # this one is never partial, so ignore that assignment.
+    @property
+    def partial(self):
+        return False
+
+    @partial.setter
+    def partial(self, value):
+        pass
 
     def validate(self, attrs):
         raw = attrs['plate_text']
@@ -389,6 +404,14 @@ class AnalysisRowSerializer(serializers.ModelSerializer):
         return ReportBriefSerializer(report).data
 
 
+class HistoryPlateSerializer(serializers.Serializer):
+    """A plate on a history row: never shown without its status."""
+
+    display = serializers.CharField()
+    status = serializers.ChoiceField(choices=PLATE_STATUS_CHOICES)
+    source = serializers.ChoiceField(choices=PLATE_SOURCE_CHOICES)
+
+
 class HistoryRowSerializer(AnalysisRowSerializer):
     """
     History row: the list shape plus the owner and up to five plates.
@@ -407,14 +430,22 @@ class HistoryRowSerializer(AnalysisRowSerializer):
     def get_owner(self, analysis) -> str:
         return analysis.user.get_full_name()
 
-    def get_plates(self, analysis) -> list[str]:
-        shown = []
+    @extend_schema_field(HistoryPlateSerializer(many=True))
+    def get_plates(self, analysis):
+        """Up to five distinct plates, each with the status it carries."""
+        shown, seen = [], set()
         for iv in analysis.identified_vehicles.all():
             if not iv.plate_text:
                 continue
-            if (iv.plate_status in (PLATE_READ, PLATE_UNCERTAIN)
+            if not (iv.plate_status in (PLATE_READ, PLATE_UNCERTAIN)
                     or iv.plate_source == PLATE_SOURCE_OFFICER):
-                shown.append(plate_display(iv.plate_text))
+                continue
+            display = plate_display(iv.plate_text)
+            if display in seen:
+                continue
+            seen.add(display)
+            shown.append({'display': display, 'status': iv.plate_status,
+                          'source': iv.plate_source})
             if len(shown) == 5:
                 break
         return shown
@@ -460,8 +491,14 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
         }
 
     def get_report_stale(self, analysis) -> bool:
-        """A plate was corrected after the PDF was rendered."""
-        return analysis.report_stale_at is not None
+        """A plate was corrected and a PDF exists that does not reflect it.
+
+        ``report_stale_at`` is stamped on every effective correction and
+        cleared when a render that began after it finishes, so "stamp set and
+        a report exists" is exactly "the PDF is out of date".
+        """
+        return (analysis.report_stale_at is not None
+                and self._report_of(analysis) is not None)
 
     @staticmethod
     def _runtime(analysis):

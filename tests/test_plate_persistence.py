@@ -87,7 +87,7 @@ def test_worker_persists_identified_vehicles_and_links_detections(
     read = rows[0]
     assert read.plate_text == read.plate_text_auto == 'LEB1234'
     assert read.plate_status == 'read'
-    assert read.plate_year == '24'
+    assert read.plate_year == read.plate_year_auto == '24'
     assert read.plate_source == 'auto'
     assert read.frames_read == 3
     assert read.plate_box == {'x1': 1, 'y1': 2, 'x2': 30, 'y2': 12}
@@ -230,3 +230,13 @@ def test_duplicate_track_first_wins_and_unknown_status_coerced(
     assert len(rows) == 2
     assert rows[0].plate_text == 'LEB1234'
     assert rows[1].plate_status == 'skipped'
+
+
+@pytest.mark.django_db
+def test_non_finite_confidence_is_stored_as_null(running_analysis, tmp_path):
+    result = plated_result()
+    result['identified_vehicles'][0]['plate']['confidence'] = float('nan')
+    result['identified_vehicles'][1]['plate']['confidence'] = float('inf')
+    assert _run_persist(running_analysis, result, tmp_path)
+    rows = {r.track_index: r for r in running_analysis.identified_vehicles.all()}
+    assert rows[0].plate_confidence is None and rows[1].plate_confidence is None

@@ -345,8 +345,10 @@ def generate_report_for_analysis(analysis, force=False):
         set_report_status(analysis, REPORT_READY)
         # Clear only a staleness the new PDF already reflects: a correction
         # that landed while it rendered has a later timestamp and survives.
+        # Strictly earlier (``lt``): on a coarse clock (Windows ticks every
+        # ~15.6 ms) an equal timestamp stays marked stale -- the safe side.
         type(analysis).objects.filter(
-            pk=analysis.pk, report_stale_at__lte=render_started_at,
+            pk=analysis.pk, report_stale_at__lt=render_started_at,
         ).update(report_stale_at=None)
 
         log = logger.warning if elapsed > REPORT_BUDGET_SECONDS else logger.info

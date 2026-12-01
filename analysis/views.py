@@ -36,7 +36,7 @@ instead of showing a dead end.
 import logging
 
 from django.db import transaction
-from django.db.models import Count, Exists, OuterRef, Prefetch
+from django.db.models import Count, Exists, Q, OuterRef, Prefetch
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
@@ -572,8 +572,12 @@ class HistoryView(AnalysisListView):
             .select_related('user')
             .prefetch_related(
                 Prefetch('identified_vehicles',
-                         queryset=IdentifiedVehicle.objects.order_by(
-                             'track_index')))
+                         queryset=IdentifiedVehicle.objects.filter(
+                             Q(plate_source=PLATE_SOURCE_OFFICER)
+                             | ~Q(plate_text='')).only(
+                             'id', 'analysis_id', 'track_index',
+                             'plate_text', 'plate_status',
+                             'plate_source').order_by('track_index')))
         )
         return queryset.order_by('-created_at')
 
@@ -717,8 +721,8 @@ class IdentifiedVehiclePlateView(APIView):
         description=(
             'Sets the plate text by hand (`source` becomes `officer`). The '
             'input is normalised; an empty or blank string reverts to the '
-            'automatic reading (the current `plate_year` is kept: there is '
-            'no separate automatic year). If a report already exists it is marked '
+            'automatic reading and year. An officer plate without a year '
+            'means no year. If a report already exists it is marked '
             'stale (`report_stale`) until regenerated.'
         ),
         request=PlateCorrectionSerializer,
@@ -740,18 +744,20 @@ class IdentifiedVehiclePlateView(APIView):
         body.is_valid(raise_exception=True)
         data = body.validated_data
 
-        before = (vehicle.plate_text, vehicle.plate_year)
+        before = (vehicle.plate_text, vehicle.plate_year,
+                  vehicle.plate_source)
         with transaction.atomic():
             now = timezone.now()
             if data['revert']:
                 vehicle.plate_text = vehicle.plate_text_auto
+                vehicle.plate_year = vehicle.plate_year_auto
                 vehicle.plate_source = PLATE_SOURCE_AUTO
                 vehicle.plate_corrected_by = None
                 vehicle.plate_corrected_at = None
             else:
                 vehicle.plate_text = data['text']
-                if data['year']:
-                    vehicle.plate_year = data['year']
+                # A plate typed without a year means "no year".
+                vehicle.plate_year = data['year']
                 vehicle.plate_source = PLATE_SOURCE_OFFICER
                 vehicle.plate_corrected_by = request.user
                 vehicle.plate_corrected_at = now
@@ -759,8 +765,10 @@ class IdentifiedVehiclePlateView(APIView):
                 'plate_text', 'plate_year', 'plate_source',
                 'plate_corrected_by', 'plate_corrected_at'])
 
-            if ((vehicle.plate_text, vehicle.plate_year) != before
-                    and hasattr(analysis, 'report')):
+            # Stamped on every effective change, whether or not a report
+            # exists yet; the API only reports it stale once one does.
+            if ((vehicle.plate_text, vehicle.plate_year,
+                 vehicle.plate_source) != before):
                 analysis.report_stale_at = now
                 analysis.save(update_fields=['report_stale_at'])
 

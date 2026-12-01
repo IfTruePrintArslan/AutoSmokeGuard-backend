@@ -36,6 +36,16 @@ IGNORED_PREFIXES = ('/static/', '/media/', '/favicon.ico')
 REDACTED_QUERY_PARAMS = frozenset({'plate'})
 
 
+def redact_query_string(query):
+    """Mask the values of :data:`REDACTED_QUERY_PARAMS` (keys may be encoded)."""
+    parts = []
+    for pair in query.split('&'):
+        key, sep, _value = pair.partition('=')
+        redact = sep and unquote_plus(key).strip().lower() in REDACTED_QUERY_PARAMS
+        parts.append(f'{key}=[redacted]' if redact else pair)
+    return '&'.join(parts)
+
+
 def _loggable_path(request):
     """``request.get_full_path()`` with sensitive query values masked."""
     # escape_uri_path: a decoded newline in the path must not reach the log.
@@ -43,12 +53,7 @@ def _loggable_path(request):
     query = request.META.get('QUERY_STRING', '')
     if not query:
         return path
-    parts = []
-    for pair in query.split('&'):
-        key, sep, _value = pair.partition('=')
-        redact = sep and unquote_plus(key).strip().lower() in REDACTED_QUERY_PARAMS
-        parts.append(f'{key}=[redacted]' if redact else pair)
-    return f'{path}?{"&".join(parts)}'
+    return f'{path}?{redact_query_string(query)}'
 
 
 class RequestLogMiddleware:

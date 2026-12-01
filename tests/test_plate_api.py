@@ -18,7 +18,7 @@ def _identified(analysis, track=0, text='LEA1234', **kw):
         analysis=analysis, track_index=track, vehicle_type='car',
         crop_path=f'crops/id{track}.jpg', plate_image_path=f'plates/p{track}.jpg',
         plate_status='read', plate_text_auto=text, plate_text=text,
-        plate_year='24', plate_confidence=0.9,
+        plate_year='24', plate_year_auto='24', plate_confidence=0.9,
     )
     fields.update(kw)
     return IdentifiedVehicle.objects.create(**fields)
@@ -76,6 +76,7 @@ def test_detail_lists_identified_vehicles_with_signed_urls(auth_client, media):
     assert a['plate']['display'] == 'LEA-1234'
     assert a['plate']['text_auto'] == 'LEA1234'
     assert a['plate']['year'] == '24' and a['plate']['status'] == 'read'
+    assert a['plate']['year_auto'] == '24'
     assert a['plate']['source'] == 'auto'
     assert a['plate']['corrected_at'] is None and a['plate']['corrected_by'] is None
     assert rows[1]['plate']['image'] is None
@@ -116,6 +117,13 @@ def test_patch_plate_keeps_year_and_allows_personalised(auth_client, seeded):
     r = _patch(auth_client, analysis, ident, 'LEB 1234 25')
     assert r.json()['plate']['text'] == 'LEB1234'
     assert r.json()['plate']['year'] == '25'
+    # A plate typed without a year means no year.
+    r = _patch(auth_client, analysis, ident, 'LEB 1234')
+    assert r.json()['plate']['year'] == ''
+    assert r.json()['plate']['year_auto'] == '24'
+    # Reverting restores the automatic year.
+    r = _patch(auth_client, analysis, ident, '')
+    assert r.json()['plate']['year'] == '24'
 
 
 @pytest.mark.django_db
@@ -166,10 +174,12 @@ def test_patch_unknown_identified_vehicle_is_404(auth_client, seeded):
 def test_patch_marks_report_stale_and_regenerate_clears(
         auth_client, seeded, monkeypatch):
     analysis, ident = seeded
-    # No report yet: a correction does not mark anything stale.
+    # No report yet: the change is stamped, but nothing is "stale" to show.
     _patch(auth_client, analysis, ident, 'ABC 123')
     analysis.refresh_from_db()
-    assert analysis.report_stale_at is None
+    assert analysis.report_stale_at is not None
+    body = auth_client.get(f'/api/analysis/{analysis.analysis_id}').json()
+    assert body['report_stale'] is False
 
     report = GeneratedReport.objects.create(
         analysis=analysis, report_path='reports/x.pdf')
@@ -228,7 +238,10 @@ def test_history_rows_carry_owner_and_plates(auth_client, history_data):
     rows = auth_client.get('/api/history').json()['results']
     row = rows[0]
     assert row['owner']
-    assert sorted(row['plates']) == ['LEA-1234', 'OFC-1']
+    assert sorted(row['plates'], key=lambda p: p['display']) == [
+        {'display': 'LEA-1234', 'status': 'read', 'source': 'auto'},
+        {'display': 'OFC-1', 'status': 'unreadable', 'source': 'officer'},
+    ]
 
 
 @pytest.mark.django_db
@@ -299,7 +312,14 @@ def test_loggable_path_has_no_raw_newline():
 @pytest.mark.django_db
 def test_report_regeneration_keeps_correction_made_while_rendering(
         auth_client, seeded, monkeypatch):
+    from datetime import timedelta
+    from django.utils import timezone as dj_timezone
     from reports import services as report_services
+    # Strictly increasing clock: independent of the platform's tick size.
+    real_now, ticks = dj_timezone.now, iter(range(1, 10_000))
+    monkeypatch.setattr(
+        dj_timezone, 'now',
+        lambda: real_now() + timedelta(microseconds=next(ticks)))
     analysis, ident = seeded
     GeneratedReport.objects.create(analysis=analysis, report_path='r/x.pdf')
     _patch(auth_client, analysis, ident, 'ABC 123')      # stale before render
@@ -388,3 +408,72 @@ def test_history_query_count_constant_with_identified_vehicles(
         r = auth_client.get('/api/history', {'page_size': 50})
     assert r.json()['count'] == 3
     assert r.json()['results'][0]['plates']
+
+
+# ---------------------------------------------------------------------------
+# PR 2 fix wave
+# ---------------------------------------------------------------------------
+
+def test_django_server_filter_redacts_plate_in_runserver_record():
+    from common.logging_filters import RedactQueryParams
+    record = logging.LogRecord(
+        'django.server', logging.INFO, __file__, 1,
+        '"%s" %s %s',
+        ('GET /api/history?%70late=LEA-1234&page=2 HTTP/1.1', '200', '123'),
+        None)
+    assert RedactQueryParams().filter(record) is True
+    line = record.getMessage()
+    assert 'LEA-1234' not in line
+    assert 'page=2' in line and line.startswith('"GET /api/history?')
+    plain = logging.LogRecord(
+        'django.server', logging.INFO, __file__, 1,
+        '"GET /api/history?plate=LEA-1234 HTTP/1.1" 200 123', None, None)
+    RedactQueryParams().filter(plain)
+    assert 'LEA-1234' not in plain.getMessage()
+
+
+def test_django_server_logger_has_the_filter_configured():
+    server = logging.getLogger('django.server')
+    assert any(type(f).__name__ == 'RedactQueryParams' for f in server.filters)
+
+
+@pytest.mark.django_db
+def test_history_plates_are_deduped_and_capped(auth_client, media):  # noqa: F811
+    analysis = make_analysis(auth_client.user, media)
+    for i in range(8):
+        _identified(analysis, i, text=f'AB{i}{i}')
+    _identified(analysis, 20, text='AB00')            # duplicate display
+    row = auth_client.get('/api/history').json()['results'][0]
+    displays = [p['display'] for p in row['plates']]
+    assert len(displays) == 5 and len(set(displays)) == 5
+    assert all(set(p) == {'display', 'status', 'source'} for p in row['plates'])
+
+
+@pytest.mark.django_db
+def test_report_stale_requires_an_existing_report(auth_client, seeded):
+    analysis, ident = seeded
+    _patch(auth_client, analysis, ident, 'ABC 123')
+    url = f'/api/analysis/{analysis.analysis_id}'
+    assert auth_client.get(url).json()['report_stale'] is False
+    GeneratedReport.objects.create(analysis=analysis, report_path='r/x.pdf')
+    assert auth_client.get(url).json()['report_stale'] is True
+
+
+@pytest.mark.django_db
+def test_source_only_change_marks_stale(auth_client, seeded):
+    analysis, ident = seeded
+    GeneratedReport.objects.create(analysis=analysis, report_path='r/x.pdf')
+    # Same text and year as the automatic reading, but now officer-confirmed.
+    _patch(auth_client, analysis, ident, 'LEA 1234 24')
+    analysis.refresh_from_db()
+    assert analysis.report_stale_at is not None
+
+
+def test_patch_body_is_required_in_openapi(api):
+    from drf_spectacular.generators import SchemaGenerator
+    schema = SchemaGenerator().get_schema(request=None, public=True)
+    comp = schema['components']['schemas']['PlateCorrectionRequest']
+    assert comp['required'] == ['plate_text']
+    plate = schema['components']['schemas']['Plate']
+    assert 'PlateStatusEnum' in str(plate['properties']['status'])
+    assert 'PlateSourceEnum' in str(plate['properties']['source'])

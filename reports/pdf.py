@@ -85,7 +85,14 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from analysis.models import IdentifiedVehicle, SmokeRegion, public_severity
+from analysis.models import (
+    PLATE_READ,
+    PLATE_SOURCE_OFFICER,
+    PLATE_UNCERTAIN,
+    IdentifiedVehicle,
+    SmokeRegion,
+    public_severity,
+)
 from common.storage import analysis_artifact_dir, from_media_relative
 
 logger = logging.getLogger('asg.reports')
@@ -1167,11 +1174,11 @@ def _plate_cell(identified):
     if identified is None:
         return '\u2014'
     marker = None
-    if identified.plate_source == 'officer' and identified.plate_text:
+    if identified.plate_source == PLATE_SOURCE_OFFICER and identified.plate_text:
         marker = 'officer'
-    elif identified.plate_status == 'read':
+    elif identified.plate_status == PLATE_READ:
         marker = 'auto'
-    elif identified.plate_status == 'uncertain':
+    elif identified.plate_status == PLATE_UNCERTAIN:
         marker = 'uncertain'
     if marker is None or not identified.plate_text:
         return '\u2014'
@@ -1179,7 +1186,7 @@ def _plate_cell(identified):
 
 
 def _plate_status_label(identified):
-    if identified.plate_source == 'officer':
+    if identified.plate_source == PLATE_SOURCE_OFFICER:
         who = ''
         corrector = identified.plate_corrected_by
         if corrector is not None:
@@ -1232,20 +1239,28 @@ def _identified_vehicles_section(analysis):
     styles = _styles()
     status = analysis.plate_run_status
     if status != 'ran':
-        if not status:
-            line = 'Plate reading did not run for this analysis.'
-        else:
-            line = (analysis.plate_run_reason
-                    or _PLATE_RUN_DEFAULT_REASONS.get(status, 'Plate reading did not run for this analysis.'))
-        return _kept_with_heading('Identified vehicles', styles, [
-            Paragraph(_esc(line), styles['muted']),
-        ])
-
-    smoking = IdentifiedVehicle.objects.filter(analysis=analysis).filter(
-        Exists(SmokeRegion.objects.filter(vehicle__identified_vehicle=OuterRef('pk')))
-    ).select_related('plate_corrected_by')
-    total = smoking.count()
-    lead = [Paragraph(PLATE_DISCLAIMER, styles['muted']), Spacer(1, 2 * mm)]
+        # Always the friendly sentence; the technical reason (when there is
+        # one) follows in caption style.
+        line = _PLATE_RUN_DEFAULT_REASONS.get(
+            status, 'Plate reading did not run for this analysis.')
+        lead = [Paragraph(_esc(line), styles['muted'])]
+        if analysis.plate_run_reason:
+            lead.append(Paragraph(_esc(analysis.plate_run_reason), styles['caption']))
+        # Officer corrections are authoritative whether or not the automatic
+        # reader ran, so they are still listed.
+        smoking = IdentifiedVehicle.objects.filter(
+            analysis=analysis, plate_source=PLATE_SOURCE_OFFICER,
+        ).select_related('plate_corrected_by')
+        total = smoking.count()
+        if total == 0:
+            return _kept_with_heading('Identified vehicles', styles, lead)
+        lead.append(Spacer(1, 2 * mm))
+    else:
+        smoking = IdentifiedVehicle.objects.filter(analysis=analysis).filter(
+            Exists(SmokeRegion.objects.filter(vehicle__identified_vehicle=OuterRef('pk')))
+        ).select_related('plate_corrected_by')
+        total = smoking.count()
+        lead = [Paragraph(PLATE_DISCLAIMER, styles['muted']), Spacer(1, 2 * mm)]
     if total == 0:
         return _kept_with_heading('Identified vehicles', styles, lead + [
             Paragraph('No identified vehicle had smoke detected.', styles['muted']),
@@ -1268,8 +1283,8 @@ def _identified_vehicles_section(analysis):
         plate_img = _artifact_image(analysis, ident.plate_image_path, plate_w, 400)
         crop_img = _artifact_image(analysis, ident.crop_path, crop_w, 300)
         shown = _esc(_plate_display(ident.plate_text)) if ident.plate_text else '\u2014'
-        officer = ident.plate_source == 'officer'
-        uncertain = ident.plate_status == 'uncertain' and not officer
+        officer = ident.plate_source == PLATE_SOURCE_OFFICER
+        uncertain = ident.plate_status == PLATE_UNCERTAIN and not officer
         if uncertain:
             head = Paragraph(f'{shown} (unverified)', styles['body'])
             caption_style = styles['caption_warn']

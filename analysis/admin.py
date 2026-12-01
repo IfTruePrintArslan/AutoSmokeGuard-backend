@@ -49,8 +49,9 @@ class IdentifiedVehicleInline(admin.TabularInline):
     extra = 0
     can_delete = False
     fields = ('track_index', 'vehicle_type', 'plate_status', 'plate_text',
-              'plate_year', 'plate_confidence', 'plate_source',
-              'frames_read')
+              'plate_text_auto', 'plate_year', 'plate_year_auto',
+              'plate_confidence', 'plate_source', 'plate_corrected_by',
+              'plate_corrected_at', 'frames_read')
     readonly_fields = fields
 
     def has_add_permission(self, request, obj=None):
@@ -116,7 +117,8 @@ class DetectedVehicleAdmin(admin.ModelAdmin):
     list_select_related = ('analysis',)
     autocomplete_fields = ('analysis',)
     inlines = (SmokeRegionInline,)
-    readonly_fields = ('vehicle_id', 'bounding_box', 'crop_path')
+    readonly_fields = ('vehicle_id', 'bounding_box', 'crop_path',
+                       'identified_vehicle')
 
 
 @admin.register(SmokeRegion)
