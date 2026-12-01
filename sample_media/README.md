@@ -18,6 +18,7 @@ or run `python -m mlcore.selftest` to analyse all of them at once.
 | `sample_car_clean.mp4` | ~6 s, 640x480, 20 fps. Same construction over a real street photo with a car, **no smoke added**. | Vehicles detected; **no smoke regions** (a stray low-severity hit is tolerated, see the self-test tolerance). |
 | `sample_bus_smoking.jpg` | The real `bus.jpg` street photo with a synthesised plume composited at the rear of the bus. | One bus detected; **at least one smoke region**. |
 | `sample_street_clean.jpg` | An unmodified real COCO128 street photo. Nothing has been added or removed. | Vehicles detected; **no smoke regions**. |
+| `sample_car_smoking_plate.jpg` | A real Pakistani car and plate (CC0 photo), with a **synthetic** plume composited at the tailpipe ("real plate, synthetic smoke"). Not built by default; see `SOURCES.md` for the source, author and licence, and `--plate-source` below. | One car with **smoke**; the plate stage returns a `read`/`uncertain` plate (the self-test asserts this for any file named `*_plate*`). |
 
 ## Provenance
 
@@ -33,6 +34,8 @@ or run `python -m mlcore.selftest` to analyse all of them at once.
 ```bash
 python tools/make_samples.py            # rebuild everything
 python tools/make_samples.py --seed 7   # different plume shapes
+# also rebuild the number-plate sample from the CC0 photo named in SOURCES.md:
+python tools/make_samples.py --plate-source ml_assets/datasets/pk_plate_det/images/5f7b2ded-DSC_0870_JPG.rf.f2e1b0fe0e481ece2b62c7ed5d620c02.jpg
 ```
 
 Videos are written with the `mp4v` fourcc. The generator tries `mp4v`,

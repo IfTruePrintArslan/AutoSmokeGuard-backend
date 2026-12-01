@@ -10,6 +10,11 @@ vehicle detector has genuine vehicles to find, with the smoke plumes
 * ``sample_bus_smoking.jpg``    the real ``bus.jpg`` with an exhaust plume
 * ``sample_street_clean.jpg``   an unmodified COCO128 street photo
 
+A fifth, optional artifact is ``sample_car_smoking_plate.jpg``: a CC0
+photograph of a Pakistani car with a legible number plate and a synthetic plume (see
+``build_plate_sample`` and ``sample_media/SOURCES.md``).  It is built only when
+``--plate-source`` is given, because the source photograph is not tracked.
+
 Motion in the videos comes from a slow pan-and-zoom over the still photograph,
 which is enough for YOLO to keep detecting the vehicle while the plume boils.
 
@@ -696,6 +701,58 @@ def build_image_sample(
     return info
 
 
+#: Sooty-black plume, the look of an unburnt-diesel exhaust.  Measured on the
+#: chosen photograph: smoke is confirmed on the car and the plate read is
+#: unchanged for both dark and pale plumes and for seeds 5 and 6.
+PLATE_SAMPLE_SMOKE_BGR = (45.0, 45.0, 45.0)
+PLATE_SAMPLE_SEED = 6
+
+
+def build_plate_sample(source_image: Path, out_path: Path, detector: VehicleDetector) -> dict[str, Any]:
+    """Write ``sample_car_smoking_plate.jpg``: real car and plate, synthetic plume.
+
+    The photograph is a real Pakistani car with a legible plate (CC0 Kaggle
+    set, see ``sample_media/SOURCES.md``) that shows no smoke of its own.  A
+    plume is composited at the car's tailpipe; nothing else is changed.
+
+    Args:
+        source_image: The photograph (``5f7b2ded-DSC_0870_JPG...`` of the set).
+        out_path: Destination ``.jpg``.
+        detector: Vehicle detector used to anchor the plume.
+
+    Returns:
+        A manifest entry.
+    """
+    image = cv2.imread(str(source_image), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError(f"Could not read source photo {source_image}")
+    vehicle = _pick_vehicle(detector, image, prefer=("car",))
+    if vehicle is None:
+        raise RuntimeError(f"No vehicle detected in {source_image.name}.")
+    box = {k: float(v) for k, v in vehicle["bbox"].items()}
+    plume = AnimatedPlume(np.random.default_rng(PLATE_SAMPLE_SEED))
+    length_px = box["w"] * 1.05
+    side_fx, angle, _coverage = choose_placement(
+        plume, image.shape[:2], box, length_px=length_px, phase=0.37, opacity=0.92
+    )
+    alpha = plume.render(
+        image.shape[:2], _anchor_for(box, side_fx, image.shape[:2]), angle,
+        length_px=length_px, phase=0.37, opacity=0.92,
+    )
+    image = composite_plume(image, alpha, PLATE_SAMPLE_SMOKE_BGR)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(out_path), image, [int(cv2.IMWRITE_JPEG_QUALITY), 90]):
+        raise RuntimeError(f"Could not write {out_path}")
+    return {
+        "path": str(out_path),
+        "source_photo": source_image.name,
+        "size": f"{image.shape[1]}x{image.shape[0]}",
+        "smoke": True,
+        "seed_vehicle": vehicle["vehicle_type"],
+    }
+
+
 README_TEMPLATE = """# AutoSmokeGuard sample media
 
 Test fixtures for the analysis pipeline. Drop any of these into the uploader,
@@ -716,6 +773,7 @@ or run `python -m mlcore.selftest` to analyse all of them at once.
 | `{car_video}` | ~{seconds:.0f} s, {video_size}, {fps} fps. Same construction over a real street photo with a car, **no smoke added**. | Vehicles detected; **no smoke regions** (a stray low-severity hit is tolerated, see the self-test tolerance). |
 | `{bus_image}` | The real `bus.jpg` street photo with a synthesised plume composited at the rear of the bus. | One bus detected; **at least one smoke region**. |
 | `{street_image}` | An unmodified real COCO128 street photo. Nothing has been added or removed. | Vehicles detected; **no smoke regions**. |
+| `sample_car_smoking_plate.jpg` | A real Pakistani car and plate (CC0 photo), with a **synthetic** plume composited at the tailpipe ("real plate, synthetic smoke"). Not built by default; see `SOURCES.md` for the source, author and licence, and `--plate-source` below. | One car with **smoke**; the plate stage returns a `read`/`uncertain` plate (the self-test asserts this for any file named `*_plate*`). |
 
 ## Provenance
 
@@ -728,6 +786,8 @@ or run `python -m mlcore.selftest` to analyse all of them at once.
 ```bash
 python tools/make_samples.py            # rebuild everything
 python tools/make_samples.py --seed 7   # different plume shapes
+# also rebuild the number-plate sample from the CC0 photo named in SOURCES.md:
+python tools/make_samples.py --plate-source ml_assets/datasets/pk_plate_det/images/5f7b2ded-DSC_0870_JPG.rf.f2e1b0fe0e481ece2b62c7ed5d620c02.jpg
 ```
 
 Videos are written with the `{fourcc}` fourcc. The generator tries `mp4v`,
@@ -762,8 +822,14 @@ class MissingSourcesError(RuntimeError):
         )
 
 
-def build_all(out_dir: Path = SAMPLE_MEDIA_DIR, seed: int = 20240921) -> dict[str, Any]:
+def build_all(
+    out_dir: Path = SAMPLE_MEDIA_DIR,
+    seed: int = 20240921,
+    plate_source: Path | None = None,
+) -> dict[str, Any]:
     """Generate every sample file plus the folder README.
+
+    ``plate_source`` additionally rebuilds ``sample_car_smoking_plate.jpg``.
 
     Returns:
         A manifest describing what was written.
@@ -805,6 +871,11 @@ def build_all(out_dir: Path = SAMPLE_MEDIA_DIR, seed: int = 20240921) -> dict[st
         sources["street_image"], out_dir / "sample_street_clean.jpg", detector, with_smoke=False, seed=seed + 37
     )
 
+    if plate_source is not None:
+        results["plate_image"] = build_plate_sample(
+            Path(plate_source), out_dir / "sample_car_smoking_plate.jpg", detector
+        )
+
     provenance = "\n".join(
         f"| `{Path(results[key]['path']).name}` | `{results[key]['source_photo']}` |"
         for key in ("truck_video", "car_video", "bus_image", "street_image")
@@ -842,11 +913,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--out", type=str, default=str(SAMPLE_MEDIA_DIR))
     parser.add_argument("--seed", type=int, default=20240921)
+    parser.add_argument(
+        "--plate-source", type=str, default=None,
+        help="source photo (see sample_media/SOURCES.md); also rebuilds sample_car_smoking_plate.jpg",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     try:
-        manifest = build_all(Path(args.out), seed=args.seed)
+        manifest = build_all(
+            Path(args.out), seed=args.seed,
+            plate_source=Path(args.plate_source) if args.plate_source else None,
+        )
     except MissingSourcesError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

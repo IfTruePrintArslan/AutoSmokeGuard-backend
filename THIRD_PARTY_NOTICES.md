@@ -166,6 +166,16 @@ authoritative provenance table.
   alongside the AGPL-3.0-licensed `ultralytics` package. Treated here as a
   test/demonstration fixture, not redistributed as a standalone dataset.
 
+## Number-plate demo photo — `sample_media/sample_car_smoking_plate.jpg`
+
+- **What it is / where it's used:** one photograph from the Kaggle set
+  `muhammadaizaz1/pakistani-number-plates-yolov11` (a Pakistani car with a
+  legible plate, no smoke of its own) plus a **synthetic** exhaust plume
+  composited by `tools/make_samples.py` ("real Pakistani car and plate,
+  synthetic smoke"). Used to demonstrate and self-test number-plate reading.
+- **Licence:** CC0 1.0 (public domain dedication) as published on Kaggle; no
+  attribution required. Details in `sample_media/SOURCES.md`.
+
 ## Python dependencies — copyleft (individually listed)
 
 The following direct or transitive dependency carries a copyleft licence

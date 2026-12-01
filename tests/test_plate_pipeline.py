@@ -742,3 +742,51 @@ def test_selftest_plate_line_and_checks(monkeypatch, tmp_path, plates):
     unread = dict(ran, identified_vehicles=[
         dict(entry, plate=dict(entry['plate'], status='skipped')) for entry in ran['identified_vehicles']])
     assert not check_of(unread).ok
+
+
+# ---------------------------------------------------------------------------
+# Self-test: a sample named *_plate* must actually yield a plate reading
+# ---------------------------------------------------------------------------
+
+def _plate_stub(status='read', text='RAB4791', run_status='ran', smoky=True):
+    """A minimal pipeline result: one tracked vehicle carrying the given plate."""
+    plate = {'status': status, 'text': text, 'year': None, 'confidence': 0.8, 'frames_read': 1,
+             'box': [1, 2, 3, 4], 'image_path': None}
+    return {
+        'vehicles': [{'track_index': 0, 'smoke': {'mask_path': None} if smoky else None}],
+        'identified_vehicles': [{'track_index': 0, 'vehicle_type': 'car', 'plate': plate}],
+        'plate_run': {'status': run_status, 'reason': 'stub' if run_status != 'ran' else '', 'elapsed_s': 0.1},
+    }
+
+
+def _plate_check(tmp_path, name, result):
+    from mlcore import selftest
+    check = selftest.CheckResult(name=name, kind='image', result=result)
+    selftest._check_plates(check, result, tmp_path)
+    return check
+
+
+@pytest.mark.parametrize('status', ['read', 'uncertain'])
+def test_selftest_plate_sample_accepts_read_or_uncertain(tmp_path, status):
+    check = _plate_check(tmp_path, 'sample_car_smoking_plate.jpg', _plate_stub(status=status))
+    assert check.ok, check.failures
+
+
+@pytest.mark.parametrize('status,text', [('unreadable', ''), ('not_found', ''), ('uncertain', '')])
+def test_selftest_plate_sample_fails_without_a_reading(tmp_path, status, text):
+    check = _plate_check(tmp_path, 'sample_car_smoking_plate.jpg', _plate_stub(status=status, text=text))
+    assert not check.ok
+    assert any('plate' in message for message in check.failures)
+
+
+@pytest.mark.parametrize('run_status', ['unavailable', 'off'])
+def test_selftest_plate_sample_is_not_failed_when_runtime_is_absent(tmp_path, run_status):
+    result = _plate_stub(status='skipped', text='', run_status=run_status)
+    check = _plate_check(tmp_path, 'sample_car_smoking_plate.jpg', result)
+    assert check.ok, check.failures
+    assert check.warnings, 'the unmet expectation should still be reported'
+
+
+def test_selftest_other_samples_need_no_plate(tmp_path):
+    check = _plate_check(tmp_path, 'sample_bus_smoking.jpg', _plate_stub(status='not_found', text=''))
+    assert check.ok, check.failures

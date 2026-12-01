@@ -174,10 +174,13 @@ def check_sample(
                 break
 
     # -- number plates ----------------------------------------------------- #
-    # The synthetic samples carry no legible plate, so no reading is expected
-    # and none is asserted.  What is checked: the stage reported itself, it did
-    # not crash, it read exactly the vehicles with smoke, and every plate image
-    # it claims exists.  An unavailable runtime is reported, never failed.
+    # Most samples carry no legible plate, so no reading is expected of them.
+    # What is always checked: the stage reported itself, it did not crash, it
+    # read exactly the vehicles with smoke, and every plate image it claims
+    # exists.  A sample named ``*_plate*`` is the one that does carry a legible
+    # plate: when the runtime ran, it must yield a ``read``/``uncertain`` plate
+    # with text.  An unavailable or switched-off runtime is reported, never
+    # failed.
     _check_plates(check, result, out_dir)
 
     # -- performance NFRs -------------------------------------------------- #
@@ -218,6 +221,24 @@ def _check_plates(check: CheckResult, result: dict[str, Any], out_dir: Path) -> 
         if plate.get("image_path") and not (out_dir / plate["image_path"]).is_file():
             check.fail(f"plate image {plate['image_path']!r} does not exist on disk")
             return
+    _expect_plate(check, result)
+
+
+def _expect_plate(check: CheckResult, result: dict[str, Any]) -> None:
+    """A ``*_plate*`` sample must produce a plate reading when the stage ran."""
+    if "_plate" not in check.name.lower():
+        return
+    run_status = (result.get("plate_run") or {}).get("status")
+    if run_status != "ran":
+        check.warn(f"expected a plate reading but the plate stage did not run ({run_status})")
+        return
+    readings = [
+        (entry.get("plate") or {}).get("text")
+        for entry in result.get("identified_vehicles") or []
+        if (entry.get("plate") or {}).get("status") in ("read", "uncertain")
+    ]
+    if not any(readings):
+        check.fail("expected a read/uncertain plate with text on a *_plate* sample, found none")
 
 
 def _plates_line(checks: Sequence[CheckResult]) -> str:

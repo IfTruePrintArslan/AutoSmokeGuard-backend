@@ -24,7 +24,7 @@ exactly one function, `mlcore.analyze_media`, from `analysis/worker.py`.
 | `annotate.py` | Draws vehicle boxes, smoke overlays and severity chips onto frames for the PDF/UI artifacts |
 | `pipeline.py` | `analyze_media` — the single entry point; orchestrates detection → segmentation → density gating → **persistence confirmation** → number-plate reading for vehicles with smoke (stage `reading plates`, progress 76–88) → artifact writing → progress reporting for one image or video |
 | `plates/` | Number-plate reading: Pakistani plate text rules (`formats.py`), multi-frame combination (`combine.py`), the ONNX plate detector/OCR wrappers and runtime check (`detector.py`, `ocr.py`, `runtime.py`), the per-vehicle crop bank (`crops.py`) and `PlateReader` (`reader.py`) |
-| `selftest.py` | `python -m mlcore.selftest` — runs the real pipeline against `backend/sample_media/`, asserts the NFR budgets and the clean/smoking expectations per file |
+| `selftest.py` | `python -m mlcore.selftest` — runs the real pipeline against `backend/sample_media/`, asserts the NFR budgets, the clean/smoking expectations per file, and (for files named `*_plate*`, e.g. `sample_car_smoking_plate.jpg`) a `read`/`uncertain` plate when the plate runtime is available |
 | `training/synth_dataset.py` | Procedural dataset generator |
 | `training/train_unet.py` | Training loop, loss, dataset class, augmentation |
 | `training/evaluate.py` | Threshold sweep, `metrics.json` writer, per-group breakdown |
