@@ -1,4 +1,4 @@
-"""Task 7: the P-LPCD fetcher, the plate-text rebuild, the plate-disjoint split
+"""The P-LPCD fetcher, the plate-text rebuild, the plate-disjoint split
 and the threshold rule used to measure the plate reader on Pakistani plates.
 
 No test here touches the network, the real dataset or the ONNX models: the
@@ -443,8 +443,8 @@ def test_threshold_rule_accepts_exactly_090():
 
 
 def test_threshold_rule_falls_back_to_the_best_precision_when_none_reaches_090():
-    # Coordinator ruling R16: no threshold at 0.90 -> the highest measured
-    # `read` precision, marked provisional (the 0.90 target was not met).
+    # When no threshold reaches 90% `read` precision, fall back to the highest
+    # measured `read` precision and mark the choice provisional.
     rows = _scored([(0.95, True)] * 8 + [(0.95, False)] * 2 + [(0.85, False)] * 2
                    + [(0.6, True)])
     # precision: 0.9 -> 8/10, 0.8 -> 8/12, 0.7 -> 8/12, 0.6 -> 9/13, 0.5 -> 9/13
@@ -472,7 +472,7 @@ def test_threshold_rule_without_any_reading_takes_the_highest_threshold():
 
 
 def test_threshold_candidates_span_the_admin_range():
-    # Ruling R18: the rule runs over the whole range an admin can set.
+    # The rule must run over the whole range an admin can set.
     from mlcore.config import PLATE_CONFIDENCE_MAX, PLATE_CONFIDENCE_MIN
     assert pe.THRESHOLDS[0] == PLATE_CONFIDENCE_MIN and pe.THRESHOLDS[-1] == PLATE_CONFIDENCE_MAX
     assert {0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.97, 0.99} <= set(pe.THRESHOLDS)

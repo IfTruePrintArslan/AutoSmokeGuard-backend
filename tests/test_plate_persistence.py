@@ -125,7 +125,7 @@ def test_settings_snapshot_includes_plate_settings(settings_row):
 
 
 def test_plate_threshold_default_is_the_measured_099_everywhere():
-    # Task 7 (ruling R18): over the admin range 0.30-0.99 the lowest threshold
+    # Measured default: over the admin range 0.30-0.99 the lowest threshold
     # whose `read` precision reached 90% on the P-LPCD evaluation split is
     # 0.99 (87 of 96).  One value in every layer.
     from mlcore import MLConfig

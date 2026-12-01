@@ -40,3 +40,18 @@ def test_missing_sources_exit_cleanly_with_an_actionable_message(
 def test_build_all_still_raises_a_runtime_error(make_samples, tmp_path):
     with pytest.raises(RuntimeError, match='Missing source photographs'):
         make_samples.build_all(tmp_path / 'out')
+
+
+def test_plate_source_is_validated_with_a_clear_error(tmp_path, capsys):
+    from tools import make_samples
+
+    missing = tmp_path / 'nope.jpg'
+    assert make_samples.main(['--plate-source', str(missing), '--out', str(tmp_path / 'out')]) == 2
+    assert 'does not exist' in capsys.readouterr().err
+    assert not (tmp_path / 'out').exists(), 'nothing is rebuilt when the source is bad'
+
+    not_an_image = tmp_path / 'x.jpg'
+    not_an_image.write_text('not an image')
+    assert make_samples.main(['--only-plate', '--plate-source', str(not_an_image),
+                              '--out', str(tmp_path / 'out')]) == 2
+    assert 'not a readable image' in capsys.readouterr().err

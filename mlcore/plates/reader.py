@@ -42,7 +42,7 @@ __all__ = ["PlateReader", "PlateResult", "plate_layout", "TWO_ROW_MIN_ASPECT"]
 
 #: Plate boxes at least this tall for their width (height / width) are read as
 #: two-row plates.  Pakistani motorcycle plates are near-square two-row plates;
-#: car plates are long single rows (ruling R5).
+#: car plates are long single rows.
 TWO_ROW_MIN_ASPECT = 0.45
 
 

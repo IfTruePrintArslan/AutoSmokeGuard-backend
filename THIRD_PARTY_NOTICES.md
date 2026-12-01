@@ -95,9 +95,10 @@ project.
   evaluation/training use only, attribution as above, images never
   redistributed.
 
-The plate-detection evaluation also downloads (never commits) the Kaggle
-dataset `muhammadaizaz1/pakistani-number-plates-yolov11`, published under
-CC0 1.0 (`python tools/fetch_plpcd.py --detection-set`).
+The plate-detection evaluation also downloads the Kaggle dataset
+`muhammadaizaz1/pakistani-number-plates-yolov11`, published under CC0 1.0
+(`python tools/fetch_plpcd.py --detection-set`). The set is never committed;
+one photo from it is the demo sample (below).
 
 ## smoke_unet.pt — not third-party
 

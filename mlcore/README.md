@@ -269,13 +269,13 @@ not a law of nature — and it **must be re-measured if the segmenter is
 retrained**, since a retrained network's probability calibration on the bus
 crop specifically is not guaranteed to reproduce 0.0207.
 
-As of this writing, running `python -m mlcore.selftest` against the four
+As of this writing, running `python -m mlcore.selftest` against the five
 bundled sample files (on `mps`) passes all checks with these gates in place
 (including the resolution-scaled blob floor and the severity score):
 `sample_bus_smoking.jpg` reports 1 smoke region (high), `sample_car_clean.mp4`
 (0 of 49 vehicle judgements) and `sample_street_clean.jpg` report 0, and
 `sample_truck_smoking.mp4` reports 17 smoke judgements across its sampled
-frames (moderate) — all within the NFR budgets (see "Performance" below).
+frames (moderate), and `sample_car_smoking_plate.jpg` reports 1 smoke region (low) with plate `AFB769` read — all within the NFR budgets (see "Performance" below).
 
 ## The resolution-scaled blob floor
 
@@ -412,6 +412,7 @@ over `backend/sample_media/` (`MAX_IMAGE_SECONDS = 10.0`, `MIN_VIDEO_FPS =
 |---|---|---|---|---|---|
 | `sample_bus_smoking.jpg` | image | 1 | 0.37 s | — | PASS (< 10 s) |
 | `sample_street_clean.jpg` | image | 1 | 0.42 s | — | PASS (< 10 s) |
+| `sample_car_smoking_plate.jpg` | image | 1 | 0.07 s | — | PASS (< 10 s); asserts a `read`/`uncertain` plate |
 | `sample_car_clean.mp4` | video | 24 | 1.46 s | 16.5 | PASS (≥ 5 fps) |
 | `sample_truck_smoking.mp4` | video | 24 | 1.21 s | 19.9 | PASS (≥ 5 fps) |
 
