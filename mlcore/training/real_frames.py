@@ -38,6 +38,7 @@ Downloaded frames are untrusted: anything that reads them runs under ``python -I
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -524,11 +525,15 @@ MIN_CROP_PX = 8
 MIN_BLOCKS = 2
 P7_TILE = 256
 SPLIT_NAMESPACE, VAL_FRACTION, SPLIT_SEED = "p7", 0.20, 20261211
-KINDS = ("pos", "bgx", "mined")
+#: n8 / n8r: p8's same-domain clean-vehicle negatives, DB-Net-region and rear-zone tiles (last: p7's draws unchanged)
+KINDS = ("pos", "bgx", "mined", "n8", "n8r")
 #: The prereg's arms: share of each epoch's tiles (v2 = shipped's original training data, smoke_synth).
 P7_MIXES: dict[str, dict[str, float]] = {
     "p7A": {"pos": 0.50, "bgx": 0.25, "mined": 0.25},
     "p7B": {"pos": 0.35, "v2": 0.15, "bgx": 0.25, "mined": 0.25},
+    # p8 prereg (2026-12-12) + amendment 1: p7B plus N8 = N8-region (n8) + N8-rear (n8r), 50 / 50 of the N8 share
+    "p8A": {"pos": 0.35, "v2": 0.15, "n8": 0.125, "n8r": 0.125, "bgx": 0.125, "mined": 0.125},
+    "p8B": {"pos": 0.30, "v2": 0.10, "n8": 0.175, "n8r": 0.175, "bgx": 0.125, "mined": 0.125},
 }
 
 
@@ -606,8 +611,43 @@ def rear_boxes(detections: Sequence[Mapping[str, Any]], shape: Sequence[int]) ->
     return out
 
 
+#: p8 amendment 1, N8-rear: crop side = scale x the vehicle's width, at c_ver's region-crop scale range -- the 20th,
+#: 50th and 80th percentiles of (crop side / owning vehicle's width) over the 11,131 DB-Net 0.7 regions the product
+#: assigns to a vehicle in the p7/p8 negative frames (bgx, mined, N8; r8/rear_scales.json) -- and its median aspect.
+REAR_SCALES: tuple[float, ...] = (0.19, 0.53, 1.49)
+REAR_ASPECT = 1.5
+
+
+def rear_zone_boxes(bbox: Mapping[str, Any], shape: Sequence[int]) -> dict[str, list[list[int]]]:
+    """N8-rear crops of one vehicle (p8 amendment 1): per ``REAR_SCALES`` scale, boxes of side ``scale x width``
+    (aspect ``REAR_ASPECT``) centred on the product's exhaust ROI (``VehicleDetector.exhaust_roi``: the bumper,
+    tailpipe area and the road just behind); a crop narrower than the vehicle also at its left and right end.
+    Boxes are moved inside the frame; one under ``MIN_CROP_PX`` is left out."""
+    from ..detector import VehicleDetector  # noqa: PLC0415
+
+    h, w = int(shape[0]), int(shape[1])
+    vx, vw = float(bbox["x"]), max(1.0, float(bbox["w"]))
+    roi = VehicleDetector.exhaust_roi(bbox, (h, w))
+    cy = roi["y"] + roi["h"] / 2.0
+    out: dict[str, list[list[int]]] = {}
+    for sc in REAR_SCALES:
+        side = sc * vw
+        cw, ch = min(float(w), side * math.sqrt(REAR_ASPECT)), min(float(h), side / math.sqrt(REAR_ASPECT))
+        if cw < MIN_CROP_PX or ch < MIN_CROP_PX:
+            continue
+        xs = [vx + vw / 2.0] + ([vx + cw / 2.0, vx + vw - cw / 2.0] if cw < vw else [])
+        boxes = []
+        for cx in xs:
+            x0 = int(round(min(max(0.0, cx - cw / 2.0), w - cw)))
+            y0 = int(round(min(max(0.0, cy - ch / 2.0), h - ch)))
+            boxes.append([x0, y0, min(w, x0 + int(round(cw))), min(h, y0 + int(round(ch)))])
+        out[f"s{sc:g}"] = boxes
+    return out
+
+
 def build_index(labels_dir: str | Path, cache_dir: str | Path, assets_root: str | Path, grids_dir: str | Path,
-                out_path: str | Path, *, frame_limit: int | None = None, verify_sha: bool = True) -> dict[str, Any]:
+                out_path: str | Path, *, frame_limit: int | None = None, verify_sha: bool = True,
+                n8_path: str | Path | None = None, n8_drops_path: str | Path | None = None) -> dict[str, Any]:
     """The p7 tile index (ruling 81): per frame its kind (``pos``, ``bgx``, ``mined``), source, split
     (:func:`p7_split`) and crop boxes per geometry.
 
@@ -618,6 +658,15 @@ def build_index(labels_dir: str | Path, cache_dir: str | Path, assets_root: str 
       ``bgx_frame_drops.json`` checked again); ``mined``: the frames of ``mined_negatives.jsonl`` still in the cache.
       Boxes = the regions the product would assign to a vehicle (:func:`kept_regions`); ``rear`` = vehicle-rear
       crops (:func:`rear_boxes`).  A frame with neither is left out (counted).
+    * ``n8`` (p8, with *n8_path*, an annotated :func:`select_n8` file): the same-domain clean-vehicle frames, cut as
+      the other negatives (regions c_ver would assign to a vehicle, else a vehicle-rear crop, else left out); the
+      frames and sources of *n8_drops_path* (:func:`n8_drops`, the QA's smoke rule and amendment 3's rulings)
+      are left out -- of N8-region, N8-rear and (ruling 83b) the bgx kind.
+    * ``n8r`` (p8 amendment 1, with *n8_path*): one entry per vehicle -- every rear-view vehicle (most likely view
+      ``r``) of the N8 frames and every bgx vehicle graded ``r`` (``view_label``), among the vehicles c_ver considers
+      (``eligible_vehicles(roi=False)``: not ego, above the size floor, not cut by the bottom edge); boxes per
+      scale (:func:`rear_zone_boxes`); source and split as its frame's.  Crops stay inside the frame
+      (:func:`_jitter`), so a negative's label is all 0 (no outside-the-frame pixels to ignore).
     DB-Net grids missing from *grids_dir* are computed (:func:`dbnet_grids`).  *frame_limit*: at most that many
     frames per kind (toy runs)."""
     labels_dir, cache_dir, assets_root = Path(labels_dir), Path(cache_dir), Path(assets_root)
@@ -639,10 +688,36 @@ def build_index(labels_dir: str | Path, cache_dir: str | Path, assets_root: str 
     counts["bgx_dropped_by_hand"] = sum(1 for k, r in rows.items() if r["dataset"] == "bgx" and k in drops)
     mined = sorted(k for k in set(mined_keys) if k in rows and k not in drops and rows[k]["dataset"] != "bgx")
     counts["mined_not_in_cache"] = len(set(mined_keys) - set(rows))
+    n8: list[dict[str, Any]] = []
+    n8_meta: dict[str, Any] | None = None
+    if n8_path:
+        nd = json.loads(Path(n8_path).read_text())
+        if nd.get("schema") != N8_SCHEMA or "annotation" not in nd:
+            raise ValueError(f"{n8_path}: not an annotated N8 file (run `real_frames n8 annotate`)")
+        dropped: set[str] = set()
+        dropped_src: set[str] = set()
+        if n8_drops_path:
+            dd = json.loads(Path(n8_drops_path).read_text())
+            if dd.get("n8_sha256") != RP._sha256(Path(n8_path)):
+                raise ValueError(f"{n8_drops_path} was made for another N8 file")
+            dropped, dropped_src = set(dd["frames"]), set(dd.get("sources", []))
+        n8 = [f for f in nd["frames"] if f["id"] not in dropped and f["source"] not in dropped_src]
+        counts["n8_dropped_by_qa"] = len(nd["frames"]) - len(n8)
+        # ruling 83b: a bgx frame the N8 QA drops (smoke / near-vehicle unsure) is never trained as clean anywhere
+        out_bgx = {k for k in bgx if k in dropped or negative_source(rows[k].get("group") or k) in dropped_src}
+        counts["bgx_dropped_by_n8_qa"] = len(out_bgx)
+        bgx = [k for k in bgx if k not in out_bgx]
+        n8_meta = {"file": str(Path(n8_path).resolve()), "sha256": RP._sha256(Path(n8_path)),
+                   "drops": str(Path(n8_drops_path).resolve()) if n8_drops_path else None,
+                   "drops_sha256": RP._sha256(Path(n8_drops_path)) if n8_drops_path else None,
+                   "drops_status": dd.get("status") if n8_drops_path else None,
+                   "n_dropped": len(nd["frames"]) - len(n8), "sources_dropped": sorted(dropped_src)}
     if frame_limit:  # evenly spaced over the sorted ids: many sources, both splits
-        pos, bgx, mined = (v[::max(1, len(v) // int(frame_limit))][:int(frame_limit)] for v in (pos, bgx, mined))
+        pos, bgx, mined, n8 = (v[::max(1, len(v) // int(frame_limit))][:int(frame_limit)]
+                               for v in (pos, bgx, mined, n8))
     todo = [{"ref": doc["items"][p]["ref"], "path": doc["items"][p]["path"]} for p in pos]
     todo += [{"ref": k, "path": str(assets_root / rows[k]["rel"])} for k in bgx + mined]
+    todo += [{"ref": f["ref"], "path": f["path"]} for f in n8]
     dbnet_grids(todo, grids_dir)
     frames: list[dict[str, Any]] = []
     for pid in pos:
@@ -689,11 +764,54 @@ def build_index(labels_dir: str | Path, cache_dir: str | Path, assets_root: str 
                            "split": p7_split(src), "boxes": boxes, "rear": rear})
             counts[kind] += 1
             counts[f"{kind}_rear_only"] += int(not any(boxes.values()))
+    for f in n8:
+        if verify_sha and f.get("sha256") and RP._sha256(Path(f["path"])) != f["sha256"]:
+            raise ValueError(f"{f['ref']} differs from its recorded sha256")
+        shape = tuple(int(v) for v in f["shape"])
+        grid = load_grid(grids_dir, f["ref"], shape)
+        dets = f.get("detections") or []
+        boxes = {tag: kept_regions(grid, shape, thr, dets) for tag, thr, _share in GEOMETRY}
+        rear = rear_boxes(dets, shape)
+        if not any(boxes.values()) and not rear:
+            counts["n8_no_crop"] += 1
+            counts["n8_no_crop_with_vehicles"] += int(bool(dets))
+            continue
+        frames.append({"kind": "n8", "id": f["id"], "ref": f["ref"], "path": f["path"], "shape": list(shape),
+                       "source": f["source"], "split": p7_split(f["source"]), "t": f["t"], "boxes": boxes,
+                       "rear": rear})
+        counts["n8"] += 1
+        counts["n8_rear_only"] += int(not any(boxes.values()))
+    if n8_path:
+        from .composite_dataset import eligible_vehicles  # noqa: PLC0415
+
+        rear_src = [("n8", f["id"], f["ref"], f["path"], f["source"], f.get("t"), f["shape"],
+                     [(i, d) for i, d in enumerate(f.get("detections") or [])
+                      if d.get("p_view") and int(np.argmax(d["p_view"])) == 0])
+                    for f in n8]
+        bgx_r = bgx[::max(1, len(bgx) // int(frame_limit))][:int(frame_limit)] if frame_limit else bgx
+        rear_src += [("bgx", k, k, str(assets_root / rows[k]["rel"]), negative_source(rows[k].get("group") or k),
+                      None, rows[k]["shape"],
+                      [(i, d) for i, d in enumerate(rows[k].get("detections") or []) if d.get("view_label") == "r"])
+                     for k in bgx_r]
+        for origin, fid, ref, path, src, t, shape, dets in rear_src:
+            for di, d in dets:
+                if not eligible_vehicles([d], shape, roi=False):
+                    counts[f"n8r_{origin}_not_eligible"] += 1
+                    continue
+                boxes = rear_zone_boxes(d["bbox"], shape)
+                if not boxes:
+                    counts[f"n8r_{origin}_too_small"] += 1
+                    continue
+                frames.append({"kind": "n8r", "id": f"{fid}#{di}", "ref": ref, "path": path,
+                               "shape": [int(v) for v in shape], "source": src, "split": p7_split(src), "t": t,
+                               "origin": origin, "vehicle": dict(d["bbox"]), "boxes": boxes, "rear": []})
+                counts["n8r"] += 1
+                counts[f"n8r_{origin}"] += 1
     by = Counter((f["kind"], f["split"]) for f in frames)
     res = {"schema": P7_INDEX_SCHEMA, "label_rule": doc["rule"], "labels": str(labels_dir.resolve()),
            "cache": str(cache_dir.resolve()), "geometry": [list(g) for g in GEOMETRY], "crop_jitter": CROP_JITTER,
            "split": {"namespace": SPLIT_NAMESPACE, "val_fraction": VAL_FRACTION, "seed": SPLIT_SEED},
-           "frame_limit": frame_limit, "counts": dict(counts),
+           "frame_limit": frame_limit, "n8": n8_meta, "counts": dict(counts),
            "by_kind_split": {f"{k}:{s}": n for (k, s), n in sorted(by.items())},
            "sources": {f"{k}:{s}": len({f['source'] for f in frames if f['kind'] == k and f['split'] == s})
                        for k, s in sorted(by)},
@@ -727,7 +845,9 @@ class RealFrameTiles:
     cuts it (a DB-Net region's bbox + 10 %, from the ``enhance()``d frame, resized to 256 as the segmenter does),
     with crop jitter and a horizontal flip.
 
-    *shares* (``{"pos", "bgx", "mined"}``, renormalised) split *length* tiles between the kinds; a negative tile's
+    *shares* (over ``KINDS``, renormalised) split *length* tiles between the kinds; an N8-rear tile's vehicle is
+    drawn by origin first (the exhaust videos' clean frames or bgx, 50 / 50: p8 amendment 2), then uniformly; another
+    negative tile's
     frame is drawn uniformly from its kind's frames of *split*, a positive's (only the frames in *kept*) by SOURCE
     first, then by frame inside the source (ruling 82: some sources hold 25-32 near-duplicate frames); its geometry
     from
@@ -753,7 +873,8 @@ class RealFrameTiles:
         self.kept = None if kept is None else set(kept)
         self.frames: dict[str, list[dict[str, Any]]] = {k: [] for k in KINDS}
         for f in idx["frames"]:
-            if f["split"] != split or (f["kind"] == "pos" and self.kept is not None and f["id"] not in self.kept):
+            if (split != "all" and f["split"] != split) or (f["kind"] == "pos" and self.kept is not None
+                                                             and f["id"] not in self.kept):
                 continue
             self.frames[f["kind"]].append(f)
         sh = {k: float(v) for k, v in shares.items() if k in KINDS and v > 0}
@@ -767,6 +888,10 @@ class RealFrameTiles:
         for i, f in enumerate(self.frames["pos"]):
             self.pos_by_source.setdefault(str(f["source"]), []).append(i)
         self.pos_sources = sorted(self.pos_by_source)
+        self.n8r_by_origin: dict[str, list[int]] = {}
+        for i, f in enumerate(self.frames["n8r"]):
+            self.n8r_by_origin.setdefault(str(f.get("origin")), []).append(i)
+        self.n8r_origins = sorted(self.n8r_by_origin)
         self.length = int(length)
         alloc = {k: int(math.floor(self.length * v / total)) for k, v in sh.items()}
         first = next(iter(sh))
@@ -788,9 +913,19 @@ class RealFrameTiles:
                 if kind == "pos":   # ruling 82: the source first, then a frame of it
                     cands = self.pos_by_source[self.pos_sources[int(rng.integers(len(self.pos_sources)))]]
                     fi = cands[int(rng.integers(len(cands)))]
+                elif kind == "n8r":   # p8 amendment 2: the origin first (exhaust videos / bgx, 50 / 50), then a vehicle
+                    cands = self.n8r_by_origin[self.n8r_origins[int(rng.integers(len(self.n8r_origins)))]]
+                    fi = cands[int(rng.integers(len(cands)))]
                 else:
                     fi = int(rng.integers(len(self.frames[kind])))
                 f = self.frames[kind][fi]
+                if kind == "n8r":   # p8 amendment 1: a scale uniformly, then one of its boxes
+                    scales = sorted(f["boxes"])
+                    sc = scales[int(rng.integers(len(scales)))]
+                    box = f["boxes"][sc][int(rng.integers(len(f["boxes"][sc])))]
+                    crop = _jitter(rng, box, f["shape"], self.jitter)
+                    out.append((kind, fi, crop, bool(rng.random() < 0.5), f"rear_{sc}"))
+                    continue
                 t = tags[int(np.searchsorted(cum / cum[-1], rng.random(), side="right"))]
                 boxes, geom = f["boxes"].get(t) or [], t
                 if not boxes:
@@ -821,6 +956,12 @@ class RealFrameTiles:
     def source_counts(self) -> dict[str, int]:
         """Positive tiles per source in the current epoch's draws (ruling 82: recorded in the run's manifest)."""
         c = Counter(str(self.frames["pos"][fi]["source"]) for kind, fi, *_r in self._plan if kind == "pos")
+        return dict(sorted(c.items()))
+
+    def origin_counts(self) -> dict[str, int]:
+        """N8-rear tiles per origin (``n8``: the exhaust videos' clean frames, ``bgx``) in the current epoch's draws
+        (p8 amendment 2: recorded in the run's manifest)."""
+        c = Counter(str(self.frames["n8r"][fi].get("origin")) for kind, fi, *_r in self._plan if kind == "n8r")
         return dict(sorted(c.items()))
 
     def __len__(self) -> int:
@@ -859,6 +1000,7 @@ class RealFrameTiles:
         idx = json.loads(self.index_path.read_text())
         return {"index": str(self.index_path), "index_sha256": RP._sha256(self.index_path),
                 "label_rule": idx.get("label_rule"), "split": self.split, "split_rule": idx.get("split"),
+                "n8": idx.get("n8"),
                 "kept": None if self.kept is None else len(self.kept),
                 "frames": {k: len(v) for k, v in self.frames.items()},
                 "sources": {k: len({f["source"] for f in v}) for k, v in self.frames.items()},
@@ -870,7 +1012,438 @@ class RealFrameTiles:
                 "pos_source_tiles": self.source_counts(),
                 "pos_source_shares": {s: round(n / max(1, self.alloc.get("pos", 0)), 4)
                                       for s, n in self.source_counts().items()},
+                "draws_per_frame": {k: round(n / max(1, len(self.frames[k])), 2)
+                                    for k, n in self.alloc.items() if n},
+                "n8r_draws_per_vehicle": {o: round(n / max(1, len(self.n8r_by_origin[o])), 2)
+                                          for o, n in self.origin_counts().items()},
+                "n8r_sampling": "origin first (uniform over the origins present), then vehicle (uniform inside)",
+                "n8r_origin_vehicles": {o: len(v) for o, v in sorted(self.n8r_by_origin.items())},
+                "n8r_origin_tiles": self.origin_counts(),
+                "n8r_origin_shares": {o: round(n / max(1, self.alloc.get("n8r", 0)), 4)
+                                      for o, n in self.origin_counts().items()},
                 "enhance": self.do_enhance, "tile": P7_TILE}
+
+
+# --------------------------------------------------------------------------- #
+# p8: N8, same-domain clean-vehicle hard negatives (prereg 2026-12-12-p8)
+# --------------------------------------------------------------------------- #
+
+N8_SCHEMA = "asg.p8_n8/1"
+#: A clean frame within this many seconds of a smoke frame of the same video is out (both sides inclusive).
+N8_WINDOW_S = 3.0
+N8_MIN_CONF = 2
+N8_SMOKE_VERDICTS = ("exhaust", "maybe", "other_smoke")
+N8_QA_SCHEMA = "asg.p8_n8qa_key/1"
+N8_QA_VERDICTS = ("clean", "smoke", "unsure")
+N8_QA_TILES = 200
+#: The prereg: more than this share of the QA tiles ``smoke`` -> drop their frames (+- N8_WINDOW_S), resample once.
+N8_QA_MAX_SMOKE = 0.02
+N8_DROPS_SCHEMA = "asg.p8_n8_drops/1"
+N8_QA_SEED = 20261212
+
+
+def screen_rows(spec: Mapping[str, Any], base: str | Path) -> list[dict[str, Any]]:
+    """Every graded frame of one screen (the pool spec's format, :func:`real_plumes.pool_candidates`): ``screen``,
+    ``sid``, ``ref`` (``<screen>:<sid>``), ``path``, ``sha256``, ``source`` (:func:`real_plumes.source_key` of the
+    first set ``source_fields``), ``t`` (``time_field``, s; None when unset) and per grader ``verdicts``,
+    ``confs``, ``real_photo``."""
+    base = Path(base)
+    name = str(spec["name"])
+    key = RP._load_items(RP._resolve(base, spec["map"]))
+    grades: dict[str, list[Mapping[str, Any]]] = {}
+    for gp in spec.get("grades", []):
+        for sid, g in RP._load_items(RP._resolve(base, gp)).items():
+            grades.setdefault(sid, []).append(g)
+    manifest: dict[str, Mapping[str, Any]] = {}
+    if spec.get("manifest"):
+        mk = spec.get("manifest_key", "id")
+        for line in RP._resolve(base, spec["manifest"]).read_text().splitlines():
+            if line.strip():
+                r = json.loads(line)
+                manifest[str(r[mk])] = r
+    root = RP._resolve(base, spec.get("root", "."))
+    first = next(iter(key.values()), {})
+    rel_field = spec.get("rel_field") or ("file" if "file" in first else ("rel" if "rel" in first else None))
+    template = spec.get("frame_template")
+    fields = list(spec.get("source_fields") or ["source_id"])
+    tfield = spec.get("time_field", "frame_time")
+    out = []
+    for sid in sorted(grades):
+        if sid not in key:
+            raise ValueError(f"{name}: graded id {sid} is not in the screen's map")
+        it = key[sid]
+        rec = {**manifest.get(str(it.get("id")), {}), **it}
+        src = next((RP.source_key(rec[f]) for f in fields if rec.get(f)), None)
+        t = rec.get(tfield)
+        path = root / template.format(sid=sid) if template else root / str(rec[rel_field])
+        gs = grades[sid]
+        out.append({"screen": name, "sid": sid, "ref": f"{name}:{sid}", "path": str(path),
+                    "sha256": it.get("sha256"), "source": src, "t": None if t is None else float(t),
+                    "verdicts": [str(g.get("verdict") or "") for g in gs],
+                    "confs": [int(g.get("conf") or 0) for g in gs], "real_photo": [g.get("real_photo") for g in gs]})
+    return out
+
+
+def select_n8(spec_path: str | Path, out_path: str | Path) -> dict[str, Any]:
+    """N8 (p8 prereg + amendment 1): the frames of ``spec["screen"]`` (xscreen) every grader graded ``none`` at
+    conf >= ``min_conf`` and not ``real_photo`` false, except (a) a frame within ``window_s`` (both sides inclusive) of a frame graded ``exhaust`` /
+    ``maybe`` / ``other_smoke`` by any grader of the same video, in this screen or a ``context_screens`` one (s2
+    frames of the same videos), and (b) every frame of a source excluded by rulings 82 / 82b / 82c (the plume-box
+    frames of ``EXCLUDED_PIDS`` and of labels.json's ``excluded``, their sources from ``plumebox_keys``).  The
+    split is :func:`p7_split` of the source (the p7 positives' split).  Written once (refuses an existing file:
+    :func:`annotate_n8` adds to it)."""
+    spec_path, out_path = Path(spec_path), Path(out_path)
+    if out_path.exists():
+        raise FileExistsError(f"{out_path} exists (it may hold annotations): write a new file")
+    spec = json.loads(spec_path.read_text())
+    base = spec_path.parent
+    window = float(spec.get("window_s", N8_WINDOW_S))
+    min_conf = int(spec.get("min_conf", N8_MIN_CONF))
+    screen = screen_rows(spec["screen"], base)
+    context = list(screen)
+    for cs in spec.get("context_screens", []):
+        context += screen_rows(cs, base)
+    smoke: dict[str, list[tuple[float, str]]] = {}
+    for r in context:
+        if r["source"] and r["t"] is not None and any(v in N8_SMOKE_VERDICTS for v in r["verdicts"]):
+            smoke.setdefault(r["source"], []).append((r["t"], r["ref"]))
+    keys: dict[str, Mapping[str, Any]] = {}
+    for kp in spec.get("plumebox_keys", []):
+        keys.update(json.loads(RP._resolve(base, kp).read_text())["items"])
+    excluded = dict(EXCLUDED_PIDS)
+    if spec.get("labels"):
+        excluded.update(json.loads((RP._resolve(base, spec["labels"]) / "labels.json").read_text())
+                        .get("excluded", {}))
+    ex_src: dict[str, list[str]] = {}
+    for pid in sorted(excluded):
+        if pid not in keys:
+            raise ValueError(f"excluded {pid} is in none of the plume-box keys")
+        ex_src.setdefault(str(keys[pid]["source"]), []).append(pid)
+    counts: Counter = Counter()
+    frames = []
+    for r in screen:
+        if not r["verdicts"] or any(v != "none" for v in r["verdicts"]):
+            counts["not_none"] += 1
+            continue
+        if min(r["confs"]) < min_conf:
+            counts["conf_under_min"] += 1
+            continue
+        if r["source"] is None or r["t"] is None:
+            raise ValueError(f"{r['ref']}: no source or time")
+        if r["source"] in ex_src:
+            counts["excluded_source"] += 1
+            continue
+        if any(v is False for v in r["real_photo"]):   # amendment 1
+            counts["real_photo_false"] += 1
+            continue
+        near = [ref for t, ref in smoke.get(r["source"], []) if abs(t - r["t"]) <= window]
+        if near:
+            counts["near_smoke"] += 1
+            counts["near_smoke_only_other_screens"] += int(all(not n.startswith(f"{r['screen']}:") for n in near))
+            continue
+        if r["sha256"] and RP._sha256(Path(r["path"])) != r["sha256"]:
+            raise ValueError(f"{r['ref']} differs from its recorded sha256")
+        counts["n8"] += 1
+        frames.append({"id": r["ref"], "ref": r["ref"], "path": r["path"], "sha256": r["sha256"],
+                       "source": r["source"], "t": r["t"], "split": p7_split(r["source"]), "conf": min(r["confs"])})
+    by_source: dict[str, dict[str, Any]] = {}
+    for f in frames:
+        b = by_source.setdefault(f["source"], {"split": f["split"], "frames": 0})
+        b["frames"] += 1
+    by_split = {sp: {"frames": sum(b["frames"] for b in by_source.values() if b["split"] == sp),
+                     "sources": sum(1 for b in by_source.values() if b["split"] == sp)} for sp in ("train", "val")}
+    doc = {"schema": N8_SCHEMA, "spec": str(spec_path.resolve()), "spec_sha256": RP._sha256(spec_path),
+           "rule": {"verdict": "none (every grader)", "min_conf": min_conf, "window_s": window,
+                    "real_photo": "not false (amendment 1)",
+                    "smoke_verdicts": list(N8_SMOKE_VERDICTS),
+                    "context_screens": [str(c["name"]) for c in spec.get("context_screens", [])],
+                    "split": "p7_split(source)"},
+           "excluded_sources": ex_src, "counts": dict(counts), "by_split": by_split,
+           "by_source": dict(sorted(by_source.items(), key=lambda kv: -kv[1]["frames"])), "frames": frames}
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(doc, indent=1))
+    return {k: v for k, v in doc.items() if k not in ("frames", "by_source")}
+
+
+def annotate_n8(n8_path: str | Path, probe_path: str | Path, grids_dir: str | Path, *, device: str | None = None,
+                detect_fn: Any = None, view_fn: Any = None) -> dict[str, Any]:
+    """Vehicle detections (the product's VehicleDetector on the ``enhance()``d frame, as the composite cache's
+    rows) with each detection's view probabilities (``VehicleViewProbe``, the cache's ``vehicle_probe.npz``), and
+    the DB-Net grids, for every N8 frame not yet annotated; written into the N8 file."""
+    n8_path = Path(n8_path)
+    doc = json.loads(n8_path.read_text())
+    if doc.get("schema") != N8_SCHEMA:
+        raise ValueError(f"{n8_path}: not an N8 file")
+    todo = [f for f in doc["frames"] if "detections" not in f]
+    if todo:
+        if detect_fn is None:
+            from .composite_dataset import _product_detect_fn  # noqa: PLC0415
+
+            detect_fn = _product_detect_fn(device)
+        if view_fn is None:
+            from .composite_dataset import VehicleViewProbe  # noqa: PLC0415
+
+            view_fn = VehicleViewProbe(probe_path, device)
+    for f in todo:
+        img = cv2.imread(f["path"], cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"{f['ref']} unreadable")
+        dets = [dict(d) for d in detect_fn(img)]
+        if dets:
+            for d, pv in zip(dets, view_fn(img, [d["bbox"] for d in dets])):
+                d["p_view"] = [float(v) for v in pv]
+        f["detections"], f["shape"] = dets, [int(img.shape[0]), int(img.shape[1])]
+    doc["annotation"] = {"detector": "product VehicleDetector on enhance(frame) (composite cache rows)",
+                         "view_probe": str(Path(probe_path).resolve()),
+                         "view_probe_sha256": RP._sha256(Path(probe_path))}
+    n8_path.write_text(json.dumps(doc, indent=1))
+    grids = dbnet_grids(doc["frames"], grids_dir, device=device)
+    views = Counter(int(np.argmax(d["p_view"])) if d.get("p_view") else -1
+                    for f in doc["frames"] for d in f["detections"])
+    return {"frames": len(doc["frames"]), "annotated_now": len(todo),
+            "with_vehicles": sum(1 for f in doc["frames"] if f["detections"]),
+            "detections_by_view": {("r", "L", "R", "n")[k] if k >= 0 else "none": n for k, n in sorted(views.items())},
+            "grids": grids}
+
+
+N8_README = """{name}: {n} tiles {first}-{last}, 20 per sheet (sheet_NN.jpg), ids only.  Sheet set: {sheet_set}
+
+Every tile is a crop of a real frame that a screen grader marked as having NO smoke: either where the smoke detector
+proposes a region near a vehicle, or the rear of a vehicle (bumper, tailpipe area, the road just behind) at several
+zoom levels.  The model will be taught these crops are NOT smoke.  Each id shows the same crop twice: LEFT as it is
+in the frame; RIGHT as the model sees it (contrast-enhanced, squeezed to a square).  Judge what is inside the crop:
+  "clean"   no smoke, exhaust plume, vapour or haze coming from a vehicle anywhere in the crop;
+  "smoke"   some smoke / exhaust / vapour is visible in the crop, even faint or small;
+  "unsure"  cannot tell (too dark, too blurred, too small).
+For every "unsure" also say whether the doubtful patch is on or next to a vehicle (its body, wheels, bumper, the road
+just behind it): "near_vehicle": true or false (left out = true).
+Answer file: _grader/{answer_dir}/{stem}_<grader>.json, every id once, with this sheet set, e.g.
+  {{"grader": "A", "sheet_set": "{sheet_set}", "items": {{"{first}": {{"verdict": "clean", "note": ""}},
+    "<id>": {{"verdict": "unsure", "near_vehicle": true, "note": "grey patch under the bumper"}}, ...}}}}
+note: optional, short (e.g. "grey haze top left", "dust, not exhaust").
+"""
+
+
+def _qa_cell(raw: np.ndarray, tile: np.ndarray, nid: str, side: int = 224) -> np.ndarray:
+    h, w = raw.shape[:2]
+    s = side / float(max(h, w))
+    r = cv2.resize(raw, (max(1, int(round(w * s))), max(1, int(round(h * s)))), interpolation=cv2.INTER_AREA)
+    left = np.full((side, side, 3), 96, np.uint8)
+    oy, ox = (side - r.shape[0]) // 2, (side - r.shape[1]) // 2
+    left[oy:oy + r.shape[0], ox:ox + r.shape[1]] = r
+    right = cv2.resize(tile, (side, side), interpolation=cv2.INTER_AREA)
+    cell = np.full((side + 26, 2 * side + 6, 3), 255, np.uint8)
+    cell[26:, :side], cell[26:, side + 6:] = left, right
+    cv2.putText(cell, nid, (4, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2, cv2.LINE_AA)
+    return cell
+
+
+#: Amendment 1: the QA sample is half N8-region, half N8-rear tiles.
+N8_QA_SHARES = {"n8": 0.5, "n8r": 0.5}
+
+
+def make_n8_qa(index_path: str | Path, sheets_dir: str | Path, key_path: str | Path, *, n: int = N8_QA_TILES,
+               first: int = 0, seed: int = N8_QA_SEED, answer_dir: str = "r8", stem: str = "n8qa",
+               name: str = "N8 QA round 1", shares: Mapping[str, float] = N8_QA_SHARES) -> dict[str, Any]:
+    """Contact sheets of *n* random N8 tiles of an index (both splits; *shares* of N8-region and N8-rear; drawn as
+    training draws them, crop jitter, no flip shown) and their key (``n_NNN`` -> kind, frame, source, time, crop).
+    Each round gets a ``sheet_set`` token (a hash of its tiles) that its answers must carry, so answers to other
+    sheets never match.  A second round (the prereg's resample) continues the ids in the same key from an index
+    built with the first round's drops."""
+    sheets_dir, key_path = Path(sheets_dir), Path(key_path)
+    ds = RealFrameTiles(index_path, "all", shares, n, seed + first, resample=False)
+    key = json.loads(key_path.read_text()) if key_path.is_file() else {
+        "schema": N8_QA_SCHEMA, "what": "N8 tile QA (p8 prereg): id -> tile.  Builder key; never shown to the grader.",
+        "rounds": [], "items": {}}
+    if key.get("schema") != N8_QA_SCHEMA:
+        raise ValueError(f"{key_path} is not an N8 QA key ({key.get('schema')})")
+    taken = {int(k[2:]) for k in key["items"]}
+    if taken and first <= max(taken):
+        raise ValueError(f"ids from n_{first:03d} overlap {key_path.name} (last n_{max(taken):03d})")
+    sheets_dir.mkdir(parents=True, exist_ok=True)
+    cells, ids = [], []
+    for i in range(n):
+        kind, fi, (x0, y0, x1, y1), _flip, geom = ds._plan[i]
+        f = ds.frames[kind][fi]
+        img = cv2.imread(f["path"], cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"{f['id']} unreadable")
+        from ..preprocess import enhance  # noqa: PLC0415
+
+        nid = f"n_{first + i:03d}"
+        cells.append(_qa_cell(img[y0:y1, x0:x1], to_tile(enhance(img)[y0:y1, x0:x1]), nid))
+        ids.append(nid)
+        key["items"][nid] = {"kind": kind, "frame": str(f["id"]).split("#")[0], "entry": f["id"],
+                             "origin": f.get("origin", "n8"), "source": f["source"], "t": f.get("t"),
+                             "split": f["split"], "crop": [x0, y0, x1, y1], "geometry": geom,
+                             "round": len(key["rounds"]) + 1, "sheet": f"sheet_{(first + i) // 20:02d}.jpg"}
+    token = hashlib.sha256(json.dumps({k: key["items"][k] for k in ids}, sort_keys=True).encode()).hexdigest()[:12]
+    for s0 in range(0, n, 20):
+        rows = []
+        for r0 in range(s0, min(n, s0 + 20), 4):
+            row = cells[r0:r0 + 4]
+            row += [np.full_like(cells[0], 255)] * (4 - len(row))
+            rows.append(np.hstack([np.pad(c, ((0, 8), (0, 12), (0, 0)), constant_values=255) for c in row]))
+        sheet = np.vstack(rows)
+        head = np.full((34, sheet.shape[1], 3), 255, np.uint8)
+        cv2.putText(head, f"{name}   sheet set {token}   {ids[s0]}-{ids[min(n, s0 + 20) - 1]}", (6, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2, cv2.LINE_AA)
+        sheet = np.vstack([head, sheet])
+        cv2.imwrite(str(sheets_dir / f"sheet_{(first + s0) // 20:02d}.jpg"), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    idx = json.loads(Path(index_path).read_text())
+    key["rounds"].append({"first": ids[0], "last": ids[-1], "n": n, "seed": seed + first, "sheet_set": token,
+                          "shares": dict(shares),
+                          "index": str(Path(index_path).resolve()), "index_sha256": RP._sha256(Path(index_path)),
+                          "n8": idx.get("n8"), "answers": f"_grader/{answer_dir}/{stem}_<grader>.json"})
+    (sheets_dir / f"README_{ids[0]}.txt").write_text(N8_README.format(
+        name=name, n=n, first=ids[0], last=ids[-1], answer_dir=answer_dir, stem=stem, sheet_set=token))
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.write_text(json.dumps(key, indent=1))
+    cur = [key["items"][i] for i in ids]
+    return {"tiles": n, "first": ids[0], "last": ids[-1], "dir": str(sheets_dir), "sheet_set": token,
+            "kinds": dict(Counter(v["kind"] for v in cur)),
+            "geometry": dict(Counter(v["geometry"] for v in cur)),
+            "origin": dict(Counter(v["origin"] for v in cur)),
+            "split": dict(Counter(f"{v['kind']}:{v['split']}" for v in cur)),
+            "frames": len({key["items"][i]["frame"] for i in ids}), "sources": len({key["items"][i]["source"] for i in ids})}
+
+
+class N8QAError(RuntimeError):
+    """The N8 QA is incomplete, or its smoke rule stops the run."""
+
+
+#: p8 amendment 3: a rulings file (gate side) lists QA tiles whose frames are dropped before round 2, per rule, with
+#: a scope: ``frame`` (the tile's frame), ``frame_window`` (a video frame: its video's N8 frames within
+#: ``N8_WINDOW_S``; a bgx frame: itself), ``source`` (every N8 frame and N8-rear vehicle of the tile's source).
+N8_RULINGS_SCHEMA = "asg.p8_n8_rulings/1"
+N8_DROP_SCOPES = ("frame", "frame_window", "source")
+
+
+def _n8_tile_drop(item: Mapping[str, Any], scope: str, n8_frames: Sequence[Mapping[str, Any]]
+                  ) -> tuple[set[str], set[str]]:
+    """(frames, sources) a QA tile drops under *scope*.  A bgx frame (an N8-rear tile's frame outside the N8 file)
+    has no video time: ``frame_window`` drops the frame itself.  Dropped frames and sources leave N8-region, N8-rear
+    and the bgx kind (ruling 83b)."""
+    if scope not in N8_DROP_SCOPES:
+        raise ValueError(f"drop scope {scope!r} not in {N8_DROP_SCOPES}")
+    if scope == "source":
+        return set(), {str(item["source"])}
+    fid = str(item["frame"])
+    f = next((g for g in n8_frames if g["id"] == fid), None)
+    if f is None or scope == "frame":
+        return {fid}, set()
+    return {g["id"] for g in n8_frames
+            if g["source"] == f["source"] and abs(float(g["t"]) - float(f["t"])) <= N8_WINDOW_S}, set()
+
+
+def n8_drops(qa_key_path: str | Path, answer_paths: Sequence[str | Path], n8_path: str | Path,
+             out_path: str | Path, rulings_path: str | Path | None = None) -> dict[str, Any]:
+    """The prereg's N8 smoke rule over the QA answers (every tile of every round answered by at least one grader;
+    a tile is ``smoke`` when any grader says so).  Round 1 at most ``N8_QA_MAX_SMOKE`` smoke: ``pass``, nothing
+    dropped.  Over it: every smoke tile's frame and the N8 frames of its video within ``N8_WINDOW_S`` are dropped
+    (a bgx frame: itself), with the drops of *rulings_path* (amendment 3: per rule, tiles and a scope -- see
+    :data:`N8_DROP_SCOPES`; its ``round1_smoke`` must equal the answers' smoke tiles), and the prereg resamples
+    once -- ``resample`` (a round-2 sheet from an index without the drops is needed; :class:`N8QAError`) until
+    round 2 is answered in full: ``pass_after_resample`` when its smoke share is at most the limit (its smoke tiles
+    are dropped as round 1's, its ``unsure`` tiles near a vehicle -- ``near_vehicle`` not false -- at frame level),
+    else ``fail_after_resample`` (stop p8).  The drops file is written in every case (it is the input of the
+    round-2 index); raises :class:`N8QAError` unless the status passes."""
+    key = json.loads(Path(qa_key_path).read_text())
+    items, rounds = key["items"], key["rounds"]
+    verdicts: dict[str, list[str]] = {}
+    near: dict[str, bool] = {}
+    sets = {rd["sheet_set"]: r for r, rd in enumerate(rounds, 1)}
+    for p in answer_paths:
+        d = json.loads(Path(p).read_text())
+        if d.get("sheet_set") not in sets:
+            raise ValueError(f"{Path(p).name}: sheet_set {d.get('sheet_set')!r} is not a round of {Path(qa_key_path).name}"
+                             " (answers to other sheets)")
+        for nid, a in d.get("items", {}).items():
+            if nid not in items or items[nid]["round"] != sets[d["sheet_set"]]:
+                raise ValueError(f"{Path(p).name}: id {nid} is not in its sheet set")
+            v = str(a.get("verdict", "")).strip().lower()
+            if v not in N8_QA_VERDICTS:
+                raise ValueError(f"{Path(p).name}: {nid} verdict {a.get('verdict')!r} not in {N8_QA_VERDICTS}")
+            nv = a.get("near_vehicle", True)
+            if not isinstance(nv, bool):
+                raise ValueError(f"{Path(p).name}: {nid} near_vehicle {nv!r} is not true / false")
+            verdicts.setdefault(nid, []).append(v)
+            if v == "unsure":
+                near[nid] = near.get(nid, False) or nv
+    rulings = json.loads(Path(rulings_path).read_text()) if rulings_path else None
+    if rulings is not None:
+        if rulings.get("schema") != N8_RULINGS_SCHEMA:
+            raise ValueError(f"{rulings_path}: not an N8 rulings file ({rulings.get('schema')})")
+        for rule in rulings["drops"]:
+            bad = [t for t in rule["tiles"] if t not in items]
+            if bad or rule["scope"] not in N8_DROP_SCOPES:
+                raise ValueError(f"{rulings_path}: rule {rule['rule']}: tiles {bad} not in the key or scope "
+                                 f"{rule['scope']!r} unknown")
+    n8 = json.loads(Path(n8_path).read_text())
+    res: dict[str, Any] = {"schema": N8_DROPS_SCHEMA, "rule": f"smoke share > {N8_QA_MAX_SMOKE}: drop each smoke "
+                           f"tile's frame and its video's N8 frames within {N8_WINDOW_S} s, resample once",
+                           "n8_sha256": RP._sha256(Path(n8_path)),
+                           "answers": [{"file": Path(a).name, "sha256": RP._sha256(Path(a))} for a in answer_paths],
+                           "rulings": ({"file": Path(rulings_path).name, "sha256": RP._sha256(Path(rulings_path)),
+                                        "what": rulings.get("what")} if rulings is not None else None),
+                           "rounds": [], "by_rule": [], "frames": [], "sources": []}
+    drops: set[str] = set()
+    sources: set[str] = set()
+
+    def drop(rule: str, scope: str, tiles: Sequence[str]) -> None:
+        fr, so = set(), set()
+        for t in tiles:
+            a, b = _n8_tile_drop(items[t], scope, n8["frames"])
+            fr |= a
+            so |= b
+        drops.update(fr)
+        sources.update(so)
+        res["by_rule"].append({"rule": rule, "scope": scope, "tiles": sorted(tiles), "frames": sorted(fr),
+                               "sources": sorted(so)})
+
+    status = "pass"
+    for r, rd in enumerate(rounds, 1):
+        ids = [k for k, v in items.items() if v["round"] == r]
+        missing = [k for k in ids if not verdicts.get(k)]
+        if missing and r == 1:
+            raise N8QAError(f"{len(missing)} round-1 N8 QA tiles have no answer (e.g. {sorted(missing)[:3]})")
+        if missing:
+            status = "resample"
+            res["rounds"].append({"round": r, "tiles": len(ids), "answered": len(ids) - len(missing)})
+            break
+        smoke_ids = sorted(k for k in ids if "smoke" in verdicts[k])
+        share = len(smoke_ids) / max(1, len(ids))
+        res["rounds"].append({"round": r, "tiles": len(ids), "smoke": len(smoke_ids), "share": round(share, 4),
+                              "verdicts": dict(Counter(v for k in ids for v in verdicts[k])), "smoke_tiles": smoke_ids})
+        if r == 1:
+            if share <= N8_QA_MAX_SMOKE:
+                break
+            drop("round 1 smoke", "frame_window", smoke_ids)
+            if rulings is not None:
+                listed = sorted(rulings.get("round1_smoke", []))
+                if listed != smoke_ids:
+                    raise ValueError(f"{rulings_path}: round1_smoke {listed} differs from the answers' {smoke_ids}")
+                for rule in rulings["drops"]:
+                    drop(rule["rule"], rule["scope"], rule["tiles"])
+            status = "resample"
+        else:
+            status = "pass_after_resample" if share <= N8_QA_MAX_SMOKE else "fail_after_resample"
+            if status == "pass_after_resample":
+                drop(f"round {r} smoke", "frame_window", smoke_ids)
+                drop(f"round {r} unsure near a vehicle", "frame",
+                     sorted(k for k in ids if "smoke" not in verdicts[k] and near.get(k, False)))
+            break
+    res.update(status=status, frames=sorted(drops), sources=sorted(sources), n_dropped=len(drops),
+               n_sources=len(sources))
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(res, indent=1))
+    out = {k: v for k, v in res.items() if k not in ("frames", "answers", "by_rule")}
+    out["by_rule"] = [{k: (len(v) if isinstance(v, list) else v) for k, v in b.items()} for b in res["by_rule"]]
+    if status not in ("pass", "pass_after_resample"):
+        raise N8QAError(f"N8 QA status {status}: " + ("answer the round-2 (resample) sheet in full"
+                                                       if status == "resample"
+                                                       else "round 2 is still over the smoke limit -- stop p8"))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -911,6 +1484,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     ix.add_argument("--grids", required=True)
     ix.add_argument("--out", required=True)
     ix.add_argument("--frame-limit", type=int, default=None, help="toy runs: at most N frames per kind")
+    ix.add_argument("--n8", default=None, help="p8: an annotated N8 file (`n8 select` + `n8 annotate`)")
+    ix.add_argument("--n8-drops", default=None, help="p8: the N8 QA drops (`n8 drops`)")
+    n8p = sub.add_parser("n8", help="p8: same-domain clean-vehicle negatives (N8)")
+    n8s = n8p.add_subparsers(dest="n8cmd", required=True)
+    a = n8s.add_parser("select", help="the N8 frames of a spec (prereg rules); refuses an existing --out")
+    a.add_argument("--spec", required=True)
+    a.add_argument("--out", required=True)
+    a = n8s.add_parser("annotate", help="vehicle detections + views and DB-Net grids for an N8 file")
+    a.add_argument("--n8", required=True)
+    a.add_argument("--probe", required=True, help="the composite cache's vehicle_probe.npz")
+    a.add_argument("--grids", required=True)
+    a.add_argument("--device", default=None)
+    a = n8s.add_parser("qa", help="N8 QA contact sheets (a round of random tiles) and key")
+    a.add_argument("--index", required=True)
+    a.add_argument("--sheets", required=True)
+    a.add_argument("--key", required=True)
+    a.add_argument("--n", type=int, default=N8_QA_TILES)
+    a.add_argument("--first", type=int, default=0)
+    a.add_argument("--answer-dir", default="r8")
+    a.add_argument("--stem", default="n8qa")
+    a.add_argument("--name", default="N8 QA round 1")
+    a = n8s.add_parser("drops", help="the N8 QA smoke rule; exit 3 unless it passes (the drops file is written)")
+    a.add_argument("--key", required=True)
+    a.add_argument("--answers", nargs="*", default=[])
+    a.add_argument("--n8", required=True)
+    a.add_argument("--out", required=True)
+    a.add_argument("--rulings", default=None, help="amendment 3: the gate's N8 QA rulings (drops before round 2)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.cmd == "grids":
@@ -926,7 +1526,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"refused: {exc}", file=sys.stderr)
             return 3
     elif args.cmd == "index":
-        res = build_index(args.labels, args.cache, args.assets, args.grids, args.out, frame_limit=args.frame_limit)
+        res = build_index(args.labels, args.cache, args.assets, args.grids, args.out, frame_limit=args.frame_limit,
+                          n8_path=args.n8, n8_drops_path=args.n8_drops)
+    elif args.cmd == "n8":
+        if args.n8cmd == "select":
+            res = select_n8(args.spec, args.out)
+        elif args.n8cmd == "annotate":
+            res = annotate_n8(args.n8, args.probe, args.grids, device=args.device)
+        elif args.n8cmd == "qa":
+            res = make_n8_qa(args.index, args.sheets, args.key, n=args.n, first=args.first,
+                             answer_dir=args.answer_dir, stem=args.stem, name=args.name)
+        else:
+            try:
+                res = n8_drops(args.key, args.answers, args.n8, args.out, rulings_path=args.rulings)
+            except N8QAError as exc:
+                print(f"refused: {exc}", file=sys.stderr)
+                return 3
     else:
         pids = None
         if args.pids_from_key:

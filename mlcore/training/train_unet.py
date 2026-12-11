@@ -34,7 +34,8 @@ frames: :class:`mlcore.training.real_frames.RealFrameTiles` cuts each tile as
 c_ver cuts its confirmer crops (a DB-Net region's bbox + 10 % from the
 ``enhance()``d frame, resized to 256) from a ``real_frames index`` (``--real-index``),
 the positives restricted to the QA-kept frames (``--real-kept``, from
-``real_frames kept``).  ``--real-mix p7A|p7B`` is the pre-registered mix (p7B's v2
+``real_frames kept``).  ``--real-mix p7A|p7B|p8A|p8B`` is the pre-registered mix (p8 adds the
+index's N8 same-domain clean-vehicle negatives; the v2
 share is drawn from smoke_synth at ``--data``, as ``--synth-mix``); the
 validation tiles (same mix, the val sources) are generated once and frozen.  The
 same checkpoint protections as ``composite`` apply, and each epoch's geometry
@@ -1029,6 +1030,8 @@ def train(
         if geometry is not None:
             record["geometry"] = geometry           # ruling 81: the epoch's crop geometries, per tile kind
             record["pos_source_tiles"] = real_train.source_counts()   # ruling 82: source-first sampling
+            if real_train.alloc.get("n8r"):
+                record["n8r_origin_tiles"] = real_train.origin_counts()   # p8 amendment 2: 50 / 50 by origin
         history.append(record)
         logger.info(
             "epoch %02d/%d  train %.4f  val %.4f  dice %.4f  iou %.4f  acc %.4f  P %.4f  R %.4f  (%.1fs)",
@@ -1152,7 +1155,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="keep the epoch with the best val Dice (default) or the lowest val loss")
     parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
     parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
-    parser.add_argument("--real-mix", choices=("p7A", "p7B"), default=None, help="real_frames: the prereg's mix")
+    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B"), default=None,
+                        help="real_frames: the prereg's mix (p8: with the index's N8 negatives)")
     parser.add_argument("--real-train", type=int, default=4000, help="real_frames: tiles per epoch (v2 included)")
     parser.add_argument("--real-val", type=int, default=1000, help="real_frames: frozen val tiles (v2 included)")
     parser.add_argument("--synth-mix", type=float, default=0.0,

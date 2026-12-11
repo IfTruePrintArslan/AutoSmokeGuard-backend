@@ -317,7 +317,7 @@ def test_tiles_follow_the_mix_the_geometry_and_the_kept_list(tmp_path):
     assert ds.alloc == {"pos": 100, "bgx": 50, "mined": 50} and len(ds) == 200
     assert {f["id"] for f in ds.frames["pos"]} == set(kept)
     g = ds.geometry_counts()
-    assert set(g) == set(RF.KINDS) and sum(g["pos"].values()) == 100
+    assert set(g) == {"pos", "bgx", "mined"} and sum(g["pos"].values()) == 100
     assert set(g["pos"]) == {"0.7", "0.4", "0.4_for_0.7", "core_box"} and "rear" in g["bgx"]
     drew_07 = g["pos"]["0.7"] + g["pos"]["0.4_for_0.7"]                 # the frames with a region: 75 % at 0.7
     assert 0.6 < drew_07 / (100 - g["pos"]["core_box"]) < 0.9
@@ -338,7 +338,7 @@ def test_tiles_follow_the_mix_the_geometry_and_the_kept_list(tmp_path):
         assert tile.shape == (RF.P7_TILE, RF.P7_TILE, 3) and mask.shape == (RF.P7_TILE, RF.P7_TILE)
         assert (mask == RF.MASK_SMOKE).any() if kind == "pos" else not mask.any()
         seen.add(kind)
-    assert seen == set(RF.KINDS)
+    assert seen == {"pos", "bgx", "mined"}
     x, y = ds[0]
     assert tuple(x.shape) == (3, RF.P7_TILE, RF.P7_TILE) and tuple(y.shape) == (1, RF.P7_TILE, RF.P7_TILE)
     with pytest.raises(ValueError, match="no pos frames"):
@@ -382,7 +382,7 @@ def test_train_unet_real_frames_mode_end_to_end(tmp_path, monkeypatch):
     assert man["data_source"] == "real_frames" and man["train"]["mix"] == "p7B" and man["train"]["kept_file"]["toy"]
     assert man["mix"]["synth_tiles"] == 3 and man["train"]["tiles"] == 17
     assert man["val"]["v2_tiles"] == 1 and man["val"]["frozen_sha256"] == summary["val_sha256"]
-    assert all(set(h["geometry"]) <= set(RF.KINDS) for h in blob["history"])
+    assert all(set(h["geometry"]) <= {"pos", "bgx", "mined"} for h in blob["history"])
     assert man["train"]["geometry"]["planned"] == [list(g) for g in RF.GEOMETRY]
     assert all(sum(h["pos_source_tiles"].values()) == man["train"]["alloc"]["pos"] for h in blob["history"])
     assert man["train"]["pos_sampling"].startswith("source first") and man["train"]["pos_source_shares"]
@@ -475,3 +475,307 @@ def test_the_dbnet_block_anchor_and_labels_changed_after_their_qa(tmp_path):
         RF.build_labels(tmp_path / "key.json", [tmp_path / "a.json"], tmp_path / "grids", tmp_path / "lab")
     with pytest.raises(ValueError, match="start a new key"):
         RF.make_label_qa(tmp_path / "lab", tmp_path / "qa", tmp_path / "qakey.json", pids=[], first=99)
+
+
+# --------------------------------------------------------------------------- #
+# p8: N8 same-domain clean-vehicle negatives (prereg 2026-12-12, amendments 1 and 2)
+# --------------------------------------------------------------------------- #
+
+def test_n8_selection_follows_the_prereg(tmp_path, monkeypatch):
+    """none at conf >= 2, real_photo not false, nothing within 3.0 s of a smoke frame of the same video (this screen
+    or another screen's frames of that video), no source of an excluded plume-box frame; split by source."""
+    monkeypatch.setattr(RF, "EXCLUDED_PIDS", {"p_0001": "test exclusion"})
+    (tmp_path / "frames").mkdir()
+    (tmp_path / "s").mkdir()
+    rows = [  # sid, video, t, verdict, conf, real_photo
+        ("x_0000", "vidA", 0.0, "none", 3, True),      # 3.0 s from an exhaust frame: out
+        ("x_0001", "vidA", 3.0, "exhaust", 3, True),
+        ("x_0002", "vidA", 6.1, "none", 2, True),      # 3.1 s away: in
+        ("x_0003", "vidA", 20.0, "none", 1, True),     # conf 1: out
+        ("x_0004", "vidB", 0.0, "none", 3, True),      # an s2 frame of vidB at 2.0 s is other_smoke: out
+        ("x_0005", "vidC", 0.0, "none", 3, False),     # not a real photo: out
+        ("x_0006", "vidD", 0.0, "none", 3, True),      # vidD is an excluded plume-box frame's source: out
+        ("x_0007", "vidE", 0.0, "none", 3, True),      # in
+        ("x_0008", "vidE", 30.0, "maybe", 2, True),
+    ]
+    xmap, xgr = {}, {}
+    for sid, vid, t, v, c, rp in rows:
+        cv2.imwrite(str(tmp_path / "frames" / f"{sid}.jpg"), np.full((48, 64, 3), 100, np.uint8))
+        xmap[sid] = {"video": vid, "t": t, "sha256": RP._sha256(tmp_path / "frames" / f"{sid}.jpg")}
+        xgr[sid] = {"verdict": v, "conf": c, "real_photo": rp, "note": ""}
+    (tmp_path / "xmap.json").write_text(json.dumps(xmap))
+    (tmp_path / "xg.json").write_text(json.dumps({"grader": "x1", "items": xgr}))
+    cv2.imwrite(str(tmp_path / "s" / "s0.jpg"), np.full((48, 64, 3), 90, np.uint8))
+    (tmp_path / "s2map.json").write_text(json.dumps({"s_0000": {"id": "m0", "file": "s/s0.jpg"}}))
+    (tmp_path / "s2g.json").write_text(json.dumps({"items": {"s_0000": {"verdict": "other_smoke", "conf": 3}}}))
+    (tmp_path / "manifest.jsonl").write_text(json.dumps({"id": "m0", "from_video": "vidB", "frame_time": 2.0}) + "\n")
+    (tmp_path / "pbkey.json").write_text(json.dumps({"items": {"p_0001": {"source": "vidD"}}}))
+    (tmp_path / "lab").mkdir()
+    (tmp_path / "lab" / "labels.json").write_text(json.dumps({"items": {}, "excluded": {}}))
+    spec = {"screen": {"name": "x", "map": "xmap.json", "root": "frames", "frame_template": "{sid}.jpg",
+                       "grades": ["xg.json"], "source_fields": ["video"], "time_field": "t"},
+            "context_screens": [{"name": "s2", "map": "s2map.json", "root": ".", "rel_field": "file",
+                                 "grades": ["s2g.json"], "manifest": "manifest.jsonl", "manifest_key": "id",
+                                 "source_fields": ["from_video"], "time_field": "frame_time"}],
+            "plumebox_keys": ["pbkey.json"], "labels": "lab", "min_conf": 2, "window_s": 3.0}
+    (tmp_path / "spec.json").write_text(json.dumps(spec))
+    res = RF.select_n8(tmp_path / "spec.json", tmp_path / "n8.json")
+    doc = json.loads((tmp_path / "n8.json").read_text())
+    assert [f["id"] for f in doc["frames"]] == ["x:x_0002", "x:x_0007"]
+    assert res["counts"] == {"n8": 2, "near_smoke": 2, "near_smoke_only_other_screens": 1, "not_none": 2,
+                             "conf_under_min": 1, "real_photo_false": 1, "excluded_source": 1}
+    assert doc["excluded_sources"] == {"vidD": ["p_0001"]}
+    assert all(f["split"] == RF.p7_split(f["source"]) for f in doc["frames"])
+    assert sum(b["frames"] for b in res["by_split"].values()) == 2
+    with pytest.raises(FileExistsError):
+        RF.select_n8(tmp_path / "spec.json", tmp_path / "n8.json")
+
+
+def _n8_case(tmp_path):
+    """labels + composite-like negatives (bgx vehicles graded rear) + an annotated N8 file: frames of vid0 / vid4
+    (train) and vid1 (val), a rear-view vehicle each, DB-Net hot under it on most; one frame with a front view only
+    and a cold grid (no crop)."""
+    _labelled(tmp_path)
+    cache, assets = _negatives(tmp_path)
+    rows = [json.loads(line) for line in (cache / "backgrounds.jsonl").read_text().splitlines() if line.strip()]
+    for r in rows:
+        if r["dataset"] == "bgx":
+            r["detections"] = [{**d, "view_label": "r"} for d in r["detections"]]
+    (cache / "backgrounds.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    (tmp_path / "n8f").mkdir()
+    rear = {"bbox": {"x": 150, "y": 60, "w": 80, "h": 60}, "vehicle_type": "car", "confidence": 0.9,
+            "p_view": [0.9, 0.03, 0.03, 0.04]}
+    front = {**rear, "p_view": [0.05, 0.05, 0.1, 0.8]}
+    frames = []
+    for k, (vid, t, dets, hot) in enumerate([("vid0", 0.0, [rear], True), ("vid0", 2.0, [rear], True),
+                                             ("vid0", 10.0, [rear], True), ("vid4", 1.0, [rear], False),
+                                             ("vid1", 0.0, [rear], True), ("vid1", 5.0, [rear], True),
+                                             ("vid4", 40.0, [front], False)]):
+        ref = f"x:x_{k:04d}"
+        path = tmp_path / "n8f" / f"x_{k:04d}.jpg"
+        cv2.imwrite(str(path), np.full((H, W, 3), 70 + 15 * k, np.uint8))
+        np.savez_compressed(tmp_path / "grids" / f"{RF._key_name(ref)}.npz",
+                            grid=_grid([(160, 125, 220, 150, 0.95)] if hot else []), shape=np.array([H, W]))
+        frames.append({"id": ref, "ref": ref, "path": str(path), "sha256": RP._sha256(path), "source": vid, "t": t,
+                       "split": RF.p7_split(vid), "conf": 3, "detections": [dict(d) for d in dets],
+                       "shape": [H, W]})
+    (tmp_path / "n8.json").write_text(json.dumps({"schema": RF.N8_SCHEMA, "annotation": {"detector": "test"},
+                                                  "frames": frames}))
+    return cache, assets
+
+
+def test_n8_index_region_and_rear_tiles_with_origin_first_draws(tmp_path):
+    cache, assets = _n8_case(tmp_path)
+    res = RF.build_index(tmp_path / "lab", cache, assets, tmp_path / "grids", tmp_path / "index.json",
+                         n8_path=tmp_path / "n8.json")
+    c = res["counts"]
+    assert c["n8"] == 6 and c["n8_no_crop"] == 1 and c["n8_no_crop_with_vehicles"] == 1 and c["n8_rear_only"] == 1
+    assert c["n8r_n8"] == 6 and c["n8r_bgx"] == 4 and c["n8r"] == 10            # the front view is not a rear source
+    idx = json.loads((tmp_path / "index.json").read_text())
+    rear = [f for f in idx["frames"] if f["kind"] == "n8r"]
+    assert all(f["split"] == RF.p7_split(f["source"]) for f in idx["frames"])
+    assert {f["split"] for f in rear if f["origin"] == "n8"} == {"train", "val"}
+    one = rear[0]
+    assert sorted(one["boxes"]) == sorted(f"s{s:g}" for s in RF.REAR_SCALES)
+    for sc in RF.REAR_SCALES:
+        for x0, y0, x1, y1 in one["boxes"][f"s{sc:g}"]:
+            side = ((x1 - x0) * (y1 - y0)) ** 0.5
+            assert side == pytest.approx(sc * 80, rel=0.08) and 0 <= x0 < x1 <= W and 0 <= y0 < y1 <= H
+    assert len(one["boxes"]["s0.19"]) == 3 and len(one["boxes"]["s1.49"]) == 1     # bumper ends when narrower
+    ds = RF.RealFrameTiles(tmp_path / "index.json", "train", {k: v for k, v in RF.P7_MIXES["p8A"].items()
+                                                               if k != "v2"}, 3400, 5)
+    assert ds.alloc == {"pos": 1400, "n8": 500, "n8r": 500, "bgx": 500, "mined": 500}
+    o = ds.origin_counts()
+    assert set(o) == {"n8", "bgx"} and abs(o["n8"] - 250) < 50                  # 50 / 50 by origin, not by vehicle
+    man = ds.manifest()
+    assert man["n8r_origin_tiles"] == o and man["n8r_sampling"].startswith("origin first")
+    assert {g for g in ds.geometry_counts()["n8r"]} <= {f"rear_s{s:g}" for s in RF.REAR_SCALES}
+    for i, (kind, *_r) in enumerate(ds._plan):
+        if kind in ("n8", "n8r"):
+            tile, mask = ds._read(i)
+            assert tile.shape == (RF.P7_TILE, RF.P7_TILE, 3) and not mask.any()
+    val = RF.RealFrameTiles(tmp_path / "index.json", "val", {k: v for k, v in RF.P7_MIXES["p8B"].items()
+                                                             if k != "v2"}, 900, 6, resample=False)
+    assert set(val.origin_counts()) == {"n8", "bgx"}
+
+
+def test_n8_qa_sheets_bind_their_answers_and_the_smoke_rule(tmp_path):
+    cache, assets = _n8_case(tmp_path)
+    RF.build_index(tmp_path / "lab", cache, assets, tmp_path / "grids", tmp_path / "i1.json",
+                   n8_path=tmp_path / "n8.json")
+    qa = RF.make_n8_qa(tmp_path / "i1.json", tmp_path / "qa", tmp_path / "n8key.json", n=100)
+    key = json.loads((tmp_path / "n8key.json").read_text())
+    token = key["rounds"][0]["sheet_set"]
+    with pytest.raises(ValueError, match="not an N8 QA key"):
+        RF.make_n8_qa(tmp_path / "i1.json", tmp_path / "qa_x", tmp_path / "qakey.json", n=10, first=500)
+    assert qa["kinds"] == {"n8": 50, "n8r": 50} and qa["sheet_set"] == token and len(token) == 12
+    assert sorted(p.name for p in (tmp_path / "qa").glob("sheet_*.jpg")) == [f"sheet_{i:02d}.jpg" for i in range(5)]
+    assert token in (tmp_path / "qa" / "README_n_000.txt").read_text()
+    ids = sorted(key["items"])
+
+    def answers(name, verdicts, sheet_set=token, which=ids):
+        p = tmp_path / name
+        p.write_text(json.dumps({"grader": "A", "sheet_set": sheet_set,
+                                 "items": {i: {"verdict": verdicts.get(i, "clean")} for i in which}}))
+        return p
+
+    with pytest.raises(RF.N8QAError, match="no answer"):
+        RF.n8_drops(tmp_path / "n8key.json", [], tmp_path / "n8.json", tmp_path / "d.json")
+    with pytest.raises(ValueError, match="sheet_set"):
+        RF.n8_drops(tmp_path / "n8key.json", [answers("stale.json", {}, "000000000000")], tmp_path / "n8.json",
+                    tmp_path / "d.json")
+    two = {ids[0]: "smoke", ids[1]: "smoke"}                                   # 2 % : pass, nothing dropped
+    res = RF.n8_drops(tmp_path / "n8key.json", [answers("a.json", two)], tmp_path / "n8.json", tmp_path / "d.json")
+    assert res["status"] == "pass" and res["n_dropped"] == 0
+    # 3 %: drop the smoke tiles' frames (+- 3 s of the same video; a bgx frame itself), then resample once
+    n8_tile = next(i for i in ids if key["items"][i]["frame"] == "x:x_0000")
+    bgx_tile = next(i for i in ids if key["items"][i]["origin"] == "bgx")
+    third = next(i for i in ids if i not in (n8_tile, bgx_tile))
+    three = {n8_tile: "smoke", bgx_tile: "smoke", third: "unsure"}
+    three[next(i for i in ids if i not in three)] = "smoke"
+    with pytest.raises(RF.N8QAError, match="round-2"):
+        RF.n8_drops(tmp_path / "n8key.json", [answers("a.json", three)], tmp_path / "n8.json", tmp_path / "d.json")
+    d = json.loads((tmp_path / "d.json").read_text())
+    n8f = {f["id"]: f for f in json.loads((tmp_path / "n8.json").read_text())["frames"]}
+    want = set()
+    for i, v in three.items():
+        if v != "smoke":
+            continue
+        fr = key["items"][i]["frame"]
+        want |= ({g for g, f in n8f.items() if f["source"] == n8f[fr]["source"] and abs(f["t"] - n8f[fr]["t"]) <= 3.0}
+                 if fr in n8f else {fr})
+    assert d["status"] == "resample" and set(d["frames"]) == want
+    assert {"x:x_0000", "x:x_0001"} <= want                                   # x_0001 is 2.0 s from x_0000
+    assert key["items"][bgx_tile]["frame"] in d["frames"]
+    RF.build_index(tmp_path / "lab", cache, assets, tmp_path / "grids", tmp_path / "i2.json",
+                   n8_path=tmp_path / "n8.json", n8_drops_path=tmp_path / "d.json")
+    i2 = json.loads((tmp_path / "i2.json").read_text())
+    assert not {f["id"].split("#")[0] for f in i2["frames"]} & set(d["frames"])   # ruling 83b: the bgx kind too
+    assert i2["counts"]["bgx_dropped_by_n8_qa"] >= 1
+    r2 = RF.make_n8_qa(tmp_path / "i2.json", tmp_path / "qa", tmp_path / "n8key.json", n=100, first=100,
+                       name="N8 QA round 2")
+    key = json.loads((tmp_path / "n8key.json").read_text())
+    ids2 = sorted(i for i, v in key["items"].items() if v["round"] == 2)
+    assert r2["first"] == "n_100" and r2["sheet_set"] != token and len(ids2) == 100
+    tok2 = key["rounds"][1]["sheet_set"]
+    a1 = answers("a.json", three)
+    ok2 = answers("b.json", {ids2[0]: "smoke"}, tok2, ids2)
+    res = RF.n8_drops(tmp_path / "n8key.json", [a1, ok2], tmp_path / "n8.json", tmp_path / "d.json")
+    d2 = json.loads((tmp_path / "d.json").read_text())
+    assert res["status"] == "pass_after_resample" and set(d["frames"]) < set(d2["frames"])   # + round 2's smoke tile
+    assert key["items"][ids2[0]]["frame"] in d2["frames"]
+    bad2 = answers("c.json", {i: "smoke" for i in ids2[:3]}, tok2, ids2)
+    with pytest.raises(RF.N8QAError, match="stop"):
+        RF.n8_drops(tmp_path / "n8key.json", [a1, bad2], tmp_path / "n8.json", tmp_path / "d.json")
+    with pytest.raises(ValueError, match="sheet set"):                       # a round-1 id under round 2's token
+        RF.n8_drops(tmp_path / "n8key.json", [answers("e.json", {}, tok2, ids[:1])], tmp_path / "n8.json",
+                    tmp_path / "d.json")
+
+
+def test_train_unet_p8_mix_end_to_end(tmp_path, monkeypatch):
+    from mlcore.training import train_unet as T
+
+    cache, assets = _n8_case(tmp_path)
+    RF.build_index(tmp_path / "lab", cache, assets, tmp_path / "grids", tmp_path / "index.json",
+                   n8_path=tmp_path / "n8.json")
+    RF.kept_list(tmp_path / "lab", None, [], tmp_path / "kept.json", toy_all=True)
+    synth = tmp_path / "synth"
+    for split in ("train", "val"):
+        (synth / split / "images").mkdir(parents=True)
+        (synth / split / "masks").mkdir(parents=True)
+        for k in range(4):
+            cv2.imwrite(str(synth / split / "images" / f"{k:06d}.png"), np.full((256, 256, 3), 50 * k, np.uint8))
+            cv2.imwrite(str(synth / split / "masks" / f"{k:06d}.png"), np.full((256, 256), 255 * (k % 2), np.uint8))
+    monkeypatch.setattr(T, "get_device", lambda: __import__("torch").device("cpu"))
+    opts = {"index": str(tmp_path / "index.json"), "kept": str(tmp_path / "kept.json"), "mix": "p8A",
+            "train": 4000, "val": 1000}
+    out = tmp_path / "cand.pt"
+    T.train(dataset_root=synth, out_path=out, epochs=1, batch_size=4, limit=40, warmup_epochs=1,
+            data_source="real_frames", composite=opts, select="val_loss", patience=100, base=8)
+    blob = __import__("torch").load(str(out), map_location="cpu", weights_only=False)
+    man = blob["dataset_manifest"]["train"]
+    assert man["mix"] == "p8A" and man["alloc"]["n8"] > 0 and man["alloc"]["n8r"] > 0
+    assert man["n8"]["sha256"] == RP._sha256(tmp_path / "n8.json") and man["n8r_origin_shares"]
+    assert man["draws_per_frame"]["n8"] == round(man["alloc"]["n8"] / man["frames"]["n8"], 2)    # ruling 83
+    assert set(man["n8r_draws_per_vehicle"]) == {"n8", "bgx"}
+    assert sum(blob["history"][0]["n8r_origin_tiles"].values()) == man["alloc"]["n8r"]
+
+
+def test_n8_rulings_scopes_and_round_two_drops(tmp_path):
+    """Amendment 3: rulings drop tiles' frames by scope (frame, frame +- 3 s, whole source) and must list round 1's
+    smoke tiles; dropped bgx frames leave N8-rear and the bgx kind (83b); round 2 passing drops its smoke tiles
+    (+- 3 s) and its unsure tiles near a vehicle (``near_vehicle`` not false) at frame level."""
+    cache, assets = _n8_case(tmp_path)
+    RF.build_index(tmp_path / "lab", cache, assets, tmp_path / "grids", tmp_path / "i1.json",
+                   n8_path=tmp_path / "n8.json")
+    RF.make_n8_qa(tmp_path / "i1.json", tmp_path / "qa", tmp_path / "n8key.json", n=100)
+    key = json.loads((tmp_path / "n8key.json").read_text())
+    it = key["items"]
+    ids = sorted(it)
+    tok = key["rounds"][0]["sheet_set"]
+    on = lambda fr, pool=ids: [i for i in pool if it[i]["frame"] == fr]           # noqa: E731
+    bgx_frames = sorted({v["frame"] for v in it.values() if v["origin"] == "bgx"})
+
+    def answers(name, verdicts, sheet_set, which, extra=None):
+        p = tmp_path / name
+        p.write_text(json.dumps({"grader": "A", "sheet_set": sheet_set, "items": {
+            i: {"verdict": verdicts.get(i, "clean"), **(extra or {}).get(i, {})} for i in which}}))
+        return p
+
+    smoke = (on("x:x_0003") + on(bgx_frames[0]))[:3]                               # 3 % > 2 %
+    rul = {"schema": RF.N8_RULINGS_SCHEMA, "what": "test", "round1_smoke": smoke, "drops": [
+        {"rule": "whole source", "scope": "source", "tiles": on("x:x_0005")[:1]},          # vid1: x_0004 + x_0005
+        {"rule": "frame only", "scope": "frame", "tiles": on("x:x_0001")[:1]},             # not x_0000 (2.0 s away)
+        {"rule": "bgx window", "scope": "frame_window", "tiles": on(bgx_frames[1])[:1]}]}
+    (tmp_path / "rul.json").write_text(json.dumps(rul))
+    a1 = answers("a1.json", dict.fromkeys(smoke, "smoke"), tok, ids)
+    with pytest.raises(RF.N8QAError, match="round-2"):
+        RF.n8_drops(tmp_path / "n8key.json", [a1], tmp_path / "n8.json", tmp_path / "d1.json",
+                    rulings_path=tmp_path / "rul.json")
+    d1 = json.loads((tmp_path / "d1.json").read_text())
+    want = {it[i]["frame"] for i in smoke} | {"x:x_0001", bgx_frames[1]}
+    assert d1["status"] == "resample" and set(d1["frames"]) == want and d1["sources"] == ["vid1"]
+    assert [b["rule"] for b in d1["by_rule"]] == ["round 1 smoke", "whole source", "frame only", "bgx window"]
+    bad = {**rul, "round1_smoke": smoke[:2]}
+    (tmp_path / "bad.json").write_text(json.dumps(bad))
+    with pytest.raises(ValueError, match="round1_smoke"):
+        RF.n8_drops(tmp_path / "n8key.json", [a1], tmp_path / "n8.json", tmp_path / "dx.json",
+                    rulings_path=tmp_path / "bad.json")
+    (tmp_path / "bad.json").write_text(json.dumps({**rul, "drops": [{**rul["drops"][0], "scope": "video"}]}))
+    with pytest.raises(ValueError, match="scope"):
+        RF.n8_drops(tmp_path / "n8key.json", [a1], tmp_path / "n8.json", tmp_path / "dx.json",
+                    rulings_path=tmp_path / "bad.json")
+    res = RF.build_index(tmp_path / "lab", cache, assets, tmp_path / "grids", tmp_path / "i2.json",
+                         n8_path=tmp_path / "n8.json", n8_drops_path=tmp_path / "d1.json")
+    i2 = json.loads((tmp_path / "i2.json").read_text())
+    left = {f["id"].split("#")[0] for f in i2["frames"]}
+    assert not left & want and not any(f["source"] == "vid1" for f in i2["frames"] if f["kind"] in ("n8", "n8r"))
+    assert {"x:x_0000", "x:x_0002"} <= left                                       # frame scope: x_0000 stays
+    assert res["counts"]["bgx_dropped_by_n8_qa"] == len({it[i]["frame"] for i in smoke if it[i]["origin"] == "bgx"}
+                                                        | {bgx_frames[1]})
+    assert res["n8"]["sources_dropped"] == ["vid1"] and res["n8"]["drops_status"] == "resample"
+    # round 2 from what remains
+    RF.make_n8_qa(tmp_path / "i2.json", tmp_path / "qa2", tmp_path / "n8key.json", n=100, first=100,
+                  stem="n8qa2", name="N8 QA round 2")
+    key = json.loads((tmp_path / "n8key.json").read_text())
+    it = key["items"]
+    ids2 = sorted(i for i, v in it.items() if v["round"] == 2)
+    tok2 = key["rounds"][1]["sheet_set"]
+    assert '"near_vehicle"' in (tmp_path / "qa2" / "README_n_100.txt").read_text()
+    bgx2 = next(i for i in ids2 if it[i]["origin"] == "bgx")
+    v2 = {on("x:x_0000", ids2)[0]: "smoke", on("x:x_0002", ids2)[0]: "unsure", bgx2: "unsure"}
+    ex2 = {on("x:x_0002", ids2)[0]: {"near_vehicle": False}}                     # bgx2: left out = near
+    with pytest.raises(ValueError, match="near_vehicle"):
+        RF.n8_drops(tmp_path / "n8key.json", [a1, answers("b0.json", v2, tok2, ids2,
+                                                           {bgx2: {"near_vehicle": "yes"}})],
+                    tmp_path / "n8.json", tmp_path / "dx.json", rulings_path=tmp_path / "rul.json")
+    part = answers("bp.json", v2, tok2, ids2[:50])
+    with pytest.raises(RF.N8QAError, match="in full"):
+        RF.n8_drops(tmp_path / "n8key.json", [a1, part], tmp_path / "n8.json", tmp_path / "dx.json",
+                    rulings_path=tmp_path / "rul.json")
+    res = RF.n8_drops(tmp_path / "n8key.json", [a1, answers("b.json", v2, tok2, ids2, ex2)], tmp_path / "n8.json",
+                      tmp_path / "d2.json", rulings_path=tmp_path / "rul.json")
+    d2 = json.loads((tmp_path / "d2.json").read_text())
+    assert res["status"] == "pass_after_resample" and res["rounds"][1]["smoke"] == 1
+    assert set(d2["frames"]) == want | {"x:x_0000", it[bgx2]["frame"]}           # x_0002 (near_vehicle false) stays
+    assert [b["rule"] for b in d2["by_rule"]][-2:] == ["round 2 smoke", "round 2 unsure near a vehicle"]
