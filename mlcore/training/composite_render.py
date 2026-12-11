@@ -8,6 +8,7 @@ can be inspected and graded.  One render covers one ``(cache, split, seed)``::
     python -m mlcore.training.composite_render --cache DIR --split train --seed 779 \\
         --positives 300 --negatives 100 --out OUT/cal779
     python -m mlcore.training.composite_render ... --label-variant S --out OUT/train_S
+    python -m mlcore.training.composite_render ... --arms S,R --out OUT/train      # both label arms, one render
 
 Layout of ``OUT``::
 
@@ -15,6 +16,10 @@ Layout of ``OUT``::
     shard_00000/tiles/0000000.jpg   256 px BGR tile, JPEG quality 95
     shard_00000/masks/0000000.png   0 background / 100 ignore / 255 smoke
     shard_00000/features.jsonl      one row per index of the shard that was rendered or skipped
+
+With ``--arms S,R`` (round 4g P3n, ruling 67: one render, two masks) there is no ``masks/``: every tile has
+``masks_S/<index>.png`` and ``masks_R/<index>.png`` (the label arms of :func:`~.composite_dataset.variant_label`,
+identical images); a row's ``masks`` maps each arm to its file and ``mask`` is the generator's own variant's.
 
 * Deterministic: tile *i* depends only on ``(cache, split, seed, i)`` (:meth:`CompositeGenerator.sample` at
   epoch 0) -- and, for a tile the frame cap re-rendered, the frames it excluded (recorded in its row; the passes are
@@ -73,11 +78,13 @@ ROW_META = ("label", "negative_kind", "background", "background_dataset", "backg
             "crop", "crop_kind", "crop_upscale", "origin", "element", "element_dataset", "element_kind",
             "colour_kind", "candidates", "rejects", "reserve_draws", "anchor", "attempts", "mask_coverage",
             "ignore_coverage", "camera", "scene", "distractor", "on_cast_shadow", "geometry_tries",
-            "label_mode", "label_variant", "s_core_area", "reserve_tried", "plume_density", "sim")
+            "label_mode", "label_variant", "s_core_area", "reserve_tried", "plume_density", "sim",
+            "label_modes", "arm_coverage")
 
 _GEN: Any = None
 _OUT: Path | None = None
 _FALLBACK = "reserve"
+_ARMS: tuple[str, ...] = ()
 
 
 def shard_dir(out: Path, shard: int) -> Path:
@@ -87,6 +94,24 @@ def shard_dir(out: Path, shard: int) -> Path:
 def tile_paths(out: Path, index: int, shard_size: int) -> tuple[Path, Path]:
     d = shard_dir(out, index // shard_size)
     return d / "tiles" / f"{int(index):07d}.jpg", d / "masks" / f"{int(index):07d}.png"
+
+
+def arm_mask_path(out: Path, index: int, shard_size: int, arm: str) -> Path:
+    """The mask of tile *index* in label arm *arm* of a dual-arm render (round 4g P3n, ruling 67)."""
+    return shard_dir(out, index // shard_size) / f"masks_{arm}" / f"{int(index):07d}.png"
+
+
+def parse_arms(arms: "str | Sequence[str] | None") -> tuple[str, ...]:
+    """``"S,R"`` / ``("S", "R")`` -> ``("S", "R")`` (every label variant, in :data:`LABEL_VARIANTS` order); ``None``
+    or empty -> ``()`` (a single-variant render).  A dual-arm render holds every arm: a subset is refused."""
+    from .composite_dataset import LABEL_VARIANTS  # noqa: PLC0415
+
+    if not arms:
+        return ()
+    got = [a.strip() for a in (arms.split(",") if isinstance(arms, str) else arms) if a.strip()]
+    if sorted(got) != sorted(LABEL_VARIANTS) or len(set(got)) != len(got):
+        raise ValueError(f"--arms must name every label variant {LABEL_VARIANTS} once, got {arms!r}")
+    return tuple(LABEL_VARIANTS)
 
 
 def _write_atomic(path: Path, ext: str, img: np.ndarray, params: Sequence[int] = ()) -> None:
@@ -115,12 +140,15 @@ def _json_safe(v: Any) -> Any:
 
 
 def _init(cache: str, split: str, seed: int, label_variant: str, negative_fraction: float | None,
-          data_root: str | None, out: str, fallback: str, shard_size: int, size: int | None = None) -> None:
-    global _GEN, _OUT, _FALLBACK, SHARD_SIZE
+          data_root: str | None, out: str, fallback: str, shard_size: int, size: int | None = None,
+          arms: Sequence[str] = ()) -> None:
+    global _GEN, _OUT, _FALLBACK, SHARD_SIZE, _ARMS
     cv2.setNumThreads(1)
     from .composite_dataset import CompositeGenerator  # noqa: PLC0415
 
-    kw: dict[str, Any] = {"seed": int(seed), "label_variant": label_variant, "data_root": data_root}
+    _ARMS = tuple(arms)
+    kw: dict[str, Any] = {"seed": int(seed), "label_variant": label_variant, "data_root": data_root,
+                          "dual_labels": bool(_ARMS)}
     if negative_fraction is not None:
         kw["negative_fraction"] = float(negative_fraction)
     if size is not None:
@@ -141,9 +169,12 @@ def render_one(index: int, exclude: Sequence[str] | None = None, cap_pass: int =
     ms = round(1000.0 * (time.perf_counter() - t0), 1)
     shard = int(index) // SHARD_SIZE
     tile, mpath = tile_paths(out, int(index), SHARD_SIZE)
+    arm_paths = {a: arm_mask_path(out, int(index), SHARD_SIZE, a) for a in _ARMS}
+    if _ARMS:  # P3n (ruling 67): the generator's own variant is one of the arms; no masks/ dir
+        mpath = arm_paths[gen.label_variant]
     if res is None:
         if cap_pass:  # a capped re-render that failed: the earlier tile goes with its row
-            for f in (tile, mpath):
+            for f in (tile, mpath, *arm_paths.values()):
                 f.unlink(missing_ok=True)
         row0: dict[str, Any] = {"index": int(index), "shard": shard, "kind": "positive", "skipped": True, "ms": ms,
                                 "rejects": dict(sorted(gen.last_rejects.items()))}
@@ -153,11 +184,22 @@ def render_one(index: int, exclude: Sequence[str] | None = None, cap_pass: int =
         return row0
     image, mask, meta = res
     _write_atomic(tile, ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
-    _write_atomic(mpath, ".png", mask)
+    if _ARMS:
+        arm_masks = meta.get("arm_masks") or {}
+        if set(arm_masks) != set(_ARMS):
+            raise RuntimeError(f"tile {index}: the generator gave arm masks {sorted(arm_masks)}, not {list(_ARMS)}")
+        if not np.array_equal(arm_masks[gen.label_variant], mask):
+            raise RuntimeError(f"tile {index}: the {gen.label_variant} arm mask differs from the sample's mask")
+        for a in _ARMS:
+            _write_atomic(arm_paths[a], ".png", arm_masks[a])
+    else:
+        _write_atomic(mpath, ".png", mask)
     row: dict[str, Any] = {"index": int(index), "shard": shard,
                            "kind": "positive" if meta["label"] == "positive" else str(meta.get("negative_kind")),
                            "tile": str(tile.relative_to(out)), "mask": str(mpath.relative_to(out)), "ms": ms,
                            "meta": {k: meta[k] for k in ROW_META if k in meta}}
+    if _ARMS:
+        row["masks"] = {a: str(arm_paths[a].relative_to(out)) for a in _ARMS}
     if meta["label"] == "positive":
         row["features"] = meta.get("features", {})
     if cap_pass:  # the tile is sample(index, exclude_frames=...): recorded to reproduce it
@@ -199,7 +241,8 @@ def _done(out: Path, rows: dict[int, dict[str, Any]], index: int) -> bool:
         return False
     if r.get("skipped"):
         return True
-    return (out / r["tile"]).is_file() and (out / r["mask"]).is_file()
+    masks = [r["mask"], *(r.get("masks") or {}).values()]
+    return (out / r["tile"]).is_file() and all((out / m).is_file() for m in masks)
 
 
 def free_gb(path: Path) -> float:
@@ -214,7 +257,7 @@ def _check_manifest(out: Path, spec: dict[str, Any]) -> dict[str, Any]:
     if path.is_file():
         old = json.loads(path.read_text())
         for k in ("cache", "split", "seed", "label_variant", "mode", "negative_fraction", "fallback", "shard_size",
-                  "generator_version", "size"):
+                  "generator_version", "size", "arms"):
             if old.get("spec", {}).get(k) != spec.get(k):
                 raise SystemExit(f"{out} holds a render with another {k} ({old.get('spec', {}).get(k)!r} != "
                                  f"{spec.get(k)!r}): use a new --out")
@@ -227,8 +270,9 @@ def render(cache: str | Path, split: str, seed: int, out: str | Path, *, n: int 
            label_variant: str | None = None, negative_fraction: float | None = None,
            data_root: str | Path | None = None, fallback: str = "reserve", shard_size: int = SHARD_SIZE,
            min_free_gb: float = MIN_FREE_GB, max_index: int | None = None, size: int | None = None,
-           frame_cap: bool = True) -> dict[str, Any]:
-    """Render a tile set (see the module docstring).  Returns the run summary (also in the manifest)."""
+           frame_cap: bool = True, arms: "str | Sequence[str] | None" = None) -> dict[str, Any]:
+    """Render a tile set (see the module docstring).  Returns the run summary (also in the manifest).
+    *arms* (``"S,R"``; round 4g P3n, ruling 67): write both label arms' masks of every tile."""
     from .composite_dataset import GENERATOR_VERSION, LABEL_VARIANT, LABEL_VARIANTS, CompositeGenerator  # noqa: PLC0415
 
     if (n is None) == (positives is None and negatives is None):
@@ -236,6 +280,7 @@ def render(cache: str | Path, split: str, seed: int, out: str | Path, *, n: int 
     variant = str(LABEL_VARIANT if label_variant is None else label_variant)
     if variant not in LABEL_VARIANTS:
         raise ValueError(f"label variant must be one of {LABEL_VARIANTS}, got {label_variant!r}")
+    arm_list = parse_arms(arms)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     mode = "n" if n is not None else "counts"
@@ -243,10 +288,11 @@ def render(cache: str | Path, split: str, seed: int, out: str | Path, *, n: int 
             "n": n, "positives": positives, "negatives": negatives, "negative_fraction": negative_fraction,
             "label_variant": variant, "fallback": fallback,
             "shard_size": int(shard_size), "generator_version": GENERATOR_VERSION, "tile_jpeg_quality": JPEG_QUALITY,
-            "size": size, "frame_cap": bool(frame_cap)}
+            "size": size, "frame_cap": bool(frame_cap), "arms": list(arm_list) or None}
     manifest = _check_manifest(out, spec)
     # the parent's generator: class draws (cheap) and the generator manifest
-    kw: dict[str, Any] = {"seed": int(seed), "label_variant": variant, "data_root": data_root}
+    kw: dict[str, Any] = {"seed": int(seed), "label_variant": variant, "data_root": data_root,
+                          "dual_labels": bool(arm_list)}
     if negative_fraction is not None:
         kw["negative_fraction"] = float(negative_fraction)
     if size is not None:
@@ -258,7 +304,7 @@ def render(cache: str | Path, split: str, seed: int, out: str | Path, *, n: int 
     limit = max_index if max_index is not None else (
         int(n) if n is not None else 50 * (need["positive"] + need["negative"]) + shard_size)
     args = (str(cache), split, int(seed), variant, negative_fraction,
-            str(data_root) if data_root else None, str(out), fallback, int(shard_size), size)
+            str(data_root) if data_root else None, str(out), fallback, int(shard_size), size, arm_list)
     pool = None
     if workers > 1:
         import multiprocessing as mp  # noqa: PLC0415
@@ -414,6 +460,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--label-variant", choices=("S", "R"), default=None,
                    help="label variant (round 4g P3m, ruling 58; default: the generator's LABEL_VARIANT)")
+    p.add_argument("--arms", default=None,
+                   help="S,R: write both label arms' masks of every tile (masks_S/, masks_R/; round 4g P3n, ruling 67)")
     p.add_argument("--negative-fraction", type=float, default=None)
     p.add_argument("--data-root", default=None)
     p.add_argument("--fallback", choices=("reserve", "none"), default="reserve")
@@ -432,7 +480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                  workers=a.workers, label_variant=a.label_variant, negative_fraction=a.negative_fraction,
                  data_root=a.data_root,
                  fallback=a.fallback, shard_size=a.shard_size, min_free_gb=a.min_free_gb,
-                 frame_cap=not a.no_frame_cap)
+                 frame_cap=not a.no_frame_cap, arms=a.arms)
     print(json.dumps(run, indent=1))
     return 3 if run["stopped"] else 0
 

@@ -11,12 +11,18 @@ in a panel to the right of the frame (ruling 18); the panel is empty otherwise. 
 redirect the sheets / key (a scratch pre-check).
 r4g phase 3h: the c5 fill is lighter (FILL 0.22: the grader found the 0.45 fill hid faint smoke) with a thin
 (~1 px on the sheet) green outline on top; a row re-rendered by the render's frame cap (ruling 21) is regenerated
-with its recorded exclude_frames."""
+with its recorded exclude_frames.
+r4g phase 3n (ruling 67): a dual-arm render (composite_render --arms S,R) gets one c4 folder per label arm, c4S/ and
+c4R/ (c4S_labels_NN.jpg, c4R_labels_NN.jpg: the same tiles under the same ids, each with its arm's label); c5 draws
+the R arm's label (R is all the physically present smoke; S is a subset of it or ignore-only); every arm's mask on
+disk is checked against the regenerated tile.  R4G_GATES must be set (the gates folder)."""
 import json, sys, os
 from multiprocessing import get_context
 from pathlib import Path
 import numpy as np
-GATES = Path(os.environ.get("R4G_GATES") or Path.home() / "Desktop" / "FYP-ml-assets" / "uni-out" / "smoke-improve" / "r4gates")
+if not os.environ.get("R4G_GATES"):
+    raise SystemExit("set R4G_GATES to the r4gates folder")
+GATES = Path(os.environ["R4G_GATES"])
 sys.path.insert(0, str(GATES))
 code, rdir, name = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
 id_seed, ppre, npre = int(sys.argv[4]), sys.argv[5], sys.argv[6]
@@ -39,6 +45,10 @@ man = json.loads((rdir / R.MANIFEST).read_text())
 spec = man["spec"]
 # P3m (ruling 58): a 4.5.0 render records its label variant (no acceptance rule); an older one its rule
 _GKW = {"label_variant": spec["label_variant"]} if "label_variant" in spec else {"accept_rule": spec.get("rule")}
+ARMS = list(spec.get("arms") or [])  # P3n (ruling 67): a dual-arm render
+C5_ARM = "R"
+if ARMS:
+    _GKW["dual_labels"] = True
 GEN = CD.CompositeGenerator(spec["cache"], spec["split"], seed=spec["seed"], **_GKW)
 rows = R.read_rows(rdir)
 pos = sorted(i for i, r in rows.items() if not r.get("skipped") and r["kind"] == "positive")[:n_pos]
@@ -112,6 +122,10 @@ def ctx(i):
     img, mask, meta = GEN.sample(i, 0, debug=True, fallback=spec["fallback"], **kw)
     disk = cv2.imread(str(rdir / m["mask"]), cv2.IMREAD_GRAYSCALE)
     same = bool(np.array_equal(disk, mask))
+    if ARMS:  # every arm's mask on disk is the regenerated tile's; c5 shows the R arm's label
+        same = same and all(np.array_equal(cv2.imread(str(rdir / m["masks"][a]), cv2.IMREAD_GRAYSCALE),
+                                           meta["arm_masks"][a]) for a in ARMS)
+        mask = meta["arm_masks"][C5_ARM]
     f = bool(meta.get("flipped"))
     un = (lambda a: np.ascontiguousarray(a[:, ::-1])) if f else (lambda a: a)
     fr = meta["debug_frame"]["cam_final"]
@@ -146,30 +160,43 @@ if __name__ == "__main__":
     print("reproduced masks", sum(v[1] for v in ctxs.values()), "/", len(ctxs), "mirrored", sum(v[2] for v in ctxs.values()),
           "insets", sum(v[3] is not None for v in ctxs.values()))
     order = sorted(pos, key=lambda i: pid[i])
-    c4 = []
-    for i in order:
-        tile = cv2.imread(str(rdir / rows[i]["tile"]))
-        mask = cv2.imread(str(rdir / rows[i]["mask"]), cv2.IMREAD_GRAYSCALE)
-        pair = np.hstack([tile, np.full((tile.shape[0], 3, 3), 30, np.uint8), S.outline(tile, mask)])
-        c4.append(bar(pair, pid[i]))
-    folder = OUT / "c4"
-    folder.mkdir(parents=True, exist_ok=True)
-    for f in folder.glob("c4_labels_*.jpg"):
-        f.unlink()
-    for k in range(0, len(c4), S.PER_SHEET):
-        sheet = S.grid(c4[k:k + S.PER_SHEET], 5)
-        sheet = np.vstack([legend(sheet.shape[1]), sheet])
-        cv2.imwrite(str(folder / f"c4_labels_{k // S.PER_SHEET + 1:02d}.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    for arm in (ARMS or [None]):
+        c4 = []
+        for i in order:
+            tile = cv2.imread(str(rdir / rows[i]["tile"]))
+            mpath = rows[i]["masks"][arm] if arm else rows[i]["mask"]
+            mask = cv2.imread(str(rdir / mpath), cv2.IMREAD_GRAYSCALE)
+            pair = np.hstack([tile, np.full((tile.shape[0], 3, 3), 30, np.uint8), S.outline(tile, mask)])
+            c4.append(bar(pair, pid[i]))
+        tag = f"c4{arm}" if arm else "c4"
+        folder = OUT / tag
+        folder.mkdir(parents=True, exist_ok=True)
+        for f in folder.glob(f"{tag}_labels_*.jpg"):
+            f.unlink()
+        for k in range(0, len(c4), S.PER_SHEET):
+            sheet = S.grid(c4[k:k + S.PER_SHEET], 5)
+            sheet = np.vstack([legend(sheet.shape[1]), sheet])
+            cv2.imwrite(str(folder / f"{tag}_labels_{k // S.PER_SHEET + 1:02d}.jpg"), sheet,
+                        [cv2.IMWRITE_JPEG_QUALITY, 88])
     S.write_sheets(OUT / "c5", [bar(ctxs[i][0], pid[i]) for i in order], 5, "c5_context")
     S.write_sheets(OUT / "c6", [bar(cv2.imread(str(rdir / rows[i]["tile"])), nid[i])
                                 for i in sorted(neg, key=lambda i: nid[i])], 5, "c6_negatives")
     lo_p, hi_p, lo_n, hi_n = pid[order[0]], pid[order[-1]], *(nid[i] for i in (min(neg, key=lambda i: nid[i]), max(neg, key=lambda i: nid[i])))
+    c4_text = ("c4/: each panel is the tile | the same tile with its label outlined (legend on every sheet: green = "
+               "labelled smoke, yellow = ignore band, rest = background).\n")
+    if ARMS:
+        c4_text = (f"{', '.join(f'c4{a}/' for a in ARMS)}: the same {len(pos)} positives under the same ids, in "
+                   "the same order, once per label arm ("
+                   + ", ".join(ARMS) + "): each panel is the tile | the same tile with that arm's label outlined "
+                   "(legend on every sheet: green = labelled smoke, yellow = ignore band, rest = background).  "
+                   "The tiles are identical in every folder; only the outlines differ.  Grade each folder on "
+                   "its own.\n")
     (OUT / "README.txt").write_text(
         f"{name}: {len(pos)} composite positives {lo_p}-{hi_p} and {len(neg)} negatives {lo_n}-{hi_n}, ids only.\n"
-        "c4/: each panel is the tile | the same tile with its label outlined (legend on every sheet: green = "
-        "labelled smoke, yellow = ignore band, rest = background).\n"
+        + c4_text +
         "c5/: the same positives in their frame (a light translucent green fill with a thin green outline: the "
-        "tile's smoke label, drawn over the frame so the plume shows through it; blue box: the source vehicle; "
+        "tile's smoke label" + (f" (the {C5_ARM} arm's)" if ARMS else "") + ", drawn over the frame so the plume "
+        "shows through it; blue box: the source vehicle; "
         "yellow box: the tile's crop).  When the "
         f"source box covers under {INSET_SHARE:.0%} of the frame, the panel to the right of the frame is a zoomed "
         f"inset (at least {INSET_MIN_ZOOM:.0f}x the frame's scale, its zoom written in it) of the area around the "
@@ -184,13 +211,14 @@ if __name__ == "__main__":
             fh.write(json.dumps({"id": pid[i], "index": i, "features": rows[i]["features"]}) + "\n")
     mp = {"what": f"{name} (round 4g): id -> generator.  Builder key; never shown to the grader.",
           "render": str(rdir), "spec": {k: spec.get(k) for k in ("cache", "split", "seed", "label_variant", "rule", "rule_sha256",
-                                                                  "fallback", "generator_version") if k in spec},
+                                                                  "fallback", "generator_version", "arms") if k in spec},
+          "c5_label_arm": C5_ARM if ARMS else spec.get("label_variant"),
           "positives": {pid[i]: {"index": i, "flipped": bool(ctxs[i][2]), "c5_inset_zoom": ctxs[i][3],
                                  **{k: rows[i]["meta"].get(k) for k in (
               "background", "background_group", "background_dataset", "element", "element_dataset", "element_kind",
               "colour_kind", "tile_mode", "crop_kind", "crop", "box", "crop_upscale", "box_share", "zoom", "source_view",
               "vehicle_type", "candidates", "reserve_draws", "rejects", "on_cast_shadow", "distractor", "label_variant",
-              "label_mode", "s_core_area")},
+              "label_mode", "s_core_area", "label_modes", "arm_coverage")},
                                  "s_core": {k: rows[i]["features"].get(k) for k in (
                                      "s_core_share", "s_parts", "s_min_area_px", "de00_core_p50", "de00_core_p90",
                                      "s_core_over_foot")}} for i in order},

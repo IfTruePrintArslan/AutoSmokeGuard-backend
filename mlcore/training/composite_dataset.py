@@ -165,7 +165,11 @@ GENERATOR_NAME = "smoke_synth_v3_composite"
 #: :func:`variant_label`) and no acceptance rule; background frames with real smoke excluded
 #: (:func:`load_background_exclusion`); side-view plumes not cut at the frame's open side (SIDE_FRAME_OCCLUDES); the
 #: band-matched masking on a Gaussian pyramid (:func:`_blur_pyr`); a mist lit by the light where it is (LOCAL_LIGHT).
-GENERATOR_VERSION = "4.5.0"
+#: 4.6.0 (round 4g P3n, ruling 67): the two label arms differ at high upscale -- S keeps the a-priori contrast floor and
+#: the footprint IGNORE at U_IGNORE and above, R is its core 255 at every upscale (:func:`variant_label`); both arms'
+#: masks of one render (``CompositeGenerator(dual_labels=True)``: ``meta["arm_masks"]``); the screened expansion
+#: backgrounds (bgx, :mod:`.composite_bgx`) are a background dataset of their own, guarded by the cache's screen record.
+GENERATOR_VERSION = "4.6.0"
 CACHE_SCHEMA = "asg.composite_cache/1"
 #: Tile side, as v2 and ``MLConfig.input_size``.
 TILE = S.TILE
@@ -1248,7 +1252,8 @@ ANCHOR_SEARCH = 2000
 #: The upscale and scene mix is then the structural passes' (matched to real), whatever the rule accepts.
 #: Round 4g P3m (ruling 58): the acceptance rule is retired -- no search: a slot's first structural pass is its
 #: positive (the reserve only when none is), labelled by its label variant (:func:`variant_label`, LABEL_VARIANT);
-#: at U_IGNORE and above its whole footprint is IGNORE in both variants (ruling 11 kept).
+#: at U_IGNORE and above its whole footprint is IGNORE in both variants (ruling 11 kept).  Round 4g P3n (ruling 67):
+#: in S only -- R labels its core 255 at every upscale.
 U_IGNORE = 6.0
 _RESERVE_STREAM, _ANCHOR_STREAM = 0x5E5E, 0xA4C0
 #: Retired in round 4g (one placement per candidate).
@@ -1663,8 +1668,10 @@ TOP_CUT_FRAC = 0.02
 #: sideways along the bottom edge, often over the camera's own car.  Both classes (C6: the pools).
 SOURCE_ROOM_BELOW = 0.10
 #: Datasets whose frames come from on-board videos, where the camera's own
-#: vehicle (handlebars, dashboard, hood) is often detected.
-ONBOARD_VIDEO_DATASETS = frozenset({"c1_pakistan", "c2_south_asia"})
+#: vehicle (handlebars, dashboard, hood) is often detected.  Round 4g P3n: the
+#: screened expansion frames (bgx: KartaView sequences captured from vehicles and
+#: a forward dashcam) are on-board too.
+ONBOARD_VIDEO_DATASETS = frozenset({"c1_pakistan", "c2_south_asia", "bgx"})
 #: Round 4f (G5: 6 of 21 r4e failures were plumes over the camera car's hood / dashboard, in on-board
 #: frames whose group had no ego line -- most groups have too few frames for :func:`static_stats`, and a
 #: per-frame hood-line detector tried on 34 frames was unreliable).  On on-board frames without an ego line
@@ -1701,7 +1708,13 @@ SIDE_SOURCE_TYPES = frozenset({"car"})
 
 # --- sampling weights --------------------------------------------------------- #
 BACKGROUND_WEIGHTS = {"c1_pakistan": 0.40, "c2_south_asia": 0.22, "c4_generic": 0.20, "pk_plate_det": 0.08,
-                      "c3_photos": 0.06, "plpcd": 0.04}
+                      "c3_photos": 0.06, "plpcd": 0.04, "bgx": 0.15}
+#: Round 4g P3n: ``bgx`` (:mod:`.composite_bgx`, screened expansion road frames: 78% Pakistan, 20% India, the rest
+#: South Asia, all captured from vehicles).  Positives and negatives are drawn only from frames with a source
+#: vehicle, and bgx has no by-eye view labels: the view probe (VIEW_MIN_P) passes 37 of its 1,803 argmax-rear
+#: vehicles, 27 source frames in train against c1_pakistan's 156.  0.15 draws a bgx source frame as often as a
+#: c1_pakistan one (expected share of a train render 8.7%, 0.32% per frame against c1's 0.33%; 0.35, the weight its
+#: region mix would give, drew each 1.8x as often: 15.5% of the tiles on 27 frames).
 #: Within a dataset, a frame at least this tall is drawn this many times as
 #: often (C5: prefer 854x480-class sources where a dataset has them).
 HIGH_RES_MIN_H, HIGH_RES_WEIGHT = 480, 2.0
@@ -2314,9 +2327,11 @@ def smoke_features(before: np.ndarray, after: np.ndarray, alpha: np.ndarray,
 
 # --- round 4g P3m: the label variants S and R (ruling 58) -------------------------------------------------------- #
 #: Ruling 58 (the owner, 5 Dec 2026, "footage decides"): the accept-rule track is closed; there are two label variants
-#: of one rendered tile set, and real footage decides between them after training.  Both keep ruling 11's whole-
+#: of one rendered tile set, and real footage decides between them after training.  Both kept ruling 11's whole-
 #: footprint IGNORE at a crop upscale of U_IGNORE and above (p6diag D1: blur taught as smoke is the close-range false
-#: alarm).  Below it:
+#: alarm) until ruling 67 (round 4g P3n, 5 Dec 2026): the S core kept 98.4% of the R core's pixels below U_IGNORE, so
+#: the arms now differ where the footage question is -- S keeps the footprint IGNORE at U_IGNORE and above, R labels
+#: its core 255 at every upscale ("all physically present smoke is smoke").  Below U_IGNORE:
 #: * ``"R"`` -- all physically present smoke is smoke: 255 is :func:`smoke_features`' loose core (N >=
 #:   max(CORE_N_ABS, CORE_N_REL x its peak)), the rest of the footprint and a band around the core IGNORE
 #:   (:func:`core_label`);
@@ -2325,11 +2340,12 @@ def smoke_features(before: np.ndarray, after: np.ndarray, alpha: np.ndarray,
 #:   only (the R core's :func:`ignore_label`).
 #: The clean context (0) is the same in both, and so is the tile: the variant switches the label only (one render, two
 #: masks; :func:`variant_label`).  LABEL_VARIANT is the default; ``CompositeGenerator(label_variant=...)`` and the
-#: renderer's ``--label-variant`` set it per render.
+#: renderer's ``--label-variant`` set it per render; ``CompositeGenerator(dual_labels=True)`` (the renderer's
+#: ``--arms``) gives both arms' masks of every tile (``meta["arm_masks"]``, ruling 67: one render, two masks).
 LABEL_VARIANTS = ("S", "R")
 LABEL_VARIANT = "R"
 #: The label modes a positive's mask is made in (``meta["label_mode"]``): ``core`` (its variant's core is 255),
-#: ``ignore_upscale`` (at U_IGNORE and above: the footprint IGNORE), ``ignore_no_s_core`` (S: no S core).
+#: ``ignore_upscale`` (S at U_IGNORE and above: the footprint IGNORE), ``ignore_no_s_core`` (S: no S core).
 LABEL_MODES = ("core", "ignore_upscale", "ignore_no_s_core")
 #: The modes of the retired acceptance rule (:func:`label_for`; ruling 11's two labels, kept for the module only).
 RULE_LABEL_MODES = ("rule_accept", "ignore_fallback")
@@ -2427,15 +2443,16 @@ def s_core(before: np.ndarray, after: np.ndarray, core: np.ndarray, src_upscale:
 def variant_label(core: np.ndarray, s: np.ndarray, alpha: np.ndarray, variant: str, upscale: float,
                   ) -> tuple[np.ndarray, str]:
     """Round 4g P3m (ruling 58): a positive's mask and label mode (:data:`LABEL_MODES`) in label *variant*
-    (:data:`LABEL_VARIANTS`) from its R *core*, its S core *s*, its tile alpha and its crop *upscale*: at
-    :data:`U_IGNORE` and above the footprint IGNORE (both variants); below it R's core 255 (:func:`core_label`), or
-    S's -- the R core's :func:`ignore_label` with the S core 255, IGNORE only when the S core is empty."""
+    (:data:`LABEL_VARIANTS`) from its R *core*, its S core *s*, its tile alpha and its crop *upscale*.  Round 4g P3n
+    (ruling 67): R is its core 255 (:func:`core_label`) at every upscale; S is the footprint IGNORE at
+    :data:`U_IGNORE` and above, below it the R core's :func:`ignore_label` with the S core 255 (IGNORE only when the S
+    core is empty)."""
     if variant not in LABEL_VARIANTS:
         raise ValueError(f"label variant must be one of {LABEL_VARIANTS}, got {variant!r}")
-    if float(upscale) >= U_IGNORE:
-        return ignore_label(core, alpha), "ignore_upscale"
     if variant == "R":
         return core_label(core, alpha), "core"
+    if float(upscale) >= U_IGNORE:
+        return ignore_label(core, alpha), "ignore_upscale"
     mask = ignore_label(core, alpha)
     if not s.any():
         return mask, "ignore_no_s_core"
@@ -3123,7 +3140,56 @@ def current_identity_fields(data_root: Path) -> dict[str, tuple[str, ...]]:
         root = Path(data_root) / "datasets" / sub
         for f, rec in _load_manifests(root).items():
             out[f"datasets/{sub}/{f}"] = _identity_fields(rec)
+    # Round 4g P3n: the bgx staging manifest, keyed by the original frame's path (a bgx row's ``src_rel``)
+    root = Path(data_root) / BGX_STAGING
+    for f, rec in _load_manifests(root).items():
+        out[f"{BGX_STAGING}/{f}"] = bgx_identity_fields(rec)
     return out
+
+
+#: Round 4g P3n: the screened expansion backgrounds (:mod:`.composite_bgx`).  ``bgx`` rows of ``backgrounds.jsonl``
+#: are 480-row copies (BGX_FRAMES) of staged frames (BGX_STAGING) a screener marked clean; the cache's
+#: BGX_SCREEN_FILE lists them and the generator refuses a bgx row it does not list (:func:`load_bgx_screen`).
+BGX_DATASET = "bgx"
+BGX_STAGING = "datasets/bg_expand_v1"
+BGX_MANIFEST = "manifest_bgx.jsonl"
+BGX_FRAMES = "frames_480"
+BGX_SCREEN_FILE = "bgx_screen.json"
+BGX_SCREEN_SCHEMA = "asg.bgx_screen/1"
+#: Identity fields of a bgx manifest row beyond :func:`_identity_fields` (exclusion tokens / URL ids are matched
+#: against all of them).
+BGX_ID_KEYS = ("source_id", "frame_url", "channel", "channel_id", "provider")
+
+
+def bgx_identity_fields(rec: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The identity fields of a bgx staging-manifest row: :func:`_identity_fields` plus :data:`BGX_ID_KEYS`."""
+    if not rec:
+        return ()
+    return _identity_fields(rec) + tuple(str(rec[k]) for k in BGX_ID_KEYS if rec.get(k))
+
+
+def load_bgx_screen(cache_dir: str | Path) -> dict[str, str] | None:
+    """Round 4g P3n: ``{bgx row key: original sha256}`` of the frames the bgx screen kept (:data:`BGX_SCREEN_FILE`),
+    or ``None`` when the cache has no screen record."""
+    path = Path(cache_dir) / BGX_SCREEN_FILE
+    if not path.is_file():
+        return None
+    d = json.loads(path.read_text())
+    if d.get("schema") != BGX_SCREEN_SCHEMA:
+        raise ValueError(f"{path}: schema {d.get('schema')!r}, the generator reads {BGX_SCREEN_SCHEMA}")
+    return {str(k): str(v["src_sha256"]) for k, v in d["kept"].items()}
+
+
+def bgx_row_problem(r: Mapping[str, Any], screen: Mapping[str, str] | None) -> str | None:
+    """Why a ``bgx`` background row may not be used (``None``: it may): no screen record, not kept by the screen,
+    or its original is not the screened file."""
+    if screen is None:
+        return f"{r['key']}: a bgx row in a cache without {BGX_SCREEN_FILE}"
+    if r["key"] not in screen:
+        return f"{r['key']}: not kept by the bgx screen"
+    if str(r.get("src_sha256") or "") != screen[r["key"]]:
+        return f"{r['key']}: its original's sha256 is not the screened file's"
+    return None
 
 
 def _identity_fields(rec: Mapping[str, Any] | None) -> tuple[str, ...]:
@@ -4252,13 +4318,14 @@ class VehicleViewProbe:
         torch = self.torch
         with torch.inference_mode():
             x = torch.from_numpy(np.stack([c[:, :, ::-1] for c in crops]).copy()).permute(0, 3, 1, 2).float() / 255.0
+            x = x.to(next(self.net.parameters()).device)
             outs = []
             for i, layer in enumerate(self.net.model[:max(self.layers) + 1]):
                 x = layer(x)
                 if i in self.layers:
                     outs += [torch.nn.functional.adaptive_avg_pool2d(x, 4).flatten(1), x.mean((2, 3)),
                              x.amax((2, 3))]
-            return torch.cat(outs, 1).numpy()
+            return torch.cat(outs, 1).float().cpu().numpy()
 
     def _softmax(self, x: np.ndarray) -> np.ndarray:
         mu, sd, w, b = self.view
@@ -6584,7 +6651,14 @@ def _row_hit(exclusion: ExclusionList, r: Mapping[str, Any], fresh: Mapping[str,
     """``"key (reasons)"`` if a cached background / element row is on the exclusion list, else ``None``."""
     rel = r.get("src_rel" if element else "rel", "")
     fields = list(r.get("fields", [])) + list(fresh.get(rel, ()))
-    why = exclusion.hits(sha256=[r.get("src_sha256" if element else "sha256", "")], fields=fields, rel=rel)
+    shas = [r.get("src_sha256" if element else "sha256", "")]
+    why: list[str] = []
+    if not element and r.get("src_rel"):
+        # round 4g P3n: a derived background (bgx) is checked as its original too -- file, path and manifest fields
+        shas.append(str(r.get("src_sha256") or ""))
+        fields += list(fresh.get(str(r["src_rel"]), ()))
+        why += exclusion.hits(rel=str(r["src_rel"]))
+    why += exclusion.hits(sha256=shas, fields=fields, rel=rel)
     return f"{r['key']} ({', '.join(sorted(set(why)))})" if why else None
 
 
@@ -7105,6 +7179,7 @@ class CompositeGenerator:
         mined_share: float | None = None,
         use_feasibility: bool = True,
         label_variant: str | None = None,
+        dual_labels: bool = False,
     ) -> None:
         if split not in {"train", "val"}:
             raise ValueError(f"split must be train or val, got {split!r}")
@@ -7112,6 +7187,8 @@ class CompositeGenerator:
         self.label_variant = str(LABEL_VARIANT if label_variant is None else label_variant)
         if self.label_variant not in LABEL_VARIANTS:
             raise ValueError(f"label_variant must be one of {LABEL_VARIANTS}, got {label_variant!r}")
+        # Round 4g P3n (ruling 67): every tile also carries both arms' masks (meta["arm_masks"])
+        self.dual_labels = bool(dual_labels)
         self.cache_dir = Path(cache_dir)
         self.split = split
         self.seed = int(seed)
@@ -7149,11 +7226,20 @@ class CompositeGenerator:
         self._bg_excluded_keys, self._bg_excluded_groups, self.background_exclusion = \
             load_background_exclusion(self.cache_dir)
         excluded: Counter = Counter()
+        bgx_screen = load_bgx_screen(self.cache_dir)  # round 4g P3n: the screened expansion frames
+        bgx_bad: list[str] = []
+        self.bgx_counts: Counter = Counter()
         for r in _iter_jsonl(self.cache_dir / "backgrounds.jsonl"):
             hit = _row_hit(exclusion, r, fresh)
             if hit:
                 bad.append(hit)
                 continue
+            if r["dataset"] == BGX_DATASET:
+                why_bgx = bgx_row_problem(r, bgx_screen)
+                if why_bgx:
+                    bgx_bad.append(why_bgx)
+                    continue
+                self.bgx_counts[r["split"]] += 1
             if r["key"] in self._bg_excluded_keys or r["group"] in self._bg_excluded_groups:
                 excluded[r["split"]] += 1
                 continue
@@ -7188,6 +7274,8 @@ class CompositeGenerator:
                                          "people": r.get("people", []), "ego_line": ego_line,
                                          "hood_reviewed": bool(review)})
         self.background_exclusion = dict(self.background_exclusion, dropped_rows=dict(sorted(excluded.items())))
+        if bgx_bad:
+            raise ContaminationError(f"{len(bgx_bad)} bgx background row(s) are not screened clean: {bgx_bad[:20]}")
         els = _read_jsonl(self.cache_dir / "elements.jsonl")
         bad += [h for h in (_row_hit(exclusion, r, fresh, element=True) for r in els) if h]
         if bad:
@@ -7924,6 +8012,8 @@ class CompositeGenerator:
         flipped = bool(rng.random() < 0.5)
         if flipped:
             image, mask = np.ascontiguousarray(image[:, ::-1]), np.ascontiguousarray(mask[:, ::-1])
+            if "arm_masks" in meta:
+                meta["arm_masks"] = {k: np.ascontiguousarray(v[:, ::-1]) for k, v in meta["arm_masks"].items()}
             if debug:
                 meta["debug"] = {k: (np.ascontiguousarray(v[:, ::-1]) if isinstance(v, np.ndarray) else v)
                                  for k, v in meta["debug"].items()}
@@ -7932,6 +8022,10 @@ class CompositeGenerator:
                     scene={k: scene[k] for k in ("mode", "box_share_target", "upscale", "aspect")},
                     mask_coverage=round(float((mask == MASK_SMOKE).mean()), 5),
                     ignore_coverage=round(float((mask == MASK_IGNORE).mean()), 5))
+        if "arm_masks" in meta:
+            meta["arm_coverage"] = {k: [round(float((v == MASK_SMOKE).mean()), 5),
+                                        round(float((v == MASK_IGNORE).mean()), 5)]
+                                    for k, v in meta["arm_masks"].items()}
         if debug:
             meta["flipped"] = flipped
         return image, mask, meta
@@ -7952,6 +8046,7 @@ class CompositeGenerator:
                            "positive_attempts": POSITIVE_ATTEMPTS, "struct_ctx_min": STRUCT_CTX_MIN,
                            "features": "smoke_features (ruling 3: masked difference image)"},
             "hood_review": dict(self.hood_counts), "background_exclusion": dict(self.background_exclusion),
+            "bgx_rows": dict(sorted(self.bgx_counts.items())),
             "feasibility": self.feasibility_status, "frame_cap": self.frame_cap,
             "scene": {"cver_upscale_quantiles": [list(q) for q in CVER_UPSCALE_QUANTILES],
                       "box_share_quantiles": [list(q) for q in BOX_SHARE_QUANTILES],
@@ -7959,6 +8054,7 @@ class CompositeGenerator:
                       "camera": {"defocus": list(DEFOCUS), "motion": list(MOTION), "noise": list(SENSOR_NOISE),
                                  "jpeg": list(JPEG)}},
             "label": {"rule": "masked-core+ignore", "variant": self.label_variant, "u_ignore": U_IGNORE,
+                      "u_ignore_arms": ["S"], "dual_labels": self.dual_labels,
                       "s_core": {"metric": "CIEDE2000", "smooth_px": S_SMOOTH_PX, "de00_min": S_DE00_MIN,
                                  "recognition_px": S_RECOGNITION_PX},
                       "core_n_abs": CORE_N_ABS, "core_n_rel": CORE_N_REL,
@@ -9472,10 +9568,10 @@ class CompositeGenerator:
         the structural tile rules hold (people, the camera's own vehicle, one plume body from its source --
         dense and visible --, no whole-tile blur: :data:`STRUCT_CTX_MIN`) and its :func:`smoke_features` pass the
         loose floor (:data:`LOOSE_RULE`).  Round 4g P3m (ruling 58): its label is its variant's
-        (:func:`variant_label`: R -- the features' core 255; S -- the S core, :func:`s_core`; at :data:`U_IGNORE` and
-        above the footprint IGNORE) with the rest of the footprint and a band IGNORE.  Nothing is ever compared
-        between candidates: :meth:`sample` takes the first that passes.  *last* is unused (kept for the call
-        signature).
+        (:func:`variant_label`: R -- the features' core 255, at every upscale since P3n / ruling 67; S -- the S
+        core, :func:`s_core`, and at :data:`U_IGNORE` and above the footprint IGNORE) with the rest of the
+        footprint and a band IGNORE.  Nothing is ever compared between candidates: :meth:`sample` takes the first
+        that passes.  *last* is unused (kept for the call signature).
         """
         bg, frame, veh, box, xf = self._vehicle_frame(rng, scene)
         if scene.get("frame_capped"):
@@ -9844,14 +9940,19 @@ class CompositeGenerator:
         # are recorded (the S core: tile px per background px for its recognition area -- the crop's upscale times
         # the zoom window's / small frame's upsampling)
         s_mask, s_info = s_core(rendered["shown"][0], rendered["shown"][1], core, crop_up * float(xf[2]))
-        mask, label_mode = variant_label(core, s_mask, a_tile, self.label_variant, crop_up)
+        # P3n (ruling 67): both arms' labels of this one render; the generator's own variant is the returned mask
+        arms = {v_: variant_label(core, s_mask, a_tile, v_, crop_up) for v_ in LABEL_VARIANTS}
+        mask, label_mode = arms[self.label_variant]
         foot_n = max(float(feats["foot_share"]), 1e-9)
         feats.update(label_variant=self.label_variant, label_mode=label_mode,
                      s_core_over_foot=float(s_info["s_core_share"] / foot_n) if feats["foot_share"] > 0 else 0.0,
                      **{k_: float(v_) for k_, v_ in s_info.items()})
         image = rendered["image"]
         meta.update(label_variant=self.label_variant, label_mode=label_mode,
+                    label_modes={v_: m_ for v_, (_k, m_) in arms.items()},
                     s_core_area=round(float(s_info["s_core_share"]), 5))
+        if self.dual_labels:
+            meta["arm_masks"] = {v_: k_ for v_, (k_, _m) in arms.items()}
         meta.update(tile_mode=mode, crop=[int(v) for v in crop], origin=[round(v, 1) for v in origin],
                     element=el["key"], element_dataset=el["dataset"], element_kind=el["kind"],
                     alpha_p95_target=round(q95, 4), depth_scale=round(k_depth, 4),
@@ -9957,6 +10058,8 @@ class CompositeGenerator:
         rendered = self._render(rng, ([before] if debug else []) + [frame], crop, cam, debug)
         image = rendered["image"]
         mask = np.zeros((self.size, self.size), np.uint8)
+        if self.dual_labels:  # P3n (ruling 67): a negative is all background in both arms
+            meta["arm_masks"] = {v_: np.zeros_like(mask) for v_ in LABEL_VARIANTS}
         x0, y0, x1, y1 = crop
         meta.update(tile_mode=mode, crop=[int(v) for v in crop], enhanced=bool(cam.get("enhance")),
                     crop_upscale=round(crop_upscale(x1 - x0, y1 - y0, self.size), 3))
@@ -10343,13 +10446,19 @@ def _feasibility_job(job: tuple[int, int, tuple[int, ...], int]) -> dict[str, An
 
 
 def annotate_feasibility(cache_dir: str | Path, splits: Sequence[str] = ("train", "val"), *, workers: int = 1,
-                         tries: int = FEASIBILITY_TRIES, data_root: str | Path | None = None) -> dict[str, Any]:
+                         tries: int = FEASIBILITY_TRIES, data_root: str | Path | None = None,
+                         keys: Iterable[str] | None = None) -> dict[str, Any]:
     """The plume feasibility screen (:data:`FEASIBILITY_FILE`): every source vehicle of every box-share bin
     of its cells, up to *tries* positive candidates each (round 4g: under :data:`LOOSE_RULE` and the structural
-    rules -- a cell is dropped for its geometry, never for a visibility rule; rows carry :data:`FEASIBILITY_RULE`).  Deterministic (seeded by frame, detection,
-    bin and try); re-run it after the placement rules or the annotations change."""
+    rules -- a cell is dropped for its geometry, never for a visibility rule; rows carry :data:`FEASIBILITY_RULE`).
+    Deterministic (seeded by frame, detection, bin and try); re-run it after the placement rules or the annotations
+    change.  *keys* (round 4g P3n: frames added to a screened cache, e.g. bgx): screen only these background keys and
+    keep the file's rows of every other key (the rows of a screened key are replaced)."""
     cache_dir = Path(cache_dir)
+    only = None if keys is None else frozenset(str(k) for k in keys)
     rows: list[dict[str, Any]] = []
+    if only is not None:
+        rows = [r for r in _iter_jsonl(cache_dir / FEASIBILITY_FILE) if r.get("key") not in only]
     counts: Counter = Counter()
     t0 = time.time()
     for split in splits:
@@ -10357,6 +10466,8 @@ def annotate_feasibility(cache_dir: str | Path, splits: Sequence[str] = ("train"
         bins: dict[tuple[int, int], set[int]] = {}
         edges = np.asarray(BOX_SHARE_BIN_EDGES)
         for bi, bg in enumerate(gen.backgrounds):
+            if only is not None and bg["key"] not in only:
+                continue
             fh, fw = (int(v) for v in bg["shape"])
             for di, d in enumerate(bg["detections"]):
                 if d.get("view") not in SOURCE_VIEWS:
@@ -10368,6 +10479,8 @@ def annotate_feasibility(cache_dir: str | Path, splits: Sequence[str] = ("train"
                           for v in (share, min(1.0, share * z_hi ** 2)))
                 bins[(bi, di)] = set(range(lo, hi + 1))
         jobs = [(bi, di, tuple(sorted(bs)), int(tries)) for (bi, di), bs in sorted(bins.items())]
+        if not jobs:
+            continue
         args = (str(cache_dir), split, str(data_root) if data_root else None)
         if workers <= 1:
             _feasibility_init(*args)
@@ -10415,7 +10528,7 @@ def _sweep_chunk(job: tuple[int, int, int]) -> dict[str, Any]:
         positive = meta["label"] == "positive"
         smoke, ignore = bool((mask == MASK_SMOKE).any()), bool((mask == MASK_IGNORE).any())
         # Round 4g P3m (ruling 58): a positive carries 255 exactly when its label mode is "core"; an ignore-only
-        # positive (ruling 11's >= U_IGNORE footprint, or S with an empty S core) has its footprint IGNORE and no
+        # positive (S: ruling 11's >= U_IGNORE footprint, or an empty S core) has its footprint IGNORE and no
         # 255; a negative never has 255
         if positive:
             mode = meta.get("label_mode", "core")

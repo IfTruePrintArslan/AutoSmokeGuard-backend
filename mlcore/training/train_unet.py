@@ -22,7 +22,12 @@ the fixed (in-RAM) composite validation tiles.
 ``--dataset composite_shards --shards DIR`` (composite round 4g) trains on
 tiles pre-rendered by :mod:`mlcore.training.composite_render` into
 ``DIR/train`` and ``DIR/val`` (:class:`ShardTiles`: horizontal flip is the only
-augmentation); the same checkpoint protections as ``composite`` apply.
+augmentation); the same checkpoint protections as ``composite`` apply.  A
+dual-arm render (round 4g P3n, ruling 67: ``composite_render --arms S,R``, one
+render with ``masks_S/`` and ``masks_R/``) is trained on one arm,
+``--mask-arm S`` or ``R``, for train and val alike; ``--shard-train-per-epoch N``
+trains each epoch on N tiles drawn without replacement from the train render
+(a fresh draw per epoch, seeded by ``--seed`` and the epoch).
 
 Ignore band (composite round 4): a composite mask may mark pixels the smoke
 touched too faintly to call either way with :data:`MASK_IGNORE`.  A dataset
@@ -210,21 +215,32 @@ class ShardTiles(SmokeSegDataset):
     ignore, 255 smoke).  The only augmentation is a horizontal flip: the tiles already carry the generator's
     camera stage and the product's enhance, and their label is the visible smoke as rendered, which a
     rotation, a colour jitter or added noise would no longer match.
+
+    *arm* (round 4g P3n, ruling 67): a dual-arm render (``composite_render --arms S,R``) has no ``masks/`` but
+    ``masks_S/`` and ``masks_R/`` -- the arm's masks are read (the render's manifest must list the arm); ``None``
+    reads ``masks/`` (a single-variant render).
     """
 
     ignore_value = MASK_IGNORE
 
     def __init__(self, root: Path, augment: bool = False, limit: int | None = None, cache: bool = True,
-                 seed: int = 0) -> None:
+                 seed: int = 0, arm: str | None = None) -> None:
         # Deliberately not calling SmokeSegDataset.__init__: a render has no images/ + masks/ split dirs.
         self.root = Path(root)
         self.split = self.root.name
         self.augment = bool(augment)
         if not self.root.is_dir():
             raise FileNotFoundError(f"Rendered composite tiles not found: {self.root}")
+        self.arm = None if arm is None else str(arm)
+        self.mask_dir = "masks" if self.arm is None else f"masks_{self.arm}"
+        if self.arm is not None:
+            path = self.root / "render_manifest.json"
+            arms = ((json.loads(path.read_text()).get("spec") or {}).get("arms") or []) if path.is_file() else []
+            if self.arm not in arms:
+                raise ValueError(f"{self.root} is not a dual-arm render holding arm {self.arm!r} (arms {arms})")
         names = []
         for tile in sorted(self.root.glob("shard_*/tiles/*.jpg")):
-            mask = tile.parent.parent / "masks" / (tile.stem + ".png")
+            mask = tile.parent.parent / self.mask_dir / (tile.stem + ".png")
             if mask.is_file():
                 names.append(f"{tile.parent.parent.name}/{tile.stem}")
         if limit is not None:
@@ -245,7 +261,7 @@ class ShardTiles(SmokeSegDataset):
             return self._cache[index]
         shard, stem = self.names[index].split("/")
         image = cv2.imread(str(self.root / shard / "tiles" / (stem + ".jpg")), cv2.IMREAD_COLOR)
-        mask = cv2.imread(str(self.root / shard / "masks" / (stem + ".png")), cv2.IMREAD_GRAYSCALE)
+        mask = cv2.imread(str(self.root / shard / self.mask_dir / (stem + ".png")), cv2.IMREAD_GRAYSCALE)
         if image is None or mask is None:
             raise OSError(f"Could not read rendered pair {self.names[index]}")
         if self._cache is not None:
@@ -263,7 +279,40 @@ class ShardTiles(SmokeSegDataset):
         path = self.root / "render_manifest.json"
         m = json.loads(path.read_text()) if path.is_file() else {}
         return {"root": str(self.root), "tiles": len(self.names), "spec": m.get("spec"),
-                "runs": m.get("runs"), "generator_version": (m.get("spec") or {}).get("generator_version")}
+                "runs": m.get("runs"), "generator_version": (m.get("spec") or {}).get("generator_version"),
+                "arm": self.arm, "mask_dir": self.mask_dir}
+
+
+class EpochSample(Dataset):
+    """Each epoch, *n* tiles of *dataset* drawn without replacement (round 4g P3n: the p6 recipe's "12 epochs x 20,000
+    tiles sampled from the 30k").  The draw is a function of ``(seed, epoch)`` alone (:meth:`set_epoch`), so a rerun
+    sees the same tiles in every epoch; the DataLoader shuffles within the draw."""
+
+    def __init__(self, dataset: Dataset, n: int, seed: int) -> None:
+        if not 1 <= int(n) <= len(dataset):
+            raise ValueError(f"cannot draw {n} tiles per epoch from {len(dataset)}")
+        self.dataset = dataset
+        self.n = int(n)
+        self.seed = int(seed)
+        self.epoch = 0
+        self._order = self.order(0)
+
+    def order(self, epoch: int) -> np.ndarray:
+        """The dataset indices drawn for *epoch*."""
+        rng = np.random.default_rng([self.seed, 0xE50C, int(epoch)])
+        return np.sort(rng.permutation(len(self.dataset))[: self.n])
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self._order = self.order(self.epoch)
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(epoch)
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.dataset[int(self._order[int(index)])]
 
 
 class FrozenTiles(SmokeSegDataset):
@@ -769,12 +818,18 @@ def train(
         logger.info("Froze %d composite val tiles in %.1fs (sha256 %s).", len(val_ds), val_seconds, val_digest[:16])
     elif data_source == "composite_shards":
         # Round 4g (ruling 1): pre-rendered tiles (composite_render) under <shards>/train and <shards>/val.
-        shards = Path(dict(composite or {})["shards"])
-        train_ds = ShardTiles(shards / "train", augment=True, limit=limit, cache=False, seed=seed)
+        # P3n (ruling 67): a dual-arm render is trained on one arm (train and val alike); per_epoch tiles a epoch
+        opts = dict(composite or {})
+        shards, arm, per_epoch = Path(opts["shards"]), opts.get("arm"), opts.get("train_per_epoch")
+        train_ds = ShardTiles(shards / "train", augment=True, limit=limit, cache=False, seed=seed, arm=arm)
         val_ds = ShardTiles(shards / "val", augment=False, limit=(max(1, limit // 4) if limit else None),
-                            seed=seed + 1)
+                            seed=seed + 1, arm=arm)
         composite_train_manifest = train_ds.manifest()
         val_shard_manifest = val_ds.manifest()
+        if per_epoch:
+            train_ds = EpochSample(train_ds, min(int(per_epoch), len(train_ds)), seed)
+            composite_train_manifest["per_epoch"] = {"tiles": train_ds.n, "of": len(train_ds.dataset),
+                                                     "draw": "without replacement, seeded by (seed, epoch)"}
         if synth_mix:
             n_synth = int(round(len(train_ds) * float(synth_mix) / (1.0 - float(synth_mix))))
             synth_ds = SmokeSegDataset(dataset_root, "train", augment=True, cache=False, seed=seed)
@@ -986,6 +1041,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                              "composite_shards: pre-rendered composite tiles under --shards (train/ and val/)")
     parser.add_argument("--shards", type=str, default=None,
                         help="composite_shards: directory holding the composite_render outputs train/ and val/")
+    parser.add_argument("--mask-arm", choices=("S", "R"), default=None,
+                        help="composite_shards: the label arm of a dual-arm render (masks_S/ or masks_R/)")
+    parser.add_argument("--shard-train-per-epoch", type=int, default=None,
+                        help="composite_shards: tiles per epoch, drawn without replacement from the train render")
     parser.add_argument("--composite-cache", type=str, default=None, help="composite_dataset build cache")
     parser.add_argument("--composite-train", type=int, default=2800, help="composite tiles per training epoch")
     parser.add_argument("--composite-val", type=int, default=700, help="composite validation tiles (fixed)")
@@ -1008,7 +1067,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dataset == "composite_shards":
         if not args.shards:
             raise SystemExit("--dataset composite_shards needs --shards DIR")
-        composite = {"shards": args.shards}
+        composite = {"shards": args.shards, "arm": args.mask_arm, "train_per_epoch": args.shard_train_per_epoch}
+    elif args.mask_arm or args.shard_train_per_epoch:
+        raise SystemExit("--mask-arm / --shard-train-per-epoch are composite_shards options")
     if args.dataset == "composite":
         from .composite_dataset import DEFAULT_CACHE_DIR  # noqa: PLC0415
 

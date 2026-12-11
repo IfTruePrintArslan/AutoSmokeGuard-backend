@@ -2282,7 +2282,7 @@ def test_the_first_passing_candidate_is_emitted_and_none_is_drawn_after_it(cache
         assert meta["candidates"] == len(log)
         assert log[-1] is not None and all(e is None for e in log[:-1])  # the first pass ends the search
         assert meta["features"]["core_share"] >= 0.01                     # the loose floor holds
-        want = "ignore_upscale" if log[-1][1] >= C.U_IGNORE else "core"   # R: every pass keeps its core
+        want = "core"                                                     # R: every pass keeps its core (ruling 67)
         assert meta["label_mode"] == want == meta["features"]["label_mode"] and "rule_why" not in meta
         assert meta["label_variant"] == C.LABEL_VARIANT == "R"
         n_struct = sum(1 for e in log if e is None)
@@ -2884,7 +2884,8 @@ def test_label_for_turns_the_core_to_ignore_and_keeps_the_clean_context():
 def test_at_high_upscale_the_first_pass_is_kept_with_an_all_ignore_footprint(cache, corpus, monkeypatch, variant):
     """Ruling 11 (kept by ruling 58 for both variants): at U_IGNORE and up the first structural pass is emitted and
     its whole smoke footprint is ignore (100), the clean context 0 (round 4g P3m: label_mode ``ignore_upscale``;
-    4.4.x reached it through a rejecting rule, now through the upscale alone)."""
+    4.4.x reached it through a rejecting rule, now through the upscale alone).  Round 4g P3n (ruling 67): in S only --
+    R keeps its core 255 there (label_mode ``core``)."""
     _lenient_core(monkeypatch)
     _fixed_upscale(monkeypatch, 3.0, 3.2)
     monkeypatch.setattr(C, "U_IGNORE", 2.5)        # the fixture's small frames give c_ver tiles of ~3x at most
@@ -2901,8 +2902,11 @@ def test_at_high_upscale_the_first_pass_is_kept_with_an_all_ignore_footprint(cac
             continue
         seen += 1
         assert log[-1] is not None and all(r is None for r in log[:-1])  # the first structural pass, no search
-        assert meta["label_mode"] == "ignore_upscale" and meta["features"]["label_mode"] == "ignore_upscale"
-        assert not (mask == C.MASK_SMOKE).any() and (mask == C.MASK_IGNORE).any() and (mask == 0).any()
+        want = "ignore_upscale" if variant == "S" else "core"
+        assert meta["label_mode"] == want and meta["features"]["label_mode"] == want
+        assert meta["label_modes"] == {"S": "ignore_upscale", "R": "core"}
+        assert (mask == C.MASK_SMOKE).any() == (variant == "R")
+        assert (mask == C.MASK_IGNORE).any() and (mask == 0).any()
         assert not meta.get("reserve_draws") and meta["label_variant"] == variant
     assert seen >= 2
 
@@ -4009,8 +4013,8 @@ def test_the_s_core_is_the_clearly_contrasted_part_of_the_r_core():
 
 def test_the_label_variants_differ_only_in_what_is_smoke():
     """Round 4g P3m (ruling 58): R labels the loose core 255; S only its S core, the rest of the footprint ignore;
-    an empty S core is ignore-only; at U_IGNORE and up both are all-ignore (ruling 11).  The clean context is 0 in
-    both; an unknown variant is refused."""
+    an empty S core is ignore-only; at U_IGNORE and up S is all-ignore (ruling 11) and R keeps its core 255 (round 4g
+    P3n, ruling 67).  The clean context is 0 in both; an unknown variant is refused."""
     core = np.zeros((64, 64), bool)
     core[20:40, 20:40] = True
     alpha = np.zeros((64, 64), np.float32)
@@ -4025,9 +4029,11 @@ def test_the_label_variants_differ_only_in_what_is_smoke():
     assert np.array_equal(s_mask == C.MASK_SMOKE, s & core)
     assert np.array_equal(r_mask > 0, s_mask > 0) and np.array_equal(e_mask > 0, r_mask > 0)
     assert not (e_mask == C.MASK_SMOKE).any() and (r_mask == 0).any()
-    for v in C.LABEL_VARIANTS:
-        m, mode = C.variant_label(core, s, alpha, v, C.U_IGNORE)
+    for up in (C.U_IGNORE, 12.0):
+        m, mode = C.variant_label(core, s, alpha, "S", up)
         assert mode == "ignore_upscale" and not (m == C.MASK_SMOKE).any() and np.array_equal(m > 0, r_mask > 0)
+        m, mode = C.variant_label(core, s, alpha, "R", up)
+        assert mode == "core" and np.array_equal(m, r_mask)          # ruling 67: R is 255 at every upscale
     with pytest.raises(ValueError):
         C.variant_label(core, s, alpha, "X", 1.0)
 
