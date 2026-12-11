@@ -4377,6 +4377,15 @@ def annotate_vehicles(cache_dir: Path, data_root: Path | None = None, *, probe: 
     return n
 
 
+def source_room(d: Mapping[str, Any], shape: Sequence[int]) -> bool:
+    """The geometry :func:`source_view` asks of any source, whatever its view: the box not cut by the frame's top edge
+    (:data:`TOP_CUT_FRAC`) and :data:`SOURCE_ROOM_BELOW` box heights of frame below it."""
+    b = d["bbox"]
+    if float(b["y"]) <= TOP_CUT_FRAC * float(shape[0]):
+        return False
+    return float(shape[0]) - (float(b["y"]) + float(b["h"])) >= SOURCE_ROOM_BELOW * float(b["h"])
+
+
 def source_view(d: Mapping[str, Any], shape: Sequence[int]) -> str | None:
     """Where detection *d* may emit a plume from (round 4c, F1): ``"r"`` (rear: under the rear bumper),
     ``"L"`` / ``"R"`` (rear three-quarter or side view, the rear at the box's left / right end), or ``None``.
@@ -4387,11 +4396,8 @@ def source_view(d: Mapping[str, Any], shape: Sequence[int]) -> str | None:
     :data:`SOURCE_ROOM_BELOW` box heights of frame below it (round 4e).  Boxes cut by
     the bottom edge are no vehicle at all (:func:`eligible_vehicles`).
     """
-    b = d["bbox"]
-    if float(b["y"]) <= TOP_CUT_FRAC * float(shape[0]):
-        return None  # cut by the frame's top edge (see TOP_CUT_FRAC)
-    if float(shape[0]) - (float(b["y"]) + float(b["h"])) < SOURCE_ROOM_BELOW * float(b["h"]):
-        return None  # no ground below the source (see SOURCE_ROOM_BELOW)
+    if not source_room(d, shape):
+        return None  # cut by the frame's top edge or no ground below it (see source_room)
     label = d.get("view_label")
     if label is not None:
         view = VIEW_LABELS.get(str(label))

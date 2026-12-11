@@ -11,6 +11,7 @@ Round 4g phase bgx (P3n): screened expansion backgrounds into a composite cache 
 * the feasibility screen can run for some keys only, keeping every other row.
 """
 import json
+from collections import Counter
 import shutil
 
 import cv2
@@ -243,3 +244,102 @@ def test_feasibility_for_some_keys_keeps_every_other_row(staged, monkeypatch):
     rows = C._read_jsonl(cc / C.FEASIBILITY_FILE)
     assert rows[0] == other and len(rows) > 1 and {r["key"] for r in rows[1:]} <= set(keys)
     assert all(r["rule"] == C.FEASIBILITY_RULE for r in rows) and sum(res["counts"].values()) >= 1
+
+
+def test_a_source_with_any_smoke_frame_is_dropped_whole(staged, monkeypatch):
+    """Ruling 70 (as ruling 59): a smoke verdict drops its whole source, clean frames too; a source whose only flag was
+    doubtful keeps its clean frames."""
+    _lenient_core(monkeypatch)
+    verdicts = dict(staged["verdicts"])
+    verdicts["g_0002"] = "smoke"                                     # source 1: g_0002 smoke, g_0003 clean
+    paths = _write_verdicts(staged["tmp"], verdicts)
+    rec = B.integrate(staged["cache"], paths, staged["map"], data_root=staged["root"], exclude=staged["exclude"],
+                      **FNS)
+    key = staged["key"]
+    c = rec["counts"]
+    assert c["screen_kept"] == 6 and c["smoke_sources"] == 1 and c["smoke_source_dropped"] == 1
+    assert rec["smoke_sources"] == [key["g_0002"]["source_id"]]
+    assert rec["dropped"]["smoke_source"] == {"g_0003": "smoke_source"}
+    srcs = {r["src_rel"] for r in C._read_jsonl(staged["cache"] / B.BGX_ROWS_FILE)}
+    assert key["g_0003"]["rel"] not in srcs and key["g_0000"]["rel"] in srcs       # doubtful-only source kept
+    assert c["rows"] == 5 and set(C.load_bgx_screen(staged["cache"])) == {
+        r["key"] for r in C._read_jsonl(staged["cache"] / B.BGX_ROWS_FILE)}
+    assert B.smoke_sources({"dropped": {"g_0000": "doubtful+smoke", "g_0004": "doubtful"}}, key) == [
+        key["g_0000"]["source_id"]]
+
+
+def test_view_candidates_sheets_and_answers(staged, monkeypatch):
+    """Ruling 72: the view sheets show the vehicles that could be rear sources but for the view; the answers become
+    by-eye labels (rear at conf >= 2 -> r, front -> f, else u) that survive a re-integration; feasibility is re-run
+    and stale bgx feasibility rows are removed."""
+    _lenient_core(monkeypatch)
+    paths = _write_verdicts(staged["tmp"], staged["verdicts"])
+    B.integrate(staged["cache"], paths, staged["map"], data_root=staged["root"], exclude=staged["exclude"], **FNS)
+    cc = staged["cache"]
+    rows = C._read_jsonl(cc / B.BGX_ROWS_FILE)
+    cands = B.view_candidates(rows)
+    # fake_view: detection 0 most likely rear, detection 1 most likely no source
+    assert cands and {c["detection"] for c in cands} == {0} and len(cands) == len(rows)
+    sheets, key_path = staged["tmp"] / "sheets", staged["tmp"] / "_key" / "bgxview_map.json"
+    counts = B.view_sheets(cc, sheets, key_path, scratch=staged["tmp"] / "scratch", data_root=staged["root"],
+                           tries=2, feasible_only=False)
+    assert counts["panels"] == len(cands) and counts["infeasible_as_rear"] == 0
+    assert not (staged["tmp"] / "scratch").exists()
+    key = json.loads(key_path.read_text())
+    assert key["n"] == len(cands) and sorted(key["items"]) == [f"v_{i:04d}" for i in range(len(cands))]
+    assert (sheets / "README.txt").is_file() and len(list(sheets.glob("bgxview_*.jpg"))) == 1
+    assert "rear" in (sheets / "README.txt").read_text()
+    feas = B.view_sheets(cc, staged["tmp"] / "sheets2", staged["tmp"] / "k2.json", scratch=staged["tmp"] / "scr2",
+                         data_root=staged["root"], tries=2)
+    assert feas["panels"] + feas["infeasible_as_rear"] == len(cands) and not (staged["tmp"] / "scr2").exists()
+    # answers: rear conf 3, rear conf 1, front, side ...
+    ids = sorted(key["items"])
+    kinds = [("rear", 3), ("rear", 1), ("front", 2), ("side", 3)]
+    ans = {vid: {"view": kinds[i % 4][0], "exhaust_end": "right", "conf": kinds[i % 4][1]} for i, vid in enumerate(ids)}
+    with pytest.raises(ValueError, match="cover"):
+        B.integrate_views(cc, key_path, [_answers(staged["tmp"], dict(list(ans.items())[:-1]))],
+                          data_root=staged["root"], tries=2)
+    stale = {"key": "bgx:kv_0/gone.jpg", "split": "train", "bbox": [1, 2, 3, 4], "bins": {"3": [1, 1]},
+             "rule": C.FEASIBILITY_RULE}
+    with open(cc / C.FEASIBILITY_FILE, "a") as fh:
+        fh.write(json.dumps(stale) + "\n")
+    other = {"key": "c1_pakistan:never.jpg", "detection": 0, "label": "r"}       # another dataset's label: kept
+    (cc / C.VIEW_LABELS_FILE).write_text(json.dumps(other) + "\n")
+    rec = B.integrate_views(cc, key_path, [_answers(staged["tmp"], ans)], data_root=staged["root"], tries=2)
+    want = {"rear": "r", "front": "f", "side": "u"}
+    expect = {vid: ("u" if (a["view"] == "rear" and a["conf"] < 2) else want[a["view"]]) for vid, a in ans.items()}
+    assert rec["labels"] == dict(Counter(expect.values())) and rec["n_checked"] == len(ids)
+    assert rec["feasibility"]["stale_keys_removed"] == 1 and "train" in rec["source_frames"]
+    assert all(r["key"] != stale["key"] for r in C._iter_jsonl(cc / C.FEASIBILITY_FILE))
+    review = json.loads((cc / B.VIEW_REVIEW_FILE).read_text())
+    assert {"what", "n_checked", "n_changed", "changes"} <= set(review)
+    assert set(review["changes"][0]) == {"key", "detection", "split", "old", "new", "reason"}
+    labels = {(r["key"], r["detection"]): r["label"] for r in B.bgx_view_labels(cc)}
+    for vid, it in key["items"].items():
+        assert labels[(it["key"], it["detection"])] == expect[vid]
+    got = {(r["key"], di): d.get("view_label") for r in C._read_jsonl(cc / B.BGX_ROWS_FILE)
+           for di, d in enumerate(r["detections"])}
+    assert all(got[k] == v for k, v in labels.items())
+    assert (cc / B.VIEW_LABELS_BACKUP).read_text() == json.dumps(other) + "\n"
+    assert C._read_jsonl(cc / C.VIEW_LABELS_FILE)[0] == other
+    # a re-integration re-applies the labels by key and box
+    rec2 = B.integrate(cc, paths, staged["map"], data_root=staged["root"], exclude=staged["exclude"], **FNS)
+    assert rec2["counts"]["view_labels"] == {"applied": len(labels), "unmatched": 0}
+    got2 = {(r["key"], di): d.get("view_label") for r in C._read_jsonl(cc / B.BGX_ROWS_FILE)
+            for di, d in enumerate(r["detections"])}
+    assert all(got2[k] == v for k, v in labels.items())
+    assert not B.view_candidates(C._read_jsonl(cc / B.BGX_ROWS_FILE))      # labelled vehicles are not asked again
+
+
+def _answers(tmp_path, items, name="bgxview_A_p1.json"):
+    path = tmp_path / name
+    path.write_text(json.dumps({"grader": "A", "items": items}))
+    return path
+
+
+def test_view_label_of_answers():
+    a = lambda v, c: {"view": v, "conf": c, "exhaust_end": "unknown"}  # noqa: E731
+    assert B.view_label_of([a("rear", 2)]) == "r" and B.view_label_of([a("rear", 3), a("rear", 2)]) == "r"
+    assert B.view_label_of([a("rear", 1)]) == "u" and B.view_label_of([a("rear", 3), a("side", 3)]) == "u"
+    assert B.view_label_of([a("front", 1)]) == "f" and B.view_label_of([a("unclear", 3)]) == "u"
+    assert B.view_label_of([]) == "u"
