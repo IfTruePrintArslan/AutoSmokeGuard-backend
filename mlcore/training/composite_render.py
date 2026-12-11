@@ -389,19 +389,22 @@ def _frame_cap_stage(gen: Any, pool: Any, out: Path, rows: dict[int, dict[str, A
                      need: dict[str, int], limit: int, n: int | None, ms: list[float], min_free_gb: float,
                      touched: set[int]) -> dict[str, Any]:
     """Round 4g P3h (ruling 21): the frame-cap passes after the shards (see the module docstring)."""
-    from .composite_dataset import FRAME_CAP_SHARE, frame_cap_pass  # noqa: PLC0415
+    from .composite_dataset import BGX_SOURCE_CAP_SHARE, FRAME_CAP_SHARE, frame_cap_pass  # noqa: PLC0415
+
+    groups = gen.capped_groups() if hasattr(gen, "capped_groups") else {}
 
     def positives() -> list[tuple[int, str]]:
         return [(i, str(r["meta"]["background"])) for i, r in rows.items()
                 if not r.get("skipped") and r.get("kind") == "positive" and (n is None or i < int(n))]
 
     n_target = int(need["positive"]) if mode == "counts" else len(positives())
-    info: dict[str, Any] = {"share": FRAME_CAP_SHARE, "cap": None, "passes": 0, "rerendered": 0, "filled": 0,
+    info: dict[str, Any] = {"share": FRAME_CAP_SHARE, "bgx_source_share": BGX_SOURCE_CAP_SHARE, "cap": None,
+                            "passes": 0, "rerendered": 0, "filled": 0,
                             "over_left": 0, "closed": 0, "rendered": 0, "skipped": 0, "stopped": None}
     nxt = max(rows) + 1 if rows else 0
     for p in range(1, CAP_PASSES + 1):
         pos = positives()
-        over, closed, cap = frame_cap_pass(pos, n_target)
+        over, closed, cap = frame_cap_pass(pos, n_target, groups=groups)
         info.update(cap=cap, closed=len(closed), over_left=len(over))
         tasks = [(i, sorted(closed), p) for i in over]
         if mode == "counts":
@@ -443,7 +446,7 @@ def _frame_cap_stage(gen: Any, pool: Any, out: Path, rows: dict[int, dict[str, A
                 fh.close()
         logger.info("frame cap pass %d: cap %d, %d over, %d closed frames", p, cap, len(over), len(closed))
     else:
-        over, closed, cap = frame_cap_pass(positives(), n_target)
+        over, closed, cap = frame_cap_pass(positives(), n_target, groups=groups)
         info.update(over_left=len(over), closed=len(closed))
     return info
 

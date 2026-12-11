@@ -4203,3 +4203,33 @@ def test_the_sim_density_memo_never_changes_a_tile(cache, corpus, monkeypatch):
     for i in range(3):
         a, b = big.sample(i, fallback="reserve"), small.sample(i, fallback="reserve")
         assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
+
+
+def test_frame_cap_pass_caps_each_bgx_source_too():
+    """Ruling 77: a capped source keeps its first max(1, floor(3% x n)) positives over all of its frames; at the cap
+    every frame of it is closed, and frames of other sources are untouched."""
+    rows = [(i, f"bgx:s/{i % 5}.jpg") for i in range(12)] + [(100 + i, f"c1:{i}") for i in range(188)]
+    groups = {f"bgx:s/{k}.jpg": "bg:bgx:s" for k in range(7)}
+    over, closed, cap = C.frame_cap_pass(rows, 200, groups=groups)
+    assert cap == 4 and over == [6, 7, 8, 9, 10, 11]                      # 3% of 200 = 6 for the source
+    assert closed == set(groups)                                          # its unused frames 5, 6 are closed too
+    over2, closed2, _ = C.frame_cap_pass(rows, 200)
+    assert over2 == [] and not closed2
+
+
+def test_frame_cap_flatten_holds_each_bgx_source_under_its_cap():
+    """Ruling 77: the flattened weights hold a bgx source's expected share under BGX_SOURCE_CAP_SHARE x
+    FRAME_CAP_MARGIN, the frames of other datasets taking the rest."""
+    g = _fake_cells(n_thin=300)
+    for k in range(2, 42):                                                # 40 frames of one bgx source
+        g.backgrounds[k].update(key=f"bgx:s/{k}.jpg", group="bg:bgx:s", dataset="bgx")
+    g._pools["pos:cver"][5] = {"names": ["a", "bgx", "b"], "frames": [np.arange(0, 2), np.arange(2, 42),
+                                                                      np.arange(42, 300)]}
+    C.CompositeGenerator._flatten_frames(g, {"a": 1.0, "b": 1.0, "bgx": 5.0}, 1.0)
+    gcap = C.BGX_SOURCE_CAP_SHARE * C.FRAME_CAP_MARGIN
+    assert g.frame_cap["bgx_source_expected_max_share"] <= gcap * 1.01
+    assert g.frame_cap["expected_max_share"] <= C.FRAME_CAP_SHARE * C.FRAME_CAP_MARGIN * 1.01
+    frs, q = g._frame_p[("pos:cver", 5)]
+    assert abs(float(q.sum()) - 1.0) < 1e-9
+    share = float(0.5 * q[(frs >= 2) & (frs < 42)].sum())
+    assert share <= gcap * 1.01

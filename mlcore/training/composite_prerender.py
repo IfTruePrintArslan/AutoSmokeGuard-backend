@@ -122,9 +122,15 @@ def _counts(out: Path) -> dict[str, Any]:
                        if not r.get("skipped"))
     frames = Counter(str((r.get("meta") or {}).get("background")) for r in rows.values()
                      if not r.get("skipped") and r["kind"] == "positive")
+    # ruling 77: the largest bgx source's share of the positives (the render's hard cap holds it at 3%)
+    bgx_src = Counter(str((r.get("meta") or {}).get("background_group")) for r in rows.values()
+                      if not r.get("skipped") and r["kind"] == "positive"
+                      and (r.get("meta") or {}).get("background_dataset") == "bgx")
     return {"tiles": c["positive"] + c["negative"], **dict(c), "label_modes": dict(sorted(modes.items())),
             "background_datasets": dict(sorted(datasets.items())), "positive_frames": len(frames),
-            "max_frame_share": round(max(frames.values()) / max(sum(frames.values()), 1), 4) if frames else None}
+            "max_frame_share": round(max(frames.values()) / max(sum(frames.values()), 1), 4) if frames else None,
+            "max_bgx_source_share": (round(max(bgx_src.values()) / max(sum(frames.values()), 1), 4)
+                                     if bgx_src else None)}
 
 
 def prerender(cache: str | Path, out: str | Path, *, n_train: int = 30000, n_val: int = 5000,

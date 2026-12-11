@@ -447,6 +447,11 @@ FRAME_CAP_SHARE = 0.02
 #: P3h: 0.9 (was 0.75) -- with the render's hard cap (:func:`frame_cap_pass`) holding the 2% the close-range frames
 #: may be drawn nearer it: box KS 0.238 against 0.276 (non-gate seed 4243, n 200; 33 slots skipped against 19).
 FRAME_CAP_MARGIN = 0.9
+#: Round 4g P3n (ruling 77): no single bgx source over BGX_SOURCE_CAP_SHARE of a render's positives -- the bgx
+#: sources hold long same-vehicle series (a night police-pickup run filled ~30 view panels).  The source is the
+#: split group (``bg:bgx:<source_id>``; a recording staged in windows counts whole).  The flattened weights hold its
+#: expected share under the cap x FRAME_CAP_MARGIN, the render's hard pass (:func:`frame_cap_pass`) at the cap.
+BGX_SOURCE_CAP_SHARE = 0.03
 FRAME_COUNT_REF = 8
 FRAME_SPILL_MAX = 0.5
 #: ... a cell's slot walk covers its frames whose flattened weight is at least FRAME_WALK_MIN_REL x the uniform one.
@@ -7138,6 +7143,7 @@ def apply_optics(img: np.ndarray, cam: Mapping[str, Any]) -> np.ndarray:
 
 
 def frame_cap_pass(rows: Iterable[tuple[int, str]], n_positives: int, share: float = FRAME_CAP_SHARE,
+                   groups: Mapping[str, str] | None = None, group_share: float = BGX_SOURCE_CAP_SHARE,
                    ) -> tuple[list[int], set[str], int]:
     """Round 4g P3h (ruling 21: no background frame over FRAME_CAP_SHARE of a render's positives, the slot walk
     and the reserve draws alike -- cal784 B-half: one frame 11 of 150).  *rows*: ``(index, background key)`` of
@@ -7145,16 +7151,27 @@ def frame_cap_pass(rows: Iterable[tuple[int, str]], n_positives: int, share: flo
     floor(share x n_positives))`` positives by index; returns ``(the indices past them -- to be rendered again
     with the closed frames excluded, in index order; the frames at the cap (closed); cap)``.  A render repeats
     the pass until no index is past its frame's cap (:func:`mlcore.training.composite_render.render`): each
-    pass is a function of the rows before it, so the result is deterministic."""
+    pass is a function of the rows before it, so the result is deterministic.
+
+    Ruling 77: *groups* (``{background key: source}``, every key of the capped sources) caps each source at ``max(1,
+    floor(group_share x n_positives))`` positives the same way; a source at its cap closes all of its frames."""
     cap = max(1, int(math.floor(float(share) * int(n_positives) + 1e-9)))
+    groups = groups or {}
+    gcap = max(1, int(math.floor(float(group_share) * int(n_positives) + 1e-9)))
     seen: Counter = Counter()
+    gseen: Counter = Counter()
     over: list[int] = []
     for index, key in sorted(rows):
-        if seen[key] >= cap:
+        g = groups.get(key)
+        if seen[key] >= cap or (g is not None and gseen[g] >= gcap):
             over.append(int(index))
         else:
             seen[key] += 1
-    return over, {k for k, v in seen.items() if v >= cap}, cap
+            if g is not None:
+                gseen[g] += 1
+    closed = {k for k, v in seen.items() if v >= cap}
+    closed |= {k for k, g in groups.items() if gseen[g] >= gcap}
+    return over, closed, cap
 
 
 class CompositeGenerator:
@@ -7538,7 +7555,10 @@ class CompositeGenerator:
         indices, probabilities) and its scene spill (``self._spill[cell]``: share, target bin) -- see
         :data:`FRAME_CAP_SHARE`."""
         cap = FRAME_CAP_SHARE * FRAME_CAP_MARGIN
+        gcap = BGX_SOURCE_CAP_SHARE * FRAME_CAP_MARGIN
         cells = sorted(c for c, d in self._cell_demand.items() if d > 0)
+        grp = {i: str(b["group"]) for i, b in enumerate(self.backgrounds)
+               if str(b.get("key", "")).startswith(BGX_DATASET + ":")}      # ruling 77: the capped sources
         base: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
         for c in cells:
             cell = self._pools[c[0]][c[1]]
@@ -7563,15 +7583,21 @@ class CompositeGenerator:
                 dem[tc] = dem.get(tc, 0.0) + s_c * self._cell_demand[c] / total
             q = {c: base[c][1].copy() for c in cells}
             share: dict[int, float] = {}
-            for _inner in range(200):  # cap the over-drawn frames, renormalise, repeat
+            gshare: dict[str, float] = {}
+            for _inner in range(400):  # cap the over-drawn frames and sources, renormalise, repeat
                 share = {}
                 for c in cells:
                     for bi, qq in zip(base[c][0].tolist(), (dem.get(c, 0.0) * q[c]).tolist()):
                         share[bi] = share.get(bi, 0.0) + qq
-                if max(share.values()) <= cap * 1.001:
+                gshare = {}
+                for bi, g in grp.items():
+                    gshare[g] = gshare.get(g, 0.0) + share.get(bi, 0.0)
+                if max(share.values()) <= cap * 1.001 and max(gshare.values(), default=0.0) <= gcap * 1.001:
                     break
                 for c in cells:
-                    f = np.array([min(1.0, cap / max(share[bi], 1e-12)) for bi in base[c][0].tolist()])
+                    f = np.array([min(1.0, cap / max(share[bi], 1e-12))
+                                  * (min(1.0, gcap / max(gshare[grp[bi]], 1e-12)) if bi in grp else 1.0)
+                                  for bi in base[c][0].tolist()])
                     q[c] = q[c] * f
                     q[c] = q[c] / q[c].sum()
             over = [c for c in cells if max(share[bi] for bi in base[c][0].tolist()) > cap * 1.02
@@ -7587,7 +7613,36 @@ class CompositeGenerator:
         self._frame_p = {c: (base[c][0], q[c]) for c in cells}
         self._spill = spill
         self.frame_cap = {"expected_max_share": round(max(share.values()), 4), "cap": round(cap, 4),
+                          "bgx_source_cap": round(gcap, 4),
+                          "bgx_source_expected_max_share": round(max(gshare.values(), default=0.0), 4),
+                          "bgx_expected_share": round(sum(gshare.values()), 4),
                           "spill": {f"{c[0]}:{c[1]}": [round(v[0], 3), int(v[1])] for c, v in sorted(spill.items())}}
+
+    def capped_groups(self, by_index: bool = False) -> dict[Any, str]:
+        """Ruling 77: ``{background key (or index): source}`` of the frames under the per-source cap
+        (:data:`BGX_SOURCE_CAP_SHARE`): the bgx rows, by their split group."""
+        pre = BGX_DATASET + ":"
+        return {(i if by_index else b["key"]): str(b["group"]) for i, b in enumerate(self.backgrounds)
+                if str(b.get("key", "")).startswith(pre)}
+
+    def expected_shares(self) -> dict[str, dict[str, float]]:
+        """The flattened weights' expected share of the positives per background frame (key), per dataset and per
+        bgx source (:meth:`_flatten_frames`; before the spill and the render's hard pass)."""
+        total = max(float(sum(self._cell_demand[c] for c in self._frame_p)), 1e-12)
+        frame: dict[str, float] = {}
+        for c, (frs, q) in self._frame_p.items():
+            for bi, qq in zip(frs.tolist(), (self._cell_demand[c] / total * q).tolist()):
+                k = self.backgrounds[bi]["key"]
+                frame[k] = frame.get(k, 0.0) + qq
+        ds: dict[str, float] = {}
+        for i, b in enumerate(self.backgrounds):
+            if b["key"] in frame:
+                n = str(b.get("dataset") or str(b["key"]).split(":")[0])
+                ds[n] = ds.get(n, 0.0) + frame[b["key"]]
+        src: dict[str, float] = {}
+        for k, g in self.capped_groups().items():
+            src[g] = src.get(g, 0.0) + frame.get(k, 0.0)
+        return {"frame": frame, "dataset": ds, "bgx_source": src}
 
     def _spill_scene(self, rng: np.random.Generator, pool: str, share: float, b: int) -> tuple[float, int]:
         """A scene's box share and bin after its cell's spill (:data:`FRAME_SPILL_MAX`): one more draw when the

@@ -8,7 +8,9 @@ holds real road frames that no generator reads.  Independent screeners graded ev
 1. **screen** (:func:`load_screen`) -- every verdict file is read; a frame is kept only when every verdict it has
    is ``clean``.  ``doubtful``, ``smoke``, any other word and an id no verdict names are dropped (with the reason).
    Ruling 70 (as ruling 59 for the cache's own frames): a source with any ``smoke`` frame is dropped whole, its clean
-   frames too (:func:`smoke_sources`); a source whose only flags were ``doubtful`` keeps its clean frames;
+   frames too (:func:`smoke_drops`); a source whose only flags were ``doubtful`` keeps its clean frames.  Ruling 74:
+   a merged recording staged in 300 s windows (WINDOWED_FLAG) counts each window as a source, and a smoke window
+   drops its neighbours too (a window edge can cut through a drive);
 2. **manifest guard** (:func:`guard_frames`) -- a kept frame must be a ``frame`` row of the staging manifest under
    the key's id and path, its file on disk must hash to the sha256 the key and the manifest record, and its sha256,
    path and identity fields (ids, URLs, channel, source) must not hit the evaluation exclusion list
@@ -83,6 +85,10 @@ BGX_ROWS_FILE = "bgx_backgrounds.jsonl"
 BACKUP_FILE = "backgrounds.pre_bgx.jsonl"
 MANIFEST_BACKUP_FILE = "cache_manifest.pre_bgx.json"
 #: Rows of a kept frame's deployment-scale copy (the real footage is 854x480).
+#: Ruling 77: frames dropped by hand after a later look (``{"frames": {key: {"reason", "by"}}}``), kept in the cache
+#: so that every later integration drops them too (:func:`add_frame_drops`, :func:`integrate`).
+FRAME_DROPS_FILE = "bgx_frame_drops.json"
+FRAME_DROPS_SCHEMA = "asg.bgx_frame_drops/1"
 BGX_FRAME_H = 480
 BGX_JPEG_QUALITY = 95
 CLEAN = "clean"
@@ -151,14 +157,77 @@ def load_screen(verdict_paths: Sequence[str | Path], screen_ids: Iterable[str]) 
 
 
 def smoke_sources(screen: Mapping[str, Any], key: Mapping[str, Mapping[str, Any]]) -> list[str]:
-    """Ruling 70: the sources (``source_id``) with at least one ``smoke`` verdict -- dropped whole."""
+    """Ruling 70: the sources (``source_id``) with at least one ``smoke`` verdict."""
     return sorted({str(key[sid]["source_id"]) for sid, why in screen["dropped"].items()
                    if "smoke" in str(why).split("+")})
+
+
+#: Ruling 74: staging frames with this flag come from one merged recording of many drives, staged in 300 s windows
+#: (``segment``); the window is the source, and a smoke window drops the windows within WINDOW_NEIGHBOURS of it.
+WINDOWED_FLAG = "groups_are_300s_windows"
+WINDOW_NEIGHBOURS = 1
+
+
+def smoke_drops(screen: Mapping[str, Any], key: Mapping[str, Mapping[str, Any]],
+                staging: Mapping[str, Mapping[str, Any]]) -> tuple[dict[str, str], dict[str, Any]]:
+    """Rulings 70 / 74: ``({screen id: reason}, summary)`` of the screen-kept frames dropped for a smoke frame of their
+    source (``smoke_source``) or of their window or a neighbouring one (``smoke_window``)."""
+    whole: set[str] = set()
+    windows: dict[str, set[int]] = {}
+    for sid, why in screen["dropped"].items():
+        if "smoke" not in str(why).split("+"):
+            continue
+        src, r = str(key[sid]["source_id"]), staging.get(str(key[sid]["id"])) or {}
+        if WINDOWED_FLAG in (r.get("flags") or []) and r.get("segment") is not None:
+            windows.setdefault(src, set()).add(int(r["segment"]))
+        else:
+            whole.add(src)
+    out: dict[str, str] = {}
+    dropped_windows: dict[str, set[int]] = {}
+    for sid in screen["kept"]:
+        src = str(key[sid]["source_id"])
+        if src in whole:
+            out[sid] = "smoke_source"
+        elif src in windows:
+            seg = (staging.get(str(key[sid]["id"])) or {}).get("segment")
+            if seg is None or any(abs(int(seg) - w) <= WINDOW_NEIGHBOURS for w in windows[src]):
+                out[sid] = "smoke_window"
+                dropped_windows.setdefault(src, set()).add(-1 if seg is None else int(seg))
+    summary = {"smoke_sources": sorted(whole),
+               "smoke_windows": {s_: sorted(v) for s_, v in sorted(windows.items())},
+               "windows_dropped": {s_: sorted(v) for s_, v in sorted(dropped_windows.items())}}
+    return out, summary
 
 
 # --------------------------------------------------------------------------- #
 # 2. manifest guard
 # --------------------------------------------------------------------------- #
+
+def load_frame_drops(cache_dir: str | Path) -> dict[str, dict[str, Any]]:
+    """Ruling 77: ``{bgx key: {"reason", "by"}}`` of FRAME_DROPS_FILE (empty when there is none)."""
+    path = Path(cache_dir) / FRAME_DROPS_FILE
+    if not path.is_file():
+        return {}
+    doc = json.loads(path.read_text())
+    if doc.get("schema") != FRAME_DROPS_SCHEMA:
+        raise ValueError(f"{path}: not a bgx frame-drop file")
+    return {str(k): dict(v) for k, v in doc.get("frames", {}).items()}
+
+
+def add_frame_drops(cache_dir: str | Path, keys: Sequence[str], reason: str, by: str) -> dict[str, dict[str, Any]]:
+    """Add *keys* (bgx row keys, ``bgx:<source_id>/<file>``) to FRAME_DROPS_FILE.  Takes effect at the next
+    :func:`integrate`."""
+    bad = [k for k in keys if not str(k).startswith(C.BGX_DATASET + ":")]
+    if bad:
+        raise ValueError(f"not bgx keys: {bad}")
+    drops = load_frame_drops(cache_dir)
+    for k in keys:
+        drops[str(k)] = {"reason": str(reason), "by": str(by)}
+    _write_json(Path(cache_dir) / FRAME_DROPS_FILE,
+                {"schema": FRAME_DROPS_SCHEMA, "what": "bgx frames dropped by hand (ruling 77); every integration "
+                                                      "drops them", "frames": dict(sorted(drops.items()))})
+    return drops
+
 
 def staging_rows(data_root: Path) -> dict[str, dict[str, Any]]:
     """The staging manifest's frame rows by id."""
@@ -396,12 +465,18 @@ def integrate(cache_dir: str | Path, verdict_paths: Sequence[str | Path], map_pa
     if screen["coverage"] < screen["ids"] and not allow_missing:
         raise ValueError(f"the verdicts cover {screen['coverage']} of {screen['ids']} ids (pass allow_missing to drop "
                          "the rest)")
-    smoky = set(smoke_sources(screen, key))
-    kept_ids = [sid for sid in screen["kept"] if str(key[sid]["source_id"]) not in smoky]
-    smoke_src_drops = {sid: "smoke_source" for sid in screen["kept"] if str(key[sid]["source_id"]) in smoky}
-    frames = guard_frames(kept_ids, key, staging_rows(root), root, exclusion)
-    logger.info("bgx: %d of %d screened frames kept by the screen (%d sources with a smoke frame dropped whole) and the "
-                "manifest guard", len(frames), len(key), len(smoky))
+    staging = staging_rows(root)
+    smoke_src_drops, smoke_summary = smoke_drops(screen, key, staging)
+    smoky = set(smoke_summary["smoke_sources"])
+    kept_ids = [sid for sid in screen["kept"] if sid not in smoke_src_drops]
+    frames = guard_frames(kept_ids, key, staging, root, exclusion)
+    hand = load_frame_drops(cache_dir)
+    hand_drops = {_frame_key(f["row"]): str(hand[_frame_key(f["row"])]["reason"]) for f in frames
+                  if _frame_key(f["row"]) in hand}
+    frames = [f for f in frames if _frame_key(f["row"]) not in hand]
+    logger.info("bgx: %d of %d screened frames kept by the screen (%d sources with a smoke frame dropped whole, smoke "
+                "windows %s) and the manifest guard", len(frames), len(key), len(smoky),
+                smoke_summary["windows_dropped"])
     if detect_fn is None:
         detect_fn = C._product_detect_fn(device)
     if person_fn is None:
@@ -438,7 +513,8 @@ def integrate(cache_dir: str | Path, verdict_paths: Sequence[str | Path], map_pa
         "counts": {"screened": len(key), "screen_kept": len(screen["kept"]),
                    "screen_dropped": dict(Counter(v.split(":")[0] for v in screen["dropped"].values())),
                    "smoke_sources": len(smoky), "smoke_source_dropped": len(smoke_src_drops),
-                   "guard_kept": len(frames), "curation_dropped": dict(Counter(cur_drops.values())),
+                   "smoke_dropped_by_rule": dict(Counter(smoke_src_drops.values())),
+                   "hand_dropped": len(hand_drops), "guard_kept": len(frames), "curation_dropped": dict(Counter(cur_drops.values())),
                    "source_dropped": dict(Counter(src_drops.values())), "rows": len(rows),
                    "splits": dict(split_counts), "usable_by_split": dict(usable), "sources_by_split": sources,
                    "people_frames": sum(1 for r in rows if r["people"]),
@@ -447,9 +523,13 @@ def integrate(cache_dir: str | Path, verdict_paths: Sequence[str | Path], map_pa
                                                 for r in rows for d in r["detections"] if not d.get("ego"))),
                    "view_labels": view_apply},
         "rules": {"screen": "keep a frame only when every verdict is clean",
-                  "smoke_source": "ruling 70: a source with any smoke verdict is dropped whole"},
-        "smoke_sources": sorted(smoky),
-        "dropped": {"screen": screen["dropped"], "smoke_source": smoke_src_drops, "curation": cur_drops,
+                  "smoke_source": "ruling 70: a source with any smoke verdict is dropped whole",
+                  "smoke_window": f"ruling 74: a {WINDOWED_FLAG} source counts each window as a source; a smoke "
+                                  f"window drops the windows within {WINDOW_NEIGHBOURS} of it",
+                  "hand": f"ruling 77: the frames of {FRAME_DROPS_FILE}"},
+        "smoke_sources": sorted(smoky), "smoke_windows": smoke_summary,
+        "dropped": {"screen": screen["dropped"], "smoke_source": smoke_src_drops, "hand": hand_drops,
+                    "curation": cur_drops,
                     "source": src_drops},
         "sources": {g: {k: v for k, v in st.items()} for g, st in group_stats.items()},
         "frame_height": BGX_FRAME_H, "split_rule": "seeded hash of bg:bgx:<source_id> (cache SPLIT_SEED)",
@@ -743,9 +823,11 @@ def view_label_of(answers: Sequence[Mapping[str, Any]]) -> str:
 
 def integrate_views(cache_dir: str | Path, key_path: str | Path, verdict_paths: Sequence[str | Path], *,
                     workers: int = 1, tries: int = C.FEASIBILITY_TRIES, data_root: str | Path | None = None,
-                    allow_missing: bool = False) -> dict[str, Any]:
+                    allow_missing: bool = False, force_u: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Ruling 72: the graders' view answers as by-eye labels of the bgx vehicles, the bgx feasibility re-run, the
-    source frames per split.  Returns the record (also ``view_label_review_bgx.json``)."""
+    source frames per split.  Ruling 77: *force_u* (``{view id: reason}``) labels those vehicles ``u`` whatever the
+    answers.  Returns the record (also ``view_label_review_bgx.json``)."""
+    force_u = dict(force_u or {})
     cache_dir = Path(cache_dir)
     key = json.loads(Path(key_path).read_text())
     if key.get("schema") != VIEW_KEY_SCHEMA:
@@ -753,6 +835,9 @@ def integrate_views(cache_dir: str | Path, key_path: str | Path, verdict_paths: 
     if key.get("inputs", {}).get("bgx_backgrounds_sha256") != sha256_file(cache_dir / BGX_ROWS_FILE):
         logger.warning("bgx rows changed since the view sheets were made; labels are matched by key and box")
     answers = load_view_answers(verdict_paths, key["items"])
+    unknown = sorted(set(force_u) - set(key["items"]))
+    if unknown:
+        raise ValueError(f"overrides name ids the key does not hold: {unknown}")
     missing = sorted(set(key["items"]) - set(answers))
     if missing and not allow_missing:
         raise ValueError(f"the answers cover {len(answers)} of {len(key['items'])} ids (missing {missing[:10]} ...)")
@@ -762,7 +847,7 @@ def integrate_views(cache_dir: str | Path, key_path: str | Path, verdict_paths: 
     for vid, it in sorted(key["items"].items()):
         if vid not in answers:
             continue
-        lab = view_label_of(answers[vid])
+        lab = "u" if vid in force_u else view_label_of(answers[vid])
         r = by_key.get(it["key"])
         old = None
         if r is not None:
@@ -774,13 +859,13 @@ def integrate_views(cache_dir: str | Path, key_path: str | Path, verdict_paths: 
         changes.append({"key": it["key"], "detection": int(it["detection"]), "split": it["split"], "old": old,
                         "new": lab, "reason": f"bgxview {vid}: " + ", ".join(
                             f"{x.get('grader') or '?'} {x['view']} conf {x['conf']} exhaust {x['exhaust_end']}"
-                            for x in a)})
+                            for x in a) + (f"; forced u (ruling 77: {force_u[vid]})" if vid in force_u else "")})
     path = cache_dir / C.VIEW_LABELS_FILE
     if not (cache_dir / VIEW_LABELS_BACKUP).is_file() and path.is_file():
         shutil.copyfile(path, cache_dir / VIEW_LABELS_BACKUP)
     others = [r for r in C._iter_jsonl(path) if not str(r.get("key", "")).startswith(C.BGX_DATASET + ":")]
     _write_jsonl(path, others + labels)
-    applied = apply_view_labels(rows, labels)
+    applied = apply_view_labels(rows, [lab for lab in labels if lab["key"] in by_key])
     merged = merge_rows(cache_dir, rows)
     feas = bgx_feasibility(cache_dir, workers=workers, tries=tries, data_root=data_root)
     frames = source_frames(cache_dir, data_root)
@@ -789,6 +874,7 @@ def integrate_views(cache_dir: str | Path, key_path: str | Path, verdict_paths: 
                       "vehicle_view_labels.jsonl (with the box) and the bgx rows, feasibility re-screened for the "
                       "bgx keys.",
               "n_checked": len(labels), "n_changed": sum(1 for c in changes if c["old"] != c["new"]),
+              "forced_u": force_u, "not_in_rows": sorted({lab["key"] for lab in labels if lab["key"] not in by_key}),
               "labels": dict(Counter(lab["label"] for lab in labels)), "missing": missing,
               "inputs": {Path(p).name: sha256_file(p) for p in verdict_paths},
               "applied": applied, "write": merged, "feasibility": feas, "source_frames": frames,
@@ -843,6 +929,13 @@ def _parser() -> argparse.ArgumentParser:
     w.add_argument("--workers", type=int, default=1)
     w.add_argument("--tries", type=int, default=C.FEASIBILITY_TRIES)
     w.add_argument("--allow-missing", action="store_true")
+    w.add_argument("--force-u", default=None, help='ruling 77: JSON {"view id": "reason"} labelled u whatever the '
+                                                    'answers')
+    d = sub.add_parser("drop", help="ruling 77: drop bgx frames by hand at every later integration")
+    d.add_argument("--cache", default=str(C.DEFAULT_CACHE_DIR))
+    d.add_argument("--key", nargs="+", required=True, help="bgx row keys (bgx:<source_id>/<file>)")
+    d.add_argument("--reason", required=True)
+    d.add_argument("--by", required=True, help="the ruling / review that dropped them")
     s = sub.add_parser("status")
     s.add_argument("--cache", default=str(C.DEFAULT_CACHE_DIR))
     return p
@@ -865,10 +958,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      data_root=a.data_root), indent=1))
         return 0
     if a.cmd == "views":
+        force = json.loads(Path(a.force_u).read_text()) if a.force_u else None
+        if isinstance(force, dict) and isinstance(force.get("items"), dict):
+            force = force["items"]
         rec = integrate_views(a.cache, a.key, a.verdicts, workers=a.workers, tries=a.tries, data_root=a.data_root,
-                              allow_missing=a.allow_missing)
-        print(json.dumps({k: rec[k] for k in ("n_checked", "n_changed", "labels", "applied", "feasibility",
-                                              "source_frames")}, indent=1))
+                              allow_missing=a.allow_missing, force_u=force)
+        print(json.dumps({k: rec[k] for k in ("n_checked", "n_changed", "labels", "forced_u", "not_in_rows",
+                                              "applied", "feasibility", "source_frames")}, indent=1))
+        return 0
+    if a.cmd == "drop":
+        print(json.dumps(add_frame_drops(a.cache, a.key, a.reason, a.by), indent=1))
+        print("re-run integrate for the drop to take effect", file=sys.stderr)
         return 0
     print(json.dumps(status(a.cache), indent=1))
     return 0

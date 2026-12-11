@@ -343,3 +343,53 @@ def test_view_label_of_answers():
     assert B.view_label_of([a("rear", 1)]) == "u" and B.view_label_of([a("rear", 3), a("side", 3)]) == "u"
     assert B.view_label_of([a("front", 1)]) == "f" and B.view_label_of([a("unclear", 3)]) == "u"
     assert B.view_label_of([]) == "u"
+
+
+def test_a_windowed_recording_drops_its_smoke_window_and_the_neighbours():
+    """Ruling 74: a merged recording staged in 300 s windows counts each window as a source; a smoke window drops
+    itself and the windows next to it, the rest of the recording stays.  Other sources still drop whole (ruling 70)."""
+    flags = [B.WINDOWED_FLAG]
+    key, staging = {}, {}
+    for n, (src, seg, fl) in enumerate([("hf", 0, flags), ("hf", 1, flags), ("hf", 2, flags), ("hf", 3, flags),
+                                        ("hf", 4, flags), ("kv", 0, []), ("kv", 0, [])]):
+        sid = f"g_{n}"
+        key[sid] = {"id": f"f{n}", "source_id": src}
+        staging[f"f{n}"] = {"segment": seg, "flags": fl}
+    screen = {"kept": ["g_0", "g_1", "g_2", "g_4", "g_5"], "dropped": {"g_3": "smoke", "g_6": "doubtful+smoke"}}
+    drops, summary = B.smoke_drops(screen, key, staging)
+    assert drops == {"g_2": "smoke_window", "g_4": "smoke_window", "g_5": "smoke_source"}
+    assert summary["smoke_sources"] == ["kv"] and summary["smoke_windows"] == {"hf": [3]}
+    assert summary["windows_dropped"] == {"hf": [2, 4]}
+
+
+def test_hand_drops_and_forced_u_overrides(staged, monkeypatch):
+    """Ruling 77: a frame dropped by hand leaves the rows and the screen at every later integration; a forced-u id is
+    labelled u whatever its answers; a label whose frame is gone is reported, not applied."""
+    _lenient_core(monkeypatch)
+    paths = _write_verdicts(staged["tmp"], staged["verdicts"])
+    cc = staged["cache"]
+    B.integrate(cc, paths, staged["map"], data_root=staged["root"], exclude=staged["exclude"], **FNS)
+    key_path = staged["tmp"] / "_key" / "bgxview_map.json"
+    B.view_sheets(cc, staged["tmp"] / "sheets", key_path, scratch=staged["tmp"] / "scratch",
+                  data_root=staged["root"], tries=2, feasible_only=False)
+    key = json.loads(key_path.read_text())
+    ids = sorted(key["items"])
+    gone = key["items"][ids[0]]["key"]
+    with pytest.raises(ValueError, match="not bgx keys"):
+        B.add_frame_drops(cc, ["c1_pakistan:x.jpg"], "no", "test")
+    B.add_frame_drops(cc, [gone], "possible real exhaust haze", "ruling 77")
+    rec = B.integrate(cc, paths, staged["map"], data_root=staged["root"], exclude=staged["exclude"], **FNS)
+    assert rec["counts"]["hand_dropped"] == 1 and rec["dropped"]["hand"] == {gone: "possible real exhaust haze"}
+    keys = {r["key"] for r in C._read_jsonl(cc / B.BGX_ROWS_FILE)}
+    assert gone not in keys and gone not in C.load_bgx_screen(cc)
+    ans = {vid: {"view": "rear", "exhaust_end": "right", "conf": 3} for vid in ids}
+    with pytest.raises(ValueError, match="overrides"):
+        B.integrate_views(cc, key_path, [_answers(staged["tmp"], ans)], data_root=staged["root"], tries=2,
+                          force_u={"v_9999": "x"})
+    rec = B.integrate_views(cc, key_path, [_answers(staged["tmp"], ans)], data_root=staged["root"], tries=2,
+                            force_u={ids[1]: "ambiguous"})
+    labels = {(r["key"], r["detection"]): r["label"] for r in B.bgx_view_labels(cc)}
+    it = key["items"][ids[1]]
+    assert labels[(it["key"], it["detection"])] == "u" and rec["forced_u"] == {ids[1]: "ambiguous"}
+    assert rec["not_in_rows"] == [gone] and rec["labels"]["r"] == len(ids) - 1
+    assert "forced u" in next(c["reason"] for c in rec["changes"] if c["key"] == it["key"])
