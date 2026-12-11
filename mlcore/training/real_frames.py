@@ -1,0 +1,931 @@
+"""Round 7 (ruling 80): real vehicle-exhaust frames for the confirmer fine-tune (p7).
+
+Synthetic smoke failed realism (round 4), and the matte extraction of real plumes failed its own fail-fast rule
+(round 5: the plume signal is the size of the background-fill error).  p7 trains the confirmer on the real frames
+themselves.  The pixel label comes from evidence that does not involve the SmokeUNet being trained, and graders
+check it before training.
+
+1. **Pool and boxes** (:mod:`mlcore.training.real_plumes`): every frame graded ``exhaust`` (conf >= 2,
+   ``real_photo`` not false, no vapour / condensation; any emitter, any cut-out grade), boxed on the 12 x 8
+   plume-box grid (``plume_cells``, ``vehicle_cells``, ``exhaust_cell``, ``status``).
+2. **Pseudo-label** (:func:`pseudo_label`, rule ``LABEL_RULE``) inside the graders' plume cells:
+   * 255 (smoke core): DB-Net Coarse2fine (:mod:`mlcore.dbnet`, an independent model, the product's proposer) has
+     P(smoke) >= ``DB_TAU``, AND local evidence agrees -- the pixel (Gaussian-smoothed luminance) differs from the
+     ring of cells around the plume in the plume's own polarity by at least ``CONTRAST_MIN`` (L*, 0-255 scale),
+     where the polarity is the sign of the DB-Net-weighted mean difference over the plume cells.  Core
+     components smaller than one DB-Net block are dropped.  The block grid is mapped to pixels with each block's
+     value centred where its evidence is (``DBNET_ANCHOR_BLOCKS``, labels schema /2);
+   * ignore (``MASK_IGNORE``): the rest of the plume cells, the 1-cell ring around them, and the vehicle cells
+     inside the plume cells that are not core;
+   * 0: everything else (vehicle bodies outside the plume cells included: real hard negatives).
+3. **Label QA** (:func:`make_label_qa`): one panel per frame (the frame; the frame with green = core, yellow =
+   ignore).  Two graders answer ``OK | OVER | NONE | UNDER``; a frame is kept only when both say OK or UNDER
+   (:func:`qa_kept`), and only for the mask its sheet showed (the key holds the mask's sha256).
+   Ruling 82 / 82b: ``EXCLUDED_PIDS`` and frames a plume-box grader noted as burnout / tyre smoke / steam are
+   never labelled.
+
+Calibration of the rule (on the 204 frames of round 5's plume-box answers with an ``ok`` region; the plume cells
+against their ring of neighbouring cells, the vehicle cells left out; see ``CALIBRATION``): DB-Net alone separates
+the plume cells from the ring at a median per-frame AUC of 0.80; the contrast gate raises the share of core pixels
+that fall inside the plume cells (core in plume / core in plume and ring) from 0.81 to 0.94 (median frame).
+``DB_TAU`` is the product's block threshold (``MLConfig.cver_block_threshold``); ``CONTRAST_MIN`` is the smallest
+step of (0, 2, 4, 6, 8, 12) at which the pooled share reaches 0.875 at that threshold.  The smoothing is not
+sensitive (sigma 2, 4 and 8 px give the same within 0.005).
+
+Downloaded frames are untrusted: anything that reads them runs under ``python -I`` and only decodes them as images.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import re
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+import cv2
+import numpy as np
+
+from . import real_plumes as RP
+from .composite_dataset import MASK_IGNORE, MASK_SMOKE
+
+logger = logging.getLogger("asg.ml")
+
+LABEL_RULE = "r7-1"
+LABEL_SCHEMA = "asg.r7_labels/2"   # /2: DB-Net anchor fix (ruling 82 check)
+QA_KEY_SCHEMA = "asg.r7_labelqa_key/2"   # /2: items carry the mask's sha256 (kept_list checks it)
+#: DB-Net P(smoke) floor of a core pixel: the product's block threshold (``MLConfig.cver_block_threshold``).
+DB_TAU = 0.4
+#: Local evidence: smoothed L* (OpenCV 0-255 scale) beyond the ring's median in the plume's polarity.
+CONTRAST_MIN = 4.0
+#: Smoothing of the luminance, in px at a 960-px long side (scaled with the frame).
+CONTRAST_SIGMA_960 = 4.0
+#: Ring of grid cells around the plume cells that is ignored (not scored).
+RING_CELLS = 1
+#: Fewer ring pixels than this share of the frame: the reference is everything outside the plume cells.
+MIN_RING_SHARE = 0.01
+#: Ruling 82: frames out of the positives whatever their region -- by id, and by a plume-box grader's note.
+EXCLUDED_PIDS: dict[str, str] = {
+    "p_0614": "tractor-pull tractor, not a road vehicle (ruling 82)",
+    **{f"p_{i:04d}": "auto-rickshaw clip rotated 90 deg and washed out by glare: white puffs not told from glare or "
+                     "clothing (ruling 82b)" for i in range(420, 446)},
+    "p_0397": "smoke source unclear (ruling 82b)", "p_0398": "smoke source unclear (ruling 82b)",
+    "p_0400": "detached puffs only (ruling 82b)", "p_0406": "detached puffs only (ruling 82b)",
+}
+PLUMEBOX_NOTE_DROP = re.compile(r"burn[- ]?outs?|\b(?:tyre|tire)s?\s+smoke|\bsteam", re.I)
+QA_VERDICTS = ("OK", "OVER", "NONE", "UNDER")
+QA_KEEP = ("OK", "UNDER")
+#: The calibration the constants were pinned on (round 5's plume-box answers, 204 ok regions).
+CALIBRATION = {
+    "frames": 204,
+    "measure": "core pixels in the plume cells / core pixels in the plume cells and their 1-cell ring "
+               "(vehicle cells excluded from neither); coverage = core / plume-cell pixels",
+    "db_only_tau0.4": {"pooled": 0.807, "median_frame": 0.825, "median_coverage": 0.251, "zero_core": 19},
+    "rule_tau0.4_contrast4": {"pooled": 0.878, "median_frame": 0.941, "median_coverage": 0.191, "zero_core": 19},
+    # the same, with this module's code (native resolution, small components dropped)
+    "rule_r7-1": {"pooled": 0.886, "median_frame": 0.946, "median_coverage": 0.19, "zero_core": 24},
+    "auc_plume_vs_ring_median": {"dbnet": 0.801, "contrast": 0.645, "contrast_where_dbnet>=0.4": 0.771,
+                                 "achromatic": 0.564, "smooth": 0.569},
+    # Ruling 82 check: the same frames and measure (rule_r7-1) plus DB-Net's pixel AUC plume cells vs ring
+    # (2000 pixels a side per frame), with the block -> pixel anchor of the numbers above (0) and the fixed one
+    # (DBNET_ANCHOR_BLOCKS, from the architecture, not fitted).  The rule's thresholds are unchanged.
+    "anchor_fix": {"anchor_0": {"pooled": 0.886, "median_frame": 0.946, "median_coverage": 0.19, "zero_core": 24,
+                                "dbnet_pixel_auc": 0.7436},
+                   "anchor_fixed": {"pooled": 0.894, "median_frame": 0.953, "median_coverage": 0.195,
+                                    "zero_core": 25, "dbnet_pixel_auc": 0.7549}},
+}
+
+
+# --------------------------------------------------------------------------- #
+# DB-Net evidence
+# --------------------------------------------------------------------------- #
+
+def _key_name(ref: str) -> str:
+    return str(ref).replace(":", "__").replace("/", "_")
+
+
+def dbnet_grids(frames: Sequence[Mapping[str, Any]], out_dir: str | Path, *, device: str | None = None,
+                weights: str | Path | None = None) -> dict[str, Any]:
+    """DB-Net Coarse2fine P(smoke) per 16 x 16 block (the product's :func:`mlcore.dbnet.predict_grid` on the raw
+    frame) for every frame (``{"ref", "path"}``) not yet in *out_dir* (``<ref>.npz``: ``grid``, ``shape``).  The
+    weights are the product's (``MLConfig.dbnet_weights``), verified against ``DBNET_SHA256``."""
+    import torch  # noqa: PLC0415
+
+    from .. import config as CFG  # noqa: PLC0415
+    from .. import dbnet as D  # noqa: PLC0415
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    todo = [f for f in frames if not (out / f"{_key_name(f['ref'])}.npz").is_file()]
+    if not todo:
+        return {"new": 0, "dir": str(out)}
+    dev = torch.device(device or ("mps" if torch.backends.mps.is_available() else "cpu"))
+    cfg = CFG.MLConfig().validate()
+    net, why = D.load_dbnet(weights or cfg.dbnet_weights, CFG.DBNET_SHA256, dev)
+    if net is None:
+        raise RuntimeError(why)
+    for f in todo:
+        img = cv2.imread(str(f["path"]), cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"{f['ref']} unreadable")
+        g = D.predict_grid(net, img, dev)
+        np.savez_compressed(out / f"{_key_name(f['ref'])}.npz", grid=g.astype(np.float32),
+                            shape=np.array(img.shape[:2]))
+    return {"new": len(todo), "dir": str(out)}
+
+
+def load_grid(grids_dir: str | Path, ref: str, shape: Sequence[int]) -> np.ndarray:
+    z = np.load(Path(grids_dir) / f"{_key_name(ref)}.npz")
+    if tuple(int(v) for v in z["shape"]) != (int(shape[0]), int(shape[1])):
+        raise ValueError(f"{ref}: DB-Net grid made on a {tuple(z['shape'])} frame, not {tuple(shape)}")
+    return np.asarray(z["grid"], np.float32)
+
+
+#: Where DB-Net's evidence for block ``j`` sits, in blocks from the block's centre (both axes).  ResNet-50's
+#: stride-2 layers (conv1 7x7/2 pad 3, maxpool 3x3/2 pad 1, the 3x3/2 and 1x1/2 convs of layer2 and layer3) and the
+#: nearest-neighbour score fusion all anchor output ``j`` on input pixel ``16 j`` -- the block's top-left pixel, not
+#: its centre ``16 j + 7.5`` -- so a plain block -> pixel resize puts every response half a block right of and below
+#: its evidence.  Measured (ruling 82 check, gradient of the block logit w.r.t. the input, 120 blocks on 5 frames):
+#: centroid -7.6 px vertically, -4.8 px horizontally at the network's scale; architecture: -7.5 px both.
+DBNET_ANCHOR_BLOCKS = -(16 / 2 - 0.5) / 16
+
+
+def frame_prob(grid: np.ndarray, shape: Sequence[int], anchor: float = DBNET_ANCHOR_BLOCKS) -> np.ndarray:
+    """The block grid at frame resolution (bilinear), in [0, 1], each block's value centred where its evidence is
+    (*anchor* blocks from the block's centre; ``anchor=0`` is the plain resize the product's ``block_regions``
+    geometry assumes)."""
+    h, w = int(shape[0]), int(shape[1])
+    g = np.asarray(grid, np.float32)
+    sx, sy = w / float(g.shape[1]), h / float(g.shape[0])
+    # frame pixel p (centre p + 0.5) <- grid index (p + 0.5) / s - 0.5 - anchor
+    m = np.array([[1.0 / sx, 0.0, 0.5 / sx - 0.5 - anchor], [0.0, 1.0 / sy, 0.5 / sy - 0.5 - anchor]], np.float64)
+    out = cv2.warpAffine(g, m, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                         borderMode=cv2.BORDER_REPLICATE)
+    return np.clip(out, 0.0, 1.0)
+
+
+# --------------------------------------------------------------------------- #
+# pseudo-label (rule r7-1)
+# --------------------------------------------------------------------------- #
+
+def dilate_cells(cells: Iterable[tuple[int, int]], n: int = 1, cols: int = RP.GRID_COLS,
+                 rows: int = RP.GRID_ROWS) -> set[tuple[int, int]]:
+    """*cells* and every cell within *n* cells of one (8-neighbourhood), inside the grid."""
+    out = set()
+    for c, r in cells:
+        for dc in range(-n, n + 1):
+            for dr in range(-n, n + 1):
+                if 0 <= c + dc < cols and 0 <= r + dr < rows:
+                    out.add((c + dc, r + dr))
+    return out
+
+
+def block_px(shape: Sequence[int]) -> float:
+    """The frame area of one DB-Net block (16 x 16 at the network's 960 x 540 pixel area)."""
+    from ..dbnet import BLOCK, REF_H, REF_W  # noqa: PLC0415
+
+    h, w = int(shape[0]), int(shape[1])
+    side = BLOCK * math.sqrt(h * w / float(REF_W * REF_H))
+    return side * side
+
+
+def smoke_evidence(img: np.ndarray, grid: np.ndarray, plume: np.ndarray, near: np.ndarray,
+                   within: np.ndarray | None = None) -> tuple[np.ndarray, dict[str, Any]]:
+    """The rule's core (DB-Net AND local contrast, small components dropped) inside *within* (default: the plume
+    cells *plume*), with the reference luminance from the ring ``near & ~plume`` (or everything outside the plume
+    cells when the ring is under ``MIN_RING_SHARE`` of the frame) and the polarity from the plume cells.  *within*
+    = *near* gives the calibration's view (how much of the core lands on the ring)."""
+    h, w = img.shape[:2]
+    shape = (h, w)
+    within = plume if within is None else within
+    ring = near & ~plume
+    P = frame_prob(grid, shape)
+    ref, ref_name = ring, "ring"
+    if ring.sum() < MIN_RING_SHARE * h * w:
+        ref, ref_name = ~plume, "outside"
+    info: dict[str, Any] = {"reference": ref_name,
+                            "db_mean": round(float(P[plume].mean()), 4) if plume.any() else 0.0,
+                            "polarity": None, "ring_l": None, "plume_minus_ring": None}
+    core = np.zeros(shape, bool)
+    if not (plume.any() and ref.any()):
+        return core, info
+    L = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)[..., 0].astype(np.float32)
+    Ls = cv2.GaussianBlur(L, (0, 0), CONTRAST_SIGMA_960 * max(h, w) / 960.0)
+    ring_l = float(np.median(L[ref]))
+    diff = float(np.average(L[plume] - ring_l, weights=P[plume] + 1e-6))
+    pol = 1.0 if diff >= 0 else -1.0
+    core = within & (P >= DB_TAU) & (pol * (Ls - ring_l) >= CONTRAST_MIN)
+    n, lab, stats, _c = cv2.connectedComponentsWithStats(core.astype(np.uint8), connectivity=8)
+    small = [k for k in range(1, n) if stats[k, cv2.CC_STAT_AREA] < block_px(shape)]
+    if small:
+        core[np.isin(lab, small)] = False
+    info.update(polarity="light" if pol > 0 else "dark", ring_l=round(ring_l, 2), plume_minus_ring=round(diff, 2))
+    return core, info
+
+
+def pseudo_label(img: np.ndarray, grid: np.ndarray, region: Mapping[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
+    """Rule ``LABEL_RULE`` (module docstring) for one frame: ``(mask, info)``; *mask* uint8 of the frame's size with
+    ``MASK_SMOKE`` (core), ``MASK_IGNORE`` and 0.  *region*: :func:`real_plumes.region_of` (``plume`` and
+    ``vehicle`` cell sets).  *info*: ``coverage`` (core / plume-cell pixels), ``core_px``, ``plume_px``,
+    ``ignore_px``, ``polarity``, ``db_mean`` (mean DB-Net P over the plume cells), ``ring_l``, ``reference``."""
+    shape = img.shape[:2]
+    plume_cells = set(region["plume"])
+    plume = RP.cells_mask(plume_cells, shape)
+    near = RP.cells_mask(dilate_cells(plume_cells, RING_CELLS), shape)
+    vehicle = RP.cells_mask(region.get("vehicle") or (), shape)
+    core, info = smoke_evidence(img, grid, plume, near)
+    mask = np.zeros(shape, np.uint8)
+    mask[near | (vehicle & plume)] = MASK_IGNORE
+    mask[core] = MASK_SMOKE
+    info.update(rule=LABEL_RULE, plume_px=int(plume.sum()), core_px=int(core.sum()),
+                coverage=round(float(core.sum()) / max(1, int(plume.sum())), 4),
+                ignore_px=int((mask == MASK_IGNORE).sum()))
+    return mask, info
+
+
+def build_labels(key_path: str | Path, answer_paths: Sequence[str | Path], grids_dir: str | Path,
+                 out_dir: str | Path, *, min_conf: int = 2) -> dict[str, Any]:
+    """Pseudo-labels for every frame of a plume-box key whose answers give an ``ok`` region
+    (:func:`real_plumes.region_of`, any emitter, any background): ``<out_dir>/masks/<pid>.png`` and
+    ``<out_dir>/labels.json`` (per frame: the source, the region, the rule's ``info``).  An existing labels.json is
+    extended (a second plume-box batch), never overwritten frame by frame."""
+    key = json.loads(Path(key_path).read_text())["items"]
+    answers = RP.load_plumebox_answers(answer_paths, key)
+    out = Path(out_dir)
+    (out / "masks").mkdir(parents=True, exist_ok=True)
+    lp = out / "labels.json"
+    doc = json.loads(lp.read_text()) if lp.is_file() else {
+        "schema": LABEL_SCHEMA, "rule": LABEL_RULE,
+        "constants": {"db_tau": DB_TAU, "contrast_min": CONTRAST_MIN, "contrast_sigma_960": CONTRAST_SIGMA_960,
+                      "ring_cells": RING_CELLS, "min_ring_share": MIN_RING_SHARE, "mask_smoke": MASK_SMOKE,
+                      "mask_ignore": MASK_IGNORE},
+        "dbnet_anchor_blocks": DBNET_ANCHOR_BLOCKS, "calibration": CALIBRATION, "batches": [], "items": {}}
+    if doc.get("rule") != LABEL_RULE:
+        raise ValueError(f"{lp} was made by rule {doc.get('rule')}, not {LABEL_RULE}")
+    if doc.get("schema") != LABEL_SCHEMA or doc.get("dbnet_anchor_blocks", 0.0) != DBNET_ANCHOR_BLOCKS:
+        raise ValueError(f"{lp} was made with another DB-Net block anchor ({doc.get('schema')}): rebuild it from "
+                         "scratch, not frame by frame")
+    counts: Counter = Counter()
+    doc.setdefault("excluded", {})
+    for pid in sorted(key):
+        it = key[pid]
+        notes = " ".join(a.get("note", "") for a in answers.get(pid, []))
+        why = EXCLUDED_PIDS.get(pid) or (f"plume-box note: {notes.strip()[:120]} (ruling 82)"
+                                         if PLUMEBOX_NOTE_DROP.search(notes) else None)
+        if why:
+            gone = doc["items"].pop(pid, None)
+            if gone is not None:   # labelled before the exclusion: its mask goes too
+                (out / gone["mask"]).unlink(missing_ok=True)
+            doc["excluded"][pid] = why
+            counts["excluded"] += 1
+            continue
+        if pid in doc["items"]:
+            counts["already"] += 1
+            continue
+        reg = RP.region_of(answers.get(pid, []), min_conf)
+        if reg is None:
+            counts["no_region"] += 1
+            continue
+        path = Path(it["path"])
+        if it.get("sha256") and RP._sha256(path) != it["sha256"]:
+            raise ValueError(f"{it['ref']} differs from its recorded sha256")
+        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"{it['ref']} unreadable")
+        mask, info = pseudo_label(img, load_grid(grids_dir, it["ref"], img.shape[:2]), reg)
+        cv2.imwrite(str(out / "masks" / f"{pid}.png"), mask)
+        doc["items"][pid] = {
+            "ref": it["ref"], "screen": it.get("screen"), "source": it.get("source"), "path": str(path),
+            "sha256": it.get("sha256"), "shape": [int(img.shape[0]), int(img.shape[1])], "mask": f"masks/{pid}.png",
+            "plume_cells": sorted(list(c) for c in reg["plume"]), "vehicle_cells": sorted(list(c) for c in reg["vehicle"]),
+            "exhaust_cell": list(reg["exhaust"]), "emitter": reg.get("emitter"), "behind": reg.get("behind"), **info}
+        counts["labelled"] += 1
+        counts["zero_core"] += int(info["core_px"] == 0)
+    doc["batches"].append({"key": Path(key_path).name, "answers": [Path(p).name for p in answer_paths],
+                           **dict(counts)})
+    lp.write_text(json.dumps(doc, indent=1))
+    cov = [v["coverage"] for v in doc["items"].values()]
+    return {"counts": dict(counts), "frames": len(cov),
+            "coverage": {q: round(float(np.quantile(cov, q)), 4) for q in (0.1, 0.25, 0.5, 0.75, 0.9)} if cov else {}}
+
+
+# --------------------------------------------------------------------------- #
+# label QA
+# --------------------------------------------------------------------------- #
+
+QA_W = 1200
+README_QA = """{name}: {n} frames l_{first}-l_{last}, one sheet each (l_NNNN.jpg), ids only.
+
+Each sheet shows one real photo or video frame of vehicle exhaust smoke twice: on top as it is; below with the
+training label drawn over it:
+  GREEN  = pixels the model will be taught are smoke;
+  YELLOW = pixels the model is not scored on (left out of training: unsure, plume edges, the vehicle);
+  no colour = pixels the model will be taught are NOT smoke.
+Look at the top frame to see the smoke, then judge the GREEN area only:
+  "OK"     green lies on smoke (small slips at its edges are fine) and covers a fair part of the plume;
+  "UNDER"  green lies on smoke but covers only a small part of a clearly visible plume (the rest is yellow);
+  "OVER"   a noticeable part of the green is NOT smoke (vehicle body, road, shadow, wall, sky with no smoke, sign,
+           text), or smoke is in a no-colour area;
+  "NONE"   there is no smoke under the green at all (or no smoke in the frame).
+Answer file(s): _grader/{answer_dir}/{stem}_<grader>.json, every id once, e.g.
+  {{"grader": "A", "items": {{"l_{first}": {{"verdict": "OK", "note": ""}}, ...}}}}
+note: optional, short (e.g. "second plume on the left is unmarked", "green on the bumper").
+Two graders answer every id independently; do not compare answers.
+"""
+
+
+def _tint(img: np.ndarray, m: np.ndarray, colour: Sequence[int], alpha: float) -> None:
+    if m.any():
+        img[m] = (img[m].astype(np.float32) * (1 - alpha) + np.asarray(colour, np.float32) * alpha).astype(np.uint8)
+
+
+def qa_panel(img: np.ndarray, mask: np.ndarray, lid: str) -> np.ndarray:
+    """One QA sheet: the frame on top, the frame with the label below (green core, yellow ignore, outlines)."""
+    h, w = img.shape[:2]
+    s = QA_W / float(w)
+    dw, dh = QA_W, max(1, int(round(h * s)))
+    view = cv2.resize(img, (dw, dh), interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+    m = cv2.resize(mask, (dw, dh), interpolation=cv2.INTER_NEAREST)
+    over = view.copy()
+    core, ign = m == MASK_SMOKE, m == MASK_IGNORE
+    _tint(over, ign, (0, 220, 255), 0.30)
+    _tint(over, core, (0, 230, 0), 0.45)
+    for sel, col in ((ign, (0, 200, 255)), (core, (0, 255, 0))):
+        cs, _ = cv2.findContours(sel.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(over, cs, -1, col, 2)
+    bar, gap = 30, 12
+    sheet = np.full((bar + dh + gap + dh + 8, dw + 16, 3), 24, np.uint8)
+    RP._label(sheet, f"{lid}   top: frame   below: GREEN = smoke label, YELLOW = not scored", (8, bar - 9), 0.65)
+    sheet[bar:bar + dh, 8:8 + dw] = view
+    sheet[bar + dh + gap:bar + 2 * dh + gap, 8:8 + dw] = over
+    return sheet
+
+
+def make_label_qa(labels_dir: str | Path, sheets_dir: str | Path, key_path: str | Path, *,
+                  pids: Sequence[str] | None = None, first: int = 0, name: str = "label QA r7",
+                  answer_dir: str = "r7", stem: str = "labelqa") -> dict[str, Any]:
+    """QA sheets ``l_<first + n>.jpg`` for the labelled frames *pids* (default: every frame of labels.json with a
+    core, in plume-box id order) and their key (``l_NNNN`` -> plume-box id, frame, mask).  Frames with no core
+    are not shown (they hold no smoke label; reported as ``zero_core``).  A frame already in the key is refused."""
+    labels_dir, sheets_dir, key_path = Path(labels_dir), Path(sheets_dir), Path(key_path)
+    doc = json.loads((labels_dir / "labels.json").read_text())
+    key = json.loads(key_path.read_text()) if key_path.is_file() else {
+        "schema": QA_KEY_SCHEMA, "what": f"{name}: id -> labelled frame.  Builder key; never shown to the "
+                                         "grader.", "rule": doc["rule"], "label_schema": doc.get("schema"),
+        "dbnet_anchor_blocks": doc.get("dbnet_anchor_blocks", 0.0), "batches": [], "items": {}}
+    if (key.get("label_schema"), key.get("dbnet_anchor_blocks", 0.0)) != (doc.get("schema"),
+                                                                           doc.get("dbnet_anchor_blocks", 0.0)):
+        raise ValueError(f"{key_path.name} holds sheets of labels made otherwise ({key.get('label_schema')}): "
+                         "start a new key")
+    shown = {v["pid"] for v in key["items"].values()}
+    pids = sorted(doc["items"]) if pids is None else list(pids)
+    if shown & set(pids):
+        raise ValueError(f"already in {key_path.name}: {sorted(shown & set(pids))[:5]}")
+    taken = {int(k[2:]) for k in key["items"]}
+    if taken and first <= max(taken):
+        raise ValueError(f"ids from l_{first:04d} overlap {key_path.name} (last l_{max(taken):04d})")
+    sheets_dir.mkdir(parents=True, exist_ok=True)
+    zero, n = [], 0
+    for pid in pids:
+        it = doc["items"][pid]
+        if it["core_px"] == 0:
+            zero.append(pid)
+            continue
+        img = cv2.imread(it["path"], cv2.IMREAD_COLOR)
+        mask = cv2.imread(str(labels_dir / it["mask"]), cv2.IMREAD_GRAYSCALE)
+        if img is None or mask is None or mask.shape != img.shape[:2]:
+            raise OSError(f"{pid}: frame or mask unreadable or of another size")
+        lid = f"l_{first + n:04d}"
+        cv2.imwrite(str(sheets_dir / f"{lid}.jpg"), qa_panel(img, mask, lid), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        key["items"][lid] = {"pid": pid, "ref": it["ref"], "source": it.get("source"), "screen": it.get("screen"),
+                             "mask": it["mask"], "mask_sha256": RP._sha256(labels_dir / it["mask"]),
+                             "coverage": it["coverage"], "sheet": f"{lid}.jpg"}
+        n += 1
+    if n:
+        last = f"{first + n - 1:04d}"
+        batch = {"first": f"l_{first:04d}", "last": f"l_{last}", "n": n, "zero_core_not_shown": len(zero)}
+        key["batches"].append(batch)
+        (sheets_dir / f"README_l_{first:04d}.txt").write_text(README_QA.format(
+            name=name, n=n, first=f"{first:04d}", last=last, answer_dir=answer_dir, stem=stem))
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.write_text(json.dumps(key, indent=1))
+    return {"sheets": n, "first": f"l_{first:04d}", "last": f"l_{first + n - 1:04d}" if n else None,
+            "zero_core": zero, "dir": str(sheets_dir)}
+
+
+def _grader_of(path: Path, doc: Mapping[str, Any]) -> str:
+    return str(doc.get("grader") or Path(path).stem.rsplit("_", 1)[-1])
+
+
+def load_qa(paths: Sequence[str | Path], ids: Iterable[str]) -> dict[str, list[str]]:
+    """``{l id: [verdict per grader]}`` over every answer file (a QA batch may come in several files per grader); an
+    unknown id or verdict, or one grader answering an id twice, raises."""
+    known = set(ids)
+    out: dict[str, dict[str, str]] = {}
+    for p in paths:
+        d = json.loads(Path(p).read_text())
+        grader = _grader_of(Path(p), d)
+        for lid, a in d.get("items", {}).items():
+            if lid not in known:
+                raise ValueError(f"{Path(p).name}: id {lid} is not in the key")
+            v = str(a.get("verdict", "")).strip().upper()
+            if v not in QA_VERDICTS:
+                raise ValueError(f"{Path(p).name}: {lid} verdict {a.get('verdict')!r} not in {QA_VERDICTS}")
+            if grader in out.setdefault(lid, {}):
+                raise ValueError(f"{Path(p).name}: grader {grader} answers {lid} twice")
+            out[lid][grader] = v
+    return {lid: list(g.values()) for lid, g in out.items()}
+
+
+def qa_kept(verdicts: Mapping[str, Sequence[str]], graders: int = 2) -> set[str]:
+    """The prereg's keep rule: every one of (at least) *graders* answers is OK or UNDER."""
+    return {lid for lid, vs in verdicts.items() if len(vs) >= graders and all(v in QA_KEEP for v in vs)}
+
+
+#: The prereg: fewer than this share of the labelled frames kept -> stop and go to the owner.
+MIN_KEPT_SHARE = 0.5
+KEPT_SCHEMA = "asg.p7_kept/1"
+
+
+class KeptListError(RuntimeError):
+    """The label QA is incomplete, or keeps too few frames to train on (the prereg's stop)."""
+
+
+def kept_list(labels_dir: str | Path, qa_key_path: str | Path, answer_paths: Sequence[str | Path],
+              out_path: str | Path, *, toy_all: bool = False) -> dict[str, Any]:
+    """The positives p7 may train on (prereg, ruling 81): every labelled frame with a core must be on a QA sheet and
+    answered by two graders, and is kept when both say OK or UNDER; fewer than ``MIN_KEPT_SHARE`` kept is the
+    prereg's stop.  Raises :class:`KeptListError` (nothing written) otherwise.  *toy_all* (a toy run's plumbing
+    only): every labelled frame, no answers needed, marked ``"toy": true`` -- training refuses it without a limit."""
+    doc = json.loads((Path(labels_dir) / "labels.json").read_text())
+    labelled = sorted(pid for pid, it in doc["items"].items() if it["core_px"] > 0)
+    res: dict[str, Any] = {"schema": KEPT_SCHEMA, "rule": "both graders OK or UNDER (prereg p7)",
+                           "label_rule": doc["rule"], "n_labelled": len(labelled), "toy": bool(toy_all)}
+    if toy_all:
+        kept = labelled
+    else:
+        key = json.loads(Path(qa_key_path).read_text())["items"]
+        lid_of = {v["pid"]: lid for lid, v in key.items()}
+        unsheeted = [pid for pid in labelled if pid not in lid_of]
+        if unsheeted:
+            raise KeptListError(f"{len(unsheeted)} labelled frames have no QA sheet yet (e.g. {unsheeted[:3]})")
+        stale = [lid_of[pid] for pid in labelled
+                 if key[lid_of[pid]].get("mask_sha256") != RP._sha256(Path(labels_dir) / doc["items"][pid]["mask"])]
+        if stale:
+            raise KeptListError(f"{len(stale)} labels changed since their QA sheet was made (e.g. {stale[:3]}): the "
+                                "answers judged another mask -- new sheets and answers are needed")
+        verdicts = load_qa(answer_paths, key)
+        lacking = [lid_of[pid] for pid in labelled if len(verdicts.get(lid_of[pid], [])) < 2]
+        if lacking:
+            raise KeptListError(f"{len(lacking)} labelled frames lack two graders' QA answers (e.g. {lacking[:3]})")
+        ok = qa_kept({lid_of[pid]: verdicts[lid_of[pid]] for pid in labelled})
+        kept = [pid for pid in labelled if lid_of[pid] in ok]
+        res.update(answers=[{"file": Path(a).name, "sha256": RP._sha256(Path(a))} for a in answer_paths],
+                   verdicts=dict(Counter(v for pid in labelled for v in verdicts[lid_of[pid]])))
+        share = len(kept) / max(1, len(labelled))
+        if share < MIN_KEPT_SHARE:
+            raise KeptListError(f"only {len(kept)} of {len(labelled)} labelled frames kept ({share:.0%} < "
+                                f"{MIN_KEPT_SHARE:.0%}): the prereg's stop -- go to the owner")
+    res.update(n_kept=len(kept), share=round(len(kept) / max(1, len(labelled)), 4), kept=kept)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(res, indent=1))
+    return {k: v for k, v in res.items() if k != "kept"}
+
+
+# --------------------------------------------------------------------------- #
+# p7 training tiles (ruling 81)
+# --------------------------------------------------------------------------- #
+
+P7_INDEX_SCHEMA = "asg.p7_index/1"
+#: Ruling 81: (tag, DB-Net block threshold, share of draws).  0.7 is the eval's c_ver threshold (cver_fold rows),
+#: 0.4 the product default.
+GEOMETRY: tuple[tuple[str, float, float], ...] = (("0.7", 0.7, 0.75), ("0.4", 0.4, 0.25))
+#: Each side of a crop moves by U(-CROP_JITTER, CROP_JITTER) of the crop's size.
+CROP_JITTER = 0.10
+MIN_CROP_PX = 8
+#: Regions of at least this many blocks (the product's ``cver_min_blocks``; the eval's ``n >= 2``).
+MIN_BLOCKS = 2
+P7_TILE = 256
+SPLIT_NAMESPACE, VAL_FRACTION, SPLIT_SEED = "p7", 0.20, 20261211
+KINDS = ("pos", "bgx", "mined")
+#: The prereg's arms: share of each epoch's tiles (v2 = shipped's original training data, smoke_synth).
+P7_MIXES: dict[str, dict[str, float]] = {
+    "p7A": {"pos": 0.50, "bgx": 0.25, "mined": 0.25},
+    "p7B": {"pos": 0.35, "v2": 0.15, "bgx": 0.25, "mined": 0.25},
+}
+
+
+def p7_split(source: str) -> str:
+    """80 / 20 by source (seeded sha256 of the source key): ``"train"`` or ``"val"``."""
+    import hashlib  # noqa: PLC0415
+
+    h = hashlib.sha256(f"{SPLIT_SEED}:{SPLIT_NAMESPACE}:{source}".encode()).digest()
+    return "val" if int.from_bytes(h[:8], "big") / float(1 << 64) < VAL_FRACTION else "train"
+
+
+def negative_source(group: str) -> str:
+    """A background row's source in the positives' terms: ``bg:<dataset>:<source>`` -> :func:`real_plumes.source_key`
+    of ``<source>``."""
+    g = str(group)
+    if g.startswith("bg:") and g.count(":") >= 2:
+        g = g.split(":", 2)[2]
+    return RP.source_key(g)
+
+
+def _box_list(boxes: Iterable[Sequence[float]]) -> list[list[int]]:
+    return [[int(v) for v in b] for b in boxes]
+
+
+def frame_regions(grid: np.ndarray, shape: Sequence[int], threshold: float) -> list[tuple[tuple[int, int, int, int],
+                                                                                          np.ndarray, dict]]:
+    """``[(crop box, block mask in the box, region)]``: the product's c_ver regions (``smoke_cver.block_regions``,
+    ``MIN_BLOCKS``) and crops (``_region_crop``: bbox + 10 % each side)."""
+    from ..smoke_cver import _region_crop, block_regions  # noqa: PLC0415
+
+    h, w = int(shape[0]), int(shape[1])
+    out = []
+    for r in block_regions(grid, threshold, MIN_BLOCKS, h, w):
+        box, inside = _region_crop(r, h, w)
+        out.append((tuple(int(v) for v in box), inside, r))
+    return out
+
+
+def vehicle_boxes(detections: Sequence[Mapping[str, Any]]) -> list[tuple[float, float, float, float]]:
+    return [(float(d["bbox"]["x"]), float(d["bbox"]["y"]), float(d["bbox"]["x"] + d["bbox"]["w"]),
+             float(d["bbox"]["y"] + d["bbox"]["h"])) for d in detections]
+
+
+def kept_regions(grid: np.ndarray, shape: Sequence[int], threshold: float,
+                 detections: Sequence[Mapping[str, Any]]) -> list[list[int]]:
+    """A negative frame's crop boxes at *threshold*: the regions the product would assign to a vehicle
+    (``smoke_cver.assign_regions`` with ``MLConfig``'s c_ver distances) -- the regions c_ver confirms or not."""
+    from ..config import MLConfig  # noqa: PLC0415
+    from ..dbnet import REF_H, REF_W  # noqa: PLC0415
+    from ..smoke_cver import assign_regions  # noqa: PLC0415
+
+    regs = frame_regions(grid, shape, threshold)
+    boxes = vehicle_boxes(detections)
+    if not regs or not boxes:
+        return []
+    cfg = MLConfig()
+    scale = math.sqrt(int(shape[0]) * int(shape[1]) / float(REF_W * REF_H))
+    owners = assign_regions([r for _b, _m, r in regs], boxes, cfg.cver_match_distance_px * scale,
+                            cfg.cver_above_rise, cfg.cver_above_side)
+    return _box_list(b for (b, _m, _r), o in zip(regs, owners) if o >= 0)
+
+
+def rear_boxes(detections: Sequence[Mapping[str, Any]], shape: Sequence[int]) -> list[list[int]]:
+    """Vehicle-rear crops (ruling 81, a negative frame with no region): the product's exhaust ROI
+    (``VehicleDetector.exhaust_roi``) of every detection whose most likely view is the rear (every detection when
+    none has a view)."""
+    from ..detector import VehicleDetector  # noqa: PLC0415
+
+    rear = [d for d in detections if d.get("p_view") and int(np.argmax(d["p_view"])) == 0]
+    out = []
+    for d in rear or [d for d in detections if not d.get("p_view")]:
+        r = VehicleDetector.exhaust_roi(d["bbox"], tuple(shape))
+        if r["w"] >= MIN_CROP_PX and r["h"] >= MIN_CROP_PX:
+            out.append([r["x"], r["y"], r["x"] + r["w"], r["y"] + r["h"]])
+    return out
+
+
+def build_index(labels_dir: str | Path, cache_dir: str | Path, assets_root: str | Path, grids_dir: str | Path,
+                out_path: str | Path, *, frame_limit: int | None = None, verify_sha: bool = True) -> dict[str, Any]:
+    """The p7 tile index (ruling 81): per frame its kind (``pos``, ``bgx``, ``mined``), source, split
+    (:func:`p7_split`) and crop boxes per geometry.
+
+    * ``pos``: every labelled frame with a core (labels.json; the kept list is applied at training; ruling 82's exclusions
+      are not in it); boxes = the
+      DB-Net regions at each threshold that overlap the plume cells, and ``core_box`` (the core's bbox + 10 %).
+    * ``bgx``: the cache's bgx background rows (ruling 70 / 74 / 77 drops already applied by the integration;
+      ``bgx_frame_drops.json`` checked again); ``mined``: the frames of ``mined_negatives.jsonl`` still in the cache.
+      Boxes = the regions the product would assign to a vehicle (:func:`kept_regions`); ``rear`` = vehicle-rear
+      crops (:func:`rear_boxes`).  A frame with neither is left out (counted).
+    DB-Net grids missing from *grids_dir* are computed (:func:`dbnet_grids`).  *frame_limit*: at most that many
+    frames per kind (toy runs)."""
+    labels_dir, cache_dir, assets_root = Path(labels_dir), Path(cache_dir), Path(assets_root)
+    doc = json.loads((labels_dir / "labels.json").read_text())
+    rows = {}
+    for line in (cache_dir / "backgrounds.jsonl").read_text().splitlines():
+        if line.strip():
+            r = json.loads(line)
+            rows[r["key"]] = r
+    drops_path = cache_dir / "bgx_frame_drops.json"
+    drops = set(json.loads(drops_path.read_text())["frames"]) if drops_path.is_file() else set()
+    mined_keys = []
+    for line in (cache_dir / "mined_negatives.jsonl").read_text().splitlines():
+        if line.strip():
+            mined_keys.append(json.loads(line)["key"])
+    counts: Counter = Counter()
+    pos = sorted(pid for pid, it in doc["items"].items() if it["core_px"] > 0)
+    bgx = sorted(k for k, r in rows.items() if r["dataset"] == "bgx" and k not in drops)
+    counts["bgx_dropped_by_hand"] = sum(1 for k, r in rows.items() if r["dataset"] == "bgx" and k in drops)
+    mined = sorted(k for k in set(mined_keys) if k in rows and k not in drops and rows[k]["dataset"] != "bgx")
+    counts["mined_not_in_cache"] = len(set(mined_keys) - set(rows))
+    if frame_limit:  # evenly spaced over the sorted ids: many sources, both splits
+        pos, bgx, mined = (v[::max(1, len(v) // int(frame_limit))][:int(frame_limit)] for v in (pos, bgx, mined))
+    todo = [{"ref": doc["items"][p]["ref"], "path": doc["items"][p]["path"]} for p in pos]
+    todo += [{"ref": k, "path": str(assets_root / rows[k]["rel"])} for k in bgx + mined]
+    dbnet_grids(todo, grids_dir)
+    frames: list[dict[str, Any]] = []
+    for pid in pos:
+        it = doc["items"][pid]
+        path = Path(it["path"])
+        if verify_sha and it.get("sha256") and RP._sha256(path) != it["sha256"]:
+            raise ValueError(f"{it['ref']} differs from its recorded sha256")
+        shape = tuple(it["shape"])
+        grid = load_grid(grids_dir, it["ref"], shape)
+        plume = RP.cells_mask({tuple(c) for c in it["plume_cells"]}, shape)
+        boxes = {}
+        for tag, thr, _share in GEOMETRY:
+            boxes[tag] = _box_list(b for b, inside, _r in frame_regions(grid, shape, thr)
+                                   if plume[b[1]:b[3], b[0]:b[2]][inside].any())
+        m = cv2.imread(str(labels_dir / it["mask"]), cv2.IMREAD_GRAYSCALE)
+        if m is None or m.shape != shape:
+            raise OSError(f"{pid}: mask unreadable or of another size")
+        ys, xs = np.nonzero(m == MASK_SMOKE)
+        x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        px, py = int(0.1 * (x1 - x0)), int(0.1 * (y1 - y0))
+        core_box = [max(0, x0 - px), max(0, y0 - py), min(shape[1], x1 + px), min(shape[0], y1 + py)]
+        src = str(it.get("source") or it["ref"])
+        frames.append({"kind": "pos", "id": pid, "ref": it["ref"], "path": str(path), "shape": list(shape),
+                       "source": src, "split": p7_split(src), "mask": str((labels_dir / it["mask"]).resolve()),
+                       "boxes": boxes, "core_box": core_box, "coverage": it["coverage"]})
+        counts["pos"] += 1
+        counts["pos_no_region"] += int(not any(boxes.values()))
+    for kind, keys in (("bgx", bgx), ("mined", mined)):
+        for k in keys:
+            r = rows[k]
+            path = assets_root / r["rel"]
+            if verify_sha and r.get("sha256") and RP._sha256(path) != r["sha256"]:
+                raise ValueError(f"{k} differs from its recorded sha256")
+            shape = tuple(int(v) for v in r["shape"])
+            grid = load_grid(grids_dir, k, shape)
+            dets = r.get("detections") or []
+            boxes = {tag: kept_regions(grid, shape, thr, dets) for tag, thr, _share in GEOMETRY}
+            rear = rear_boxes(dets, shape)
+            if not any(boxes.values()) and not rear:
+                counts[f"{kind}_no_crop"] += 1
+                continue
+            src = negative_source(r.get("group") or k)
+            frames.append({"kind": kind, "id": k, "ref": k, "path": str(path), "shape": list(shape), "source": src,
+                           "split": p7_split(src), "boxes": boxes, "rear": rear})
+            counts[kind] += 1
+            counts[f"{kind}_rear_only"] += int(not any(boxes.values()))
+    by = Counter((f["kind"], f["split"]) for f in frames)
+    res = {"schema": P7_INDEX_SCHEMA, "label_rule": doc["rule"], "labels": str(labels_dir.resolve()),
+           "cache": str(cache_dir.resolve()), "geometry": [list(g) for g in GEOMETRY], "crop_jitter": CROP_JITTER,
+           "split": {"namespace": SPLIT_NAMESPACE, "val_fraction": VAL_FRACTION, "seed": SPLIT_SEED},
+           "frame_limit": frame_limit, "counts": dict(counts),
+           "by_kind_split": {f"{k}:{s}": n for (k, s), n in sorted(by.items())},
+           "sources": {f"{k}:{s}": len({f['source'] for f in frames if f['kind'] == k and f['split'] == s})
+                       for k, s in sorted(by)},
+           "frames": frames}
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def _jitter(rng: np.random.Generator, box: Sequence[int], shape: Sequence[int], amount: float) -> tuple[int, ...]:
+    x0, y0, x1, y1 = (float(v) for v in box)
+    bw, bh = x1 - x0, y1 - y0
+    j = rng.uniform(-amount, amount, 4) if amount > 0 else np.zeros(4)
+    h, w = int(shape[0]), int(shape[1])
+    nx0 = int(round(min(max(0.0, x0 + j[0] * bw), w - MIN_CROP_PX)))
+    ny0 = int(round(min(max(0.0, y0 + j[1] * bh), h - MIN_CROP_PX)))
+    nx1 = int(round(min(max(nx0 + MIN_CROP_PX, x1 + j[2] * bw), w)))
+    ny1 = int(round(min(max(ny0 + MIN_CROP_PX, y1 + j[3] * bh), h)))
+    return nx0, ny0, nx1, ny1
+
+
+def to_tile(crop: np.ndarray, size: int = P7_TILE) -> np.ndarray:
+    """A crop as the confirmer sees it: ``SmokeSegmenter._to_tensor``'s resize (area when shrinking, else linear)."""
+    h, w = crop.shape[:2]
+    interp = cv2.INTER_AREA if (h > size or w > size) else cv2.INTER_LINEAR
+    return cv2.resize(crop, (size, size), interpolation=interp)
+
+
+class RealFrameTiles:
+    """p7 training tiles (ruling 81) from a :func:`build_index` index: each tile is a crop of a real frame as c_ver
+    cuts it (a DB-Net region's bbox + 10 %, from the ``enhance()``d frame, resized to 256 as the segmenter does),
+    with crop jitter and a horizontal flip.
+
+    *shares* (``{"pos", "bgx", "mined"}``, renormalised) split *length* tiles between the kinds; a negative tile's
+    frame is drawn uniformly from its kind's frames of *split*, a positive's (only the frames in *kept*) by SOURCE
+    first, then by frame inside the source (ruling 82: some sources hold 25-32 near-duplicate frames); its geometry
+    from
+    ``GEOMETRY`` (0.7 regions 75 %, 0.4 regions 25 %).  A positive frame with no region at the drawn threshold uses
+    the other threshold's, then its core box; a negative frame with none uses a vehicle-rear crop.  The draws of an
+    epoch are a function of ``(seed, epoch)`` (``resample=False``: always epoch 0), made in the main process
+    (:meth:`set_epoch`), so the tiles do not depend on the DataLoader's workers.  Labels: a positive's mask
+    (255 / ``MASK_IGNORE`` / 0) cut and resized (nearest) with the crop; a negative's is all 0.
+    """
+
+    ignore_value = MASK_IGNORE
+
+    def __init__(self, index_path: str | Path, split: str, shares: Mapping[str, float], length: int, seed: int,
+                 kept: Iterable[str] | None = None, resample: bool = True, jitter: float = CROP_JITTER,
+                 enhance: bool = True) -> None:
+        self.index_path = Path(index_path)
+        idx = json.loads(self.index_path.read_text())
+        if idx.get("schema") != P7_INDEX_SCHEMA:
+            raise ValueError(f"{index_path}: not a p7 index ({idx.get('schema')})")
+        self.split, self.seed, self.resample, self.jitter = split, int(seed), bool(resample), float(jitter)
+        self.do_enhance = bool(enhance)
+        self.augment = False
+        self.kept = None if kept is None else set(kept)
+        self.frames: dict[str, list[dict[str, Any]]] = {k: [] for k in KINDS}
+        for f in idx["frames"]:
+            if f["split"] != split or (f["kind"] == "pos" and self.kept is not None and f["id"] not in self.kept):
+                continue
+            self.frames[f["kind"]].append(f)
+        sh = {k: float(v) for k, v in shares.items() if k in KINDS and v > 0}
+        total = sum(sh.values())
+        if not sh or total <= 0:
+            raise ValueError(f"no tile kind in {dict(shares)}")
+        for k in sh:
+            if not self.frames[k]:
+                raise ValueError(f"{index_path}: no {k} frames in the {split} split")
+        self.pos_by_source: dict[str, list[int]] = {}
+        for i, f in enumerate(self.frames["pos"]):
+            self.pos_by_source.setdefault(str(f["source"]), []).append(i)
+        self.pos_sources = sorted(self.pos_by_source)
+        self.length = int(length)
+        alloc = {k: int(math.floor(self.length * v / total)) for k, v in sh.items()}
+        first = next(iter(sh))
+        alloc[first] += self.length - sum(alloc.values())
+        self.alloc = alloc
+        self.shares = {k: v / total for k, v in sh.items()}
+        self.epoch = 0
+        self._plan = self.plan(0)
+
+    # -- the draws -------------------------------------------------------- #
+
+    def plan(self, epoch: int) -> list[tuple]:
+        rng = np.random.default_rng([self.seed, 0x7E7, int(epoch) if self.resample else 0])
+        tags = [g[0] for g in GEOMETRY]
+        cum = np.cumsum([g[2] for g in GEOMETRY])
+        out = []
+        for kind in KINDS:
+            for _ in range(self.alloc.get(kind, 0)):
+                if kind == "pos":   # ruling 82: the source first, then a frame of it
+                    cands = self.pos_by_source[self.pos_sources[int(rng.integers(len(self.pos_sources)))]]
+                    fi = cands[int(rng.integers(len(cands)))]
+                else:
+                    fi = int(rng.integers(len(self.frames[kind])))
+                f = self.frames[kind][fi]
+                t = tags[int(np.searchsorted(cum / cum[-1], rng.random(), side="right"))]
+                boxes, geom = f["boxes"].get(t) or [], t
+                if not boxes:
+                    other = [g for g in tags if g != t and f["boxes"].get(g)]
+                    if other:
+                        boxes, geom = f["boxes"][other[0]], f"{other[0]}_for_{t}"
+                    elif kind == "pos":
+                        boxes, geom = [f["core_box"]], "core_box"
+                    else:
+                        boxes, geom = f["rear"], "rear"
+                box = boxes[int(rng.integers(len(boxes)))]
+                crop = _jitter(rng, box, f["shape"], self.jitter)
+                out.append((kind, fi, crop, bool(rng.random() < 0.5), geom))
+        order = rng.permutation(len(out))
+        return [out[i] for i in order]
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self._plan = self.plan(self.epoch)
+
+    def geometry_counts(self) -> dict[str, dict[str, int]]:
+        """``{kind: {geometry tag: tiles}}`` of the current epoch's draws (ruling 81: recorded in the checkpoint)."""
+        out: dict[str, Counter] = {}
+        for kind, _fi, _crop, _flip, geom in self._plan:
+            out.setdefault(kind, Counter())[geom] += 1
+        return {k: dict(sorted(v.items())) for k, v in out.items()}
+
+    def source_counts(self) -> dict[str, int]:
+        """Positive tiles per source in the current epoch's draws (ruling 82: recorded in the run's manifest)."""
+        c = Counter(str(self.frames["pos"][fi]["source"]) for kind, fi, *_r in self._plan if kind == "pos")
+        return dict(sorted(c.items()))
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _read(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        kind, fi, (x0, y0, x1, y1), flip, _geom = self._plan[int(index)]
+        f = self.frames[kind][fi]
+        img = cv2.imread(f["path"], cv2.IMREAD_COLOR)
+        if img is None or list(img.shape[:2]) != list(f["shape"]):
+            raise OSError(f"{f['id']}: unreadable or not {f['shape']}")
+        if self.do_enhance:
+            from ..preprocess import enhance  # noqa: PLC0415
+
+            img = enhance(img)
+        tile = to_tile(img[y0:y1, x0:x1])
+        if kind == "pos":
+            m = cv2.imread(f["mask"], cv2.IMREAD_GRAYSCALE)
+            if m is None or list(m.shape) != list(f["shape"]):
+                raise OSError(f"{f['id']}: mask unreadable or not {f['shape']}")
+            mask = cv2.resize(m[y0:y1, x0:x1], (P7_TILE, P7_TILE), interpolation=cv2.INTER_NEAREST)
+        else:
+            mask = np.zeros((P7_TILE, P7_TILE), np.uint8)
+        if flip:
+            tile, mask = np.ascontiguousarray(tile[:, ::-1]), np.ascontiguousarray(mask[:, ::-1])
+        return tile, mask
+
+    def __getitem__(self, index: int):
+        """``(x, y)`` tensors exactly as every training dataset makes them (``SmokeSegDataset.__getitem__``:
+        ImageNet standardisation, the ignore band as ``IGNORE_INDEX``)."""
+        from .train_unet import SmokeSegDataset  # noqa: PLC0415
+
+        return SmokeSegDataset.__getitem__(self, index)
+
+    def manifest(self) -> dict[str, Any]:
+        idx = json.loads(self.index_path.read_text())
+        return {"index": str(self.index_path), "index_sha256": RP._sha256(self.index_path),
+                "label_rule": idx.get("label_rule"), "split": self.split, "split_rule": idx.get("split"),
+                "kept": None if self.kept is None else len(self.kept),
+                "frames": {k: len(v) for k, v in self.frames.items()},
+                "sources": {k: len({f["source"] for f in v}) for k, v in self.frames.items()},
+                "tiles": self.length, "alloc": self.alloc, "shares": self.shares, "resample": self.resample,
+                "geometry": {"planned": [list(g) for g in GEOMETRY], "crop_jitter": self.jitter,
+                             "epoch": self.epoch, "drawn": self.geometry_counts()},
+                "pos_sampling": "source first (uniform over the sources), then frame (uniform inside the source)",
+                "pos_source_frames": {s: len(v) for s, v in sorted(self.pos_by_source.items())},
+                "pos_source_tiles": self.source_counts(),
+                "pos_source_shares": {s: round(n / max(1, self.alloc.get("pos", 0)), 4)
+                                      for s, n in self.source_counts().items()},
+                "enhance": self.do_enhance, "tile": P7_TILE}
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("grids", help="DB-Net Coarse2fine grids for every frame of a pool or plume-box key")
+    g.add_argument("--frames", required=True, help="a pool file (frames) or a plume-box key (items)")
+    g.add_argument("--out", required=True)
+    g.add_argument("--device", default=None)
+    lb = sub.add_parser("labels", help=f"pseudo-labels (rule {LABEL_RULE}) for a plume-box key's ok regions")
+    lb.add_argument("--key", required=True)
+    lb.add_argument("--answers", nargs="+", required=True)
+    lb.add_argument("--grids", required=True)
+    lb.add_argument("--out", required=True)
+    q = sub.add_parser("qa", help="label-QA sheets and key")
+    q.add_argument("--labels", required=True, help="the labels directory (labels.json, masks/)")
+    q.add_argument("--sheets", required=True)
+    q.add_argument("--key", required=True)
+    q.add_argument("--pids-from-key", default=None, help="only the frames of this plume-box key")
+    q.add_argument("--first", type=int, default=0)
+    q.add_argument("--answer-dir", default="r7")
+    q.add_argument("--stem", default="labelqa", help="answer file stem (_grader/<answer-dir>/<stem>_<grader>.json)")
+    q.add_argument("--name", default="label QA r7", help="the batch's name on its README")
+    k = sub.add_parser("kept", help="the QA-kept positives (prereg p7); exit 3 when QA is incomplete or too few kept")
+    k.add_argument("--labels", required=True)
+    k.add_argument("--key", required=True, help="the label-QA key")
+    k.add_argument("--answers", nargs="*", default=[])
+    k.add_argument("--out", required=True)
+    k.add_argument("--toy-all", action="store_true", help="toy runs only: every labelled frame, no answers")
+    ix = sub.add_parser("index", help="the p7 tile index (ruling 81)")
+    ix.add_argument("--labels", required=True)
+    ix.add_argument("--cache", required=True, help="composite_cache_r4 (backgrounds, bgx rows, mined negatives)")
+    ix.add_argument("--assets", required=True, help="the root the cache's rel paths are under")
+    ix.add_argument("--grids", required=True)
+    ix.add_argument("--out", required=True)
+    ix.add_argument("--frame-limit", type=int, default=None, help="toy runs: at most N frames per kind")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if args.cmd == "grids":
+        d = json.loads(Path(args.frames).read_text())
+        frames = d["frames"] if "frames" in d else list(d["items"].values())
+        res = dbnet_grids(frames, args.out, device=args.device)
+    elif args.cmd == "labels":
+        res = build_labels(args.key, args.answers, args.grids, args.out)
+    elif args.cmd == "kept":
+        try:
+            res = kept_list(args.labels, args.key, args.answers, args.out, toy_all=args.toy_all)
+        except KeptListError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 3
+    elif args.cmd == "index":
+        res = build_index(args.labels, args.cache, args.assets, args.grids, args.out, frame_limit=args.frame_limit)
+    else:
+        pids = None
+        if args.pids_from_key:
+            want = set(json.loads(Path(args.pids_from_key).read_text())["items"])
+            pids = sorted(p for p in json.loads((Path(args.labels) / "labels.json").read_text())["items"]
+                          if p in want)
+        res = make_label_qa(args.labels, args.sheets, args.key, pids=pids, first=args.first,
+                            answer_dir=args.answer_dir, stem=args.stem, name=args.name)
+        res["zero_core"] = len(res["zero_core"])
+    print(json.dumps(res, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

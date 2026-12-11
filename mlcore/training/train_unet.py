@@ -29,6 +29,18 @@ render with ``masks_S/`` and ``masks_R/``) is trained on one arm,
 trains each epoch on N tiles drawn without replacement from the train render
 (a fresh draw per epoch, seeded by ``--seed`` and the epoch).
 
+``--dataset real_frames`` (p7, ruling 80 / 81) trains on REAL vehicle-exhaust
+frames: :class:`mlcore.training.real_frames.RealFrameTiles` cuts each tile as
+c_ver cuts its confirmer crops (a DB-Net region's bbox + 10 % from the
+``enhance()``d frame, resized to 256) from a ``real_frames index`` (``--real-index``),
+the positives restricted to the QA-kept frames (``--real-kept``, from
+``real_frames kept``).  ``--real-mix p7A|p7B`` is the pre-registered mix (p7B's v2
+share is drawn from smoke_synth at ``--data``, as ``--synth-mix``); the
+validation tiles (same mix, the val sources) are generated once and frozen.  The
+same checkpoint protections as ``composite`` apply, and each epoch's geometry
+draws and positive tiles per source (positives are drawn by source first, then
+by frame: ruling 82) are recorded in the history.
+
 Ignore band (composite round 4): a composite mask may mark pixels the smoke
 touched too faintly to call either way with :data:`MASK_IGNORE`.  A dataset
 that declares ``ignore_value`` turns them into :data:`IGNORE_INDEX` in the
@@ -463,6 +475,34 @@ class MixedStream(Dataset):
         return self.secondary[int(self.secondary_order()[slot])]
 
 
+class _Picked(SmokeSegDataset):
+    """The pairs *indices* of *dataset* (read only, no augmentation): a fixed subset to freeze."""
+
+    def __init__(self, dataset: SmokeSegDataset, indices: Sequence[int]) -> None:
+        # Deliberately not calling SmokeSegDataset.__init__: a view of another dataset.
+        self.dataset = dataset
+        self.indices = [int(i) for i in indices]
+        self.ignore_value = getattr(dataset, "ignore_value", None)
+        self.augment = False
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def _read(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        return self.dataset._read(self.indices[int(index)])
+
+
+def _concat_frozen(a: FrozenTiles, b: FrozenTiles) -> FrozenTiles:
+    """One frozen set of *a*'s tiles then *b*'s (the ignore band kept; a set without one contributes none)."""
+    if a.size != b.size:
+        raise ValueError(f"tile sizes differ: {a.size} vs {b.size}")
+
+    def band(t: FrozenTiles) -> np.ndarray:
+        return t.ignore_packed if t.ignore_packed is not None else np.zeros_like(t.masks_packed)
+    return FrozenTiles(np.concatenate([a.images, b.images]), np.concatenate([a.masks_packed, b.masks_packed]),
+                       a.size, ignore_packed=np.concatenate([band(a), band(b)]))
+
+
 def _sha256(path: Path) -> str:
     import hashlib  # noqa: PLC0415
 
@@ -765,9 +805,10 @@ def train(
     Returns:
         A summary dict with the best metrics, the history and timings.
     """
-    if data_source not in {"synth", "composite", "composite_shards"}:
-        raise ValueError(f"data_source must be 'synth', 'composite' or 'composite_shards', got {data_source!r}")
-    composite_like = data_source in {"composite", "composite_shards"}
+    if data_source not in {"synth", "composite", "composite_shards", "real_frames"}:
+        raise ValueError(f"data_source must be 'synth', 'composite', 'composite_shards' or 'real_frames', "
+                         f"got {data_source!r}")
+    composite_like = data_source in {"composite", "composite_shards", "real_frames"}
     if select not in {"dice", "val_loss"}:
         raise ValueError(f"select must be 'dice' or 'val_loss', got {select!r}")
     if not 0.0 <= float(synth_mix) < 1.0:
@@ -834,6 +875,51 @@ def train(
             n_synth = int(round(len(train_ds) * float(synth_mix) / (1.0 - float(synth_mix))))
             synth_ds = SmokeSegDataset(dataset_root, "train", augment=True, cache=False, seed=seed)
             train_ds = MixedStream(train_ds, synth_ds, max(1, n_synth), seed)
+    elif data_source == "real_frames":
+        # p7 (rulings 80 / 81): real exhaust frames, tiles cut as c_ver cuts them; the prereg's mix.
+        from .real_frames import P7_MIXES, P7_TILE, RealFrameTiles  # noqa: PLC0415
+
+        opts = dict(composite or {})
+        mix_name = str(opts["mix"])
+        if mix_name not in P7_MIXES:
+            raise ValueError(f"unknown p7 mix {mix_name!r} (one of {sorted(P7_MIXES)})")
+        mix = P7_MIXES[mix_name]
+        v2 = float(mix.get("v2", 0.0))
+        if synth_mix and abs(float(synth_mix) - v2) > 1e-9:
+            raise ValueError(f"--synth-mix {synth_mix} contradicts mix {mix_name}'s v2 share {v2}")
+        synth_mix = v2
+        kept_doc = json.loads(Path(opts["kept"]).read_text())
+        if kept_doc.get("toy") and not limit:
+            raise ValueError(f"{opts['kept']} is a toy kept list (every labelled frame): toy runs need --limit")
+        n_train, n_val = int(opts.get("train") or 4000), int(opts.get("val") or 1000)
+        if limit:
+            n_train, n_val = min(n_train, int(limit)), min(n_val, max(4, int(limit) // 4))
+        n_synth, n_val_synth = int(round(n_train * v2)), int(round(n_val * v2))
+        shares = {k: v for k, v in mix.items() if k != "v2"}
+        real_train = RealFrameTiles(opts["index"], "train", shares, n_train - n_synth, seed, kept=kept_doc["kept"])
+        real_val = RealFrameTiles(opts["index"], "val", shares, n_val - n_val_synth, seed + 1, kept=kept_doc["kept"],
+                                  resample=False)
+        worker_init = _loader_worker_init if num_workers else None
+        composite_train_manifest = {**real_train.manifest(), "mix": mix_name, "mix_shares": dict(mix),
+                                    "kept_file": {"path": str(opts["kept"]), "sha256": _sha256(Path(opts["kept"])),
+                                                  "n_kept": kept_doc.get("n_kept"), "toy": bool(kept_doc.get("toy"))}}
+        train_ds = real_train
+        if n_synth:
+            train_ds = MixedStream(real_train, SmokeSegDataset(dataset_root, "train", augment=True, cache=False,
+                                                               seed=seed), n_synth, seed)
+        t_val = time.time()
+        val_ds = freeze_tiles(real_val, P7_TILE, num_workers,
+                              multiprocessing_context=COMPOSITE_MP_CONTEXT if num_workers else None)
+        if n_val_synth:
+            v2_val = SmokeSegDataset(dataset_root, "val", augment=False, cache=False, seed=seed + 1)
+            pick = np.sort(np.random.default_rng([seed, 0x7A1]).permutation(len(v2_val))[:n_val_synth])
+            val_ds = _concat_frozen(val_ds, freeze_tiles(_Picked(v2_val, pick), P7_TILE, 0))
+        val_seconds = time.time() - t_val
+        val_digest = val_ds.digest()
+        real_val_manifest = {**real_val.manifest(), "frozen_sha256": val_digest, "v2_tiles": n_val_synth,
+                             "real_tiles": len(real_val)}
+        logger.info("Froze %d p7 val tiles (%d v2) in %.1fs (sha256 %s).", len(val_ds), n_val_synth, val_seconds,
+                    val_digest[:16])
     else:
         train_ds = SmokeSegDataset(dataset_root, "train", augment=True, limit=limit, seed=seed)
         val_ds = SmokeSegDataset(dataset_root, "val", augment=False, limit=(limit // 4 if limit else None),
@@ -844,6 +930,11 @@ def train(
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
                                   drop_last=len(train_ds) > batch_size, worker_init_fn=worker_init,
                                   multiprocessing_context=mp_context)
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)   # in RAM
+    elif data_source == "real_frames":
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
+                                  drop_last=len(train_ds) > batch_size, worker_init_fn=worker_init,
+                                  multiprocessing_context=COMPOSITE_MP_CONTEXT if num_workers else None)
         val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)   # in RAM
     else:
         train_loader = DataLoader(
@@ -869,7 +960,7 @@ def train(
     if composite_like:
         manifest = {"train": composite_train_manifest,
                     "val": ({**val_gen.manifest(), "frozen_sha256": val_digest} if data_source == "composite"
-                            else val_shard_manifest),
+                            else real_val_manifest if data_source == "real_frames" else val_shard_manifest),
                     "data_source": data_source,
                     "init": init_record or {"path": None, "note": "random initialisation"},
                     "select": select,
@@ -905,6 +996,7 @@ def train(
     for epoch in range(1, int(epochs) + 1):
         if hasattr(train_ds, "set_epoch"):
             train_ds.set_epoch(epoch)
+        geometry = real_train.geometry_counts() if data_source == "real_frames" else None
         model.train()
         epoch_started = time.time()
         running, batches = 0.0, 0
@@ -934,6 +1026,9 @@ def train(
         }
         if composite_like:
             record["train_seconds"] = round(train_seconds, 2)
+        if geometry is not None:
+            record["geometry"] = geometry           # ruling 81: the epoch's crop geometries, per tile kind
+            record["pos_source_tiles"] = real_train.source_counts()   # ruling 82: source-first sampling
         history.append(record)
         logger.info(
             "epoch %02d/%d  train %.4f  val %.4f  dice %.4f  iou %.4f  acc %.4f  P %.4f  R %.4f  (%.1fs)",
@@ -1035,10 +1130,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", type=str, default=None,
                         help=f"checkpoint path (default {DEFAULT_SEGMENTER_WEIGHTS.name}; "
                              f"{COMPOSITE_CANDIDATE.name} with --dataset composite)")
-    parser.add_argument("--dataset", choices=("synth", "composite", "composite_shards"), default="synth",
+    parser.add_argument("--dataset", choices=("synth", "composite", "composite_shards", "real_frames"),
+                        default="synth",
                         help="synth: the on-disk smoke_synth set at --data (default); "
                              "composite: smoke_synth v3 generated on the fly from --composite-cache; "
-                             "composite_shards: pre-rendered composite tiles under --shards (train/ and val/)")
+                             "composite_shards: pre-rendered composite tiles under --shards (train/ and val/); "
+                             "real_frames: p7 real exhaust frames (--real-index, --real-kept, --real-mix)")
     parser.add_argument("--shards", type=str, default=None,
                         help="composite_shards: directory holding the composite_render outputs train/ and val/")
     parser.add_argument("--mask-arm", choices=("S", "R"), default=None,
@@ -1053,6 +1150,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="composite runs: start from this SmokeUNet checkpoint (read only) instead of random init")
     parser.add_argument("--select", choices=("dice", "val_loss"), default="dice",
                         help="keep the epoch with the best val Dice (default) or the lowest val loss")
+    parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
+    parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
+    parser.add_argument("--real-mix", choices=("p7A", "p7B"), default=None, help="real_frames: the prereg's mix")
+    parser.add_argument("--real-train", type=int, default=4000, help="real_frames: tiles per epoch (v2 included)")
+    parser.add_argument("--real-val", type=int, default=1000, help="real_frames: frozen val tiles (v2 included)")
     parser.add_argument("--synth-mix", type=float, default=0.0,
                         help="composite runs: share of each epoch drawn from the v2 smoke_synth train split at --data")
     return parser
@@ -1070,6 +1172,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         composite = {"shards": args.shards, "arm": args.mask_arm, "train_per_epoch": args.shard_train_per_epoch}
     elif args.mask_arm or args.shard_train_per_epoch:
         raise SystemExit("--mask-arm / --shard-train-per-epoch are composite_shards options")
+    if args.dataset == "real_frames":
+        if not (args.real_index and args.real_kept and args.real_mix):
+            raise SystemExit("--dataset real_frames needs --real-index, --real-kept and --real-mix")
+        composite = {"index": args.real_index, "kept": args.real_kept, "mix": args.real_mix,
+                     "train": args.real_train, "val": args.real_val}
+    elif args.real_index or args.real_kept or args.real_mix:
+        raise SystemExit("--real-index / --real-kept / --real-mix are real_frames options")
     if args.dataset == "composite":
         from .composite_dataset import DEFAULT_CACHE_DIR  # noqa: PLC0415
 
@@ -1077,7 +1186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                      "val": args.composite_val}
         if args.cver_share is not None:
             composite["cver_share"] = args.cver_share
-    out = args.out or str(COMPOSITE_CANDIDATE if args.dataset in {"composite", "composite_shards"}
+    out = args.out or str(COMPOSITE_CANDIDATE if args.dataset in {"composite", "composite_shards", "real_frames"}
                           else DEFAULT_SEGMENTER_WEIGHTS)
     summary = train(
         dataset_root=Path(args.data),
@@ -1103,7 +1212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"\nNFR >= 0.80  -> dice={best.get('dice', 0.0):.4f} "
           f"pixel_accuracy={best.get('pixel_accuracy', 0.0):.4f}  "
           f"{'PASS' if target_met else 'BELOW TARGET'}")
-    if args.dataset in {"composite", "composite_shards"}:
+    if args.dataset in {"composite", "composite_shards", "real_frames"}:
         # The NFR gate belongs to the shipped synth model; a composite candidate
         # is judged by the pre-registered evaluation, so a finished run is success.
         return 0 if summary["best_epoch"] else 1

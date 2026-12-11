@@ -166,10 +166,12 @@ ELEMENT_CAP_PER_SOURCE = 3
 STACK_HINT = re.compile(r"\bstacks?\b|rolling coal|above the cab|roof[- ]level|smoke ?stack", re.I)
 
 
-def grade_eligible(g: Mapping[str, Any], min_conf: int = 2) -> bool:
-    """Ruling 76: an ``exhaust`` grade, ``real_photo`` not false, ``cutout`` ``good``, ``conf`` >= *min_conf*."""
+def grade_eligible(g: Mapping[str, Any], min_conf: int = 2, cutout: Sequence[str] | None = ("good",)) -> bool:
+    """Ruling 76: an ``exhaust`` grade, ``real_photo`` not false, ``cutout`` in *cutout* (``good``; None: any grade,
+    ruling 80 -- real frames need no cut-out), ``conf`` >= *min_conf*."""
     return (str(g.get("verdict", "")).lower() == "exhaust" and g.get("real_photo") is not False
-            and str(g.get("cutout", "")).lower() == "good" and int(g.get("conf") or 0) >= min_conf)
+            and (cutout is None or str(g.get("cutout", "")).lower() in cutout)
+            and int(g.get("conf") or 0) >= min_conf)
 
 
 def _load_items(path: Path) -> dict[str, Any]:
@@ -198,7 +200,8 @@ def pool_candidates(spec: Mapping[str, Any], base: str | Path) -> tuple[list[dic
     or ``ids`` (screen ids taken as eligible -- the note rule still applies when graded); ``require`` (more grade
     fields and their allowed values, e.g. ruling 78's ``{"emitter": ["tailpipe"], "vapour": [false]}``); ``root``
     (where ``rel_field`` is relative to); ``rel_field`` (default ``file``, else ``rel``) or ``frame_template`` (e.g.
-    ``"{sid}.jpg"``); optional ``manifest`` (jsonl, joined on the map's ``id`` by ``manifest_key``); ``source_fields``
+    ``"{sid}.jpg"``); ``cutout`` (the allowed cut-out grades, default ``["good"]``; ``"any"``: every grade, ruling
+    80); optional ``manifest`` (jsonl, joined on the map's ``id`` by ``manifest_key``); ``source_fields``
     (the first set one is the source, :func:`source_key`); optional ``source_window`` (a field that refines the
     source, e.g. a recording's 300 s window, ruling 74); ``time_field`` (the frame's time in its video, s);
     ``element_cap`` / ``box_cap`` (per source; a source in several screens takes the largest).  Paths are relative to
@@ -219,6 +222,8 @@ def pool_candidates(spec: Mapping[str, Any], base: str | Path) -> tuple[list[dic
                 manifest[str(r[mk])] = r
     listed = set(spec.get("ids") or [])
     require = {k: list(v) for k, v in (spec.get("require") or {}).items()}
+    cut = spec.get("cutout", ["good"])
+    cut = None if cut == "any" else tuple(str(c).lower() for c in cut)
     root = _resolve(base, spec.get("root", "."))
     first = next(iter(key.values()), {})
     rel_field = spec.get("rel_field") or ("file" if "file" in first else ("rel" if "rel" in first else None))
@@ -235,7 +240,7 @@ def pool_candidates(spec: Mapping[str, Any], base: str | Path) -> tuple[list[dic
         elif spec.get("ids") is not None and not spec.get("grades"):
             continue
         else:
-            ok = bool(gs) and all(grade_eligible(g, int(spec.get("min_conf", 2)))
+            ok = bool(gs) and all(grade_eligible(g, int(spec.get("min_conf", 2)), cut)
                                   and all(g.get(f) in allowed for f, allowed in require.items()) for g in gs)
         if not ok:
             why["not_eligible"] += 1
@@ -356,8 +361,8 @@ For every id answer:
   conf           1 (guess), 2 (fairly sure) or 3 (certain);
   note           optional, short (e.g. "two plumes, boxed the left one", "plume continues off the frame").
 
-Answer file(s): _grader/r5/{stem}_<grader>.json, e.g.
-  {{"grader": "A", "items": {{"p_0000": {{"status": "ok", "plume_cells": ["F5:H7"], "exhaust_cell": "F7",
+Answer file(s): _grader/{answer_dir}/{stem}_<grader>.json, e.g.
+  {{"grader": "A", "items": {{"p_{first}": {{"status": "ok", "plume_cells": ["F5:H7"], "exhaust_cell": "F7",
                               "vehicle_cells": ["C4:F7"], "emitter": "tailpipe", "behind": "plain", "conf": 3,
                               "note": ""}}, ...}}}}
 Every id once.  If a frame shows several plumes, box the clearest one from a single vehicle and say so in the note.
@@ -414,11 +419,13 @@ def _sha256(path: Path) -> str:
 
 def make_plumebox_sheets(sources: Sequence[Mapping[str, Any]], data_root: str | Path | None, sheets_dir: str | Path,
                          key_path: str | Path, *, name: str = "plumebox", seed: int = 5,
-                         stem: str = "plumebox", by_source: bool = False) -> dict[str, Any]:
+                         stem: str = "plumebox", by_source: bool = False, first: int = 0,
+                         answer_dir: str = "r5", what: str = "round 5, ruling 73") -> dict[str, Any]:
     """Sheets + key for *sources* (pool frames, :func:`select_pool`: ``{"ref", "path" or "rel", "sha256", ...}``,
     ``rel`` under *data_root*; checked against their sha256).  Ids ``p_NNNN`` in a seeded order; with *by_source*
     (ruling 79) the sources in a seeded order and each source's frames together (by time), and the ids split in two
-    halves at the source boundary nearest the middle (one grader each)."""
+    halves at the source boundary nearest the middle (one grader each).  Ids start at ``p_<first>`` (ruling 80: a
+    second batch continues the first's numbering); the README names ``_grader/<answer_dir>/``."""
     root, sheets_dir, key_path = Path(data_root or "."), Path(sheets_dir), Path(key_path)
     sheets_dir.mkdir(parents=True, exist_ok=True)
     for f in sheets_dir.glob("p_*.jpg"):
@@ -441,21 +448,21 @@ def make_plumebox_sheets(sources: Sequence[Mapping[str, Any]], data_root: str | 
         img = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if img is None:
             raise OSError(f"{src['ref']} unreadable")
-        pid = f"p_{n:04d}"
+        pid = f"p_{first + n:04d}"
         sheet, place = plumebox_sheet(img, pid)
         cv2.imwrite(str(sheets_dir / f"{pid}.jpg"), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         items[pid] = {**src, "shape": [int(img.shape[0]), int(img.shape[1])], "grid": [GRID_COLS, GRID_ROWS],
                       "sheet": f"{pid}.jpg", "placement": place}
     halves = split_halves(items) if by_source else None
     readme = README_PLUMEBOX.format(
-        name=name, n=len(items), first="0000", last=f"{len(items) - 1:04d}", cols=GRID_COLS, rows=GRID_ROWS,
-        lastcol=COL_NAMES[GRID_COLS - 1], stem=stem)
+        name=name, n=len(items), first=f"{first:04d}", last=f"{first + len(items) - 1:04d}", cols=GRID_COLS,
+        rows=GRID_ROWS, lastcol=COL_NAMES[GRID_COLS - 1], stem=stem, answer_dir=answer_dir)
     if halves:
         readme += "\nTwo graders, one half each:\n" + "".join(
             f"  half {h['half']}: {h['first']} to {h['last']} ({h['n']} sheets)\n" for h in halves)
     (sheets_dir / "README.txt").write_text(readme)
-    key = {"schema": PLUMEBOX_SCHEMA, "what": f"{name} (round 5, ruling 73): id -> source frame.  Builder key; never "
-                                              "shown to the grader.", "seed": seed, "n": len(items),
+    key = {"schema": PLUMEBOX_SCHEMA, "what": f"{name} ({what}): id -> source frame.  Builder key; never "
+                                              "shown to the grader.", "seed": seed, "n": len(items), "first": first,
            "by_source": bool(by_source), "halves": halves, "items": items}
     key_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.write_text(json.dumps(key, indent=1))
@@ -479,7 +486,7 @@ def split_halves(items: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]
 
 def load_plumebox_answers(paths: Sequence[str | Path], ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
     """``{id: [answer]}``: ``status`` (ok / skip), ``plume`` / ``vehicle`` (cell sets), ``exhaust`` (cell or None),
-    ``conf``, ``grader``.  An unknown id or an unparsable cell raises."""
+    ``conf``, ``grader``, ``note``.  An unknown id or an unparsable cell raises."""
     known = set(ids)
     out: dict[str, list[dict[str, Any]]] = {}
     for p in paths:
@@ -494,7 +501,7 @@ def load_plumebox_answers(paths: Sequence[str | Path], ids: Iterable[str]) -> di
                                             "behind": bh if bh in BEHIND else None,
                 "status": str(a.get("status", "skip")).strip().lower(), "plume": parse_cells(a.get("plume_cells")),
                 "vehicle": parse_cells(a.get("vehicle_cells")), "exhaust": parse_cell(ex) if ex else None,
-                "conf": int(a.get("conf") or 0), "grader": d.get("grader")})
+                "conf": int(a.get("conf") or 0), "grader": d.get("grader"), "note": str(a.get("note") or "")})
     return out
 
 
