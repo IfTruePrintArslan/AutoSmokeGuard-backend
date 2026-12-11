@@ -225,8 +225,27 @@ def test_the_kept_list_needs_every_labelled_frame_answered_twice_and_half_kept(t
         RF.load_qa([a, a], key)
     toy = RF.kept_list(tmp_path / "lab", tmp_path / "qakey.json", [], tmp_path / "toy.json", toy_all=True)
     assert toy["toy"] and toy["n_kept"] == 6
+    assert kept["kept_sources"] == {"v0": 1, "v2": 1, "v7": 1, "v8": 1} and kept["excluded_dropped"] == []
     assert RF.main(["kept", "--labels", str(tmp_path / "lab"), "--key", str(tmp_path / "qakey.json"),
                     "--answers", str(a), "--out", str(tmp_path / "k3.json")]) == 3
+
+
+def test_an_exclusion_after_the_qa_sheets_drops_the_frame_from_the_kept_list_and_the_index(tmp_path, monkeypatch):
+    """Ruling 82c: a frame excluded after its labels and QA sheets exist is neither required nor kept nor indexed;
+    its answers stay valid input."""
+    key = _labelled(tmp_path)
+    cache, assets = _negatives(tmp_path)
+    a = _answers(tmp_path, key, ["OK"] * len(key), "A")
+    b = _answers(tmp_path, key, ["OK"] * (len(key) - 1) + [None], "B")      # p_0005 unanswered by B
+    with pytest.raises(RF.KeptListError, match="lack two"):
+        RF.kept_list(tmp_path / "lab", tmp_path / "qakey.json", [a, b], tmp_path / "kept.json")
+    monkeypatch.setitem(RF.EXCLUDED_PIDS, "p_0005", "burnout (test)")
+    res = RF.kept_list(tmp_path / "lab", tmp_path / "qakey.json", [a, b], tmp_path / "kept.json")
+    kept = json.loads((tmp_path / "kept.json").read_text())
+    assert res["n_labelled"] == 5 and kept["excluded_dropped"] == ["p_0005"] and "p_0005" not in kept["kept"]
+    RF.build_index(tmp_path / "lab", cache, assets, tmp_path / "grids", tmp_path / "index.json")
+    idx = json.loads((tmp_path / "index.json").read_text())
+    assert "p_0005" not in {f["id"] for f in idx["frames"]} and sum(f["kind"] == "pos" for f in idx["frames"]) == 5
 
 
 def _negatives(tmp_path):
@@ -377,7 +396,9 @@ def test_excluded_frames_never_become_positives(tmp_path, monkeypatch):
     """Ruling 82/82b: listed ids, and frames a plume-box grader noted as burnout / tyre smoke / steam, are left out
     -- also when they were labelled before (their mask goes); a tyre merely in view is not a reason."""
     assert {"p_0614", "p_0397", "p_0398", "p_0400", "p_0406"} <= set(RF.EXCLUDED_PIDS)
-    assert {f"p_{i:04d}" for i in range(420, 446)} <= set(RF.EXCLUDED_PIDS) and len(RF.EXCLUDED_PIDS) == 31
+    assert {f"p_{i:04d}" for i in range(420, 446)} <= set(RF.EXCLUDED_PIDS)
+    assert {"p_0147", "p_0148", "p_0149"} <= set(RF.EXCLUDED_PIDS) and len(RF.EXCLUDED_PIDS) == 34    # 82c
+    assert "p_0235" not in RF.EXCLUDED_PIDS and "p_0236" not in RF.EXCLUDED_PIDS
     _write_case(tmp_path, n=4)
     ans = json.loads((tmp_path / "a.json").read_text())
     ans["items"]["p_0000"]["note"] = "thin bluish smoke at the tip; seen against tyre and bumper"

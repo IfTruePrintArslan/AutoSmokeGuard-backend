@@ -75,7 +75,16 @@ EXCLUDED_PIDS: dict[str, str] = {
                      "clothing (ruling 82b)" for i in range(420, 446)},
     "p_0397": "smoke source unclear (ruling 82b)", "p_0398": "smoke source unclear (ruling 82b)",
     "p_0400": "detached puffs only (ruling 82b)", "p_0406": "detached puffs only (ruling 82b)",
+    **{f"p_{i:04d}": "car burnout clip yt:TowI2O2IjGI, identified by label-QA grader A (ruling 82c)"
+       for i in range(147, 150)},
 }
+
+
+def usable(pid: str, doc: Mapping[str, Any]) -> bool:
+    """A labelled frame p7 may use: it has a core and is not excluded (``EXCLUDED_PIDS``, or recorded under
+    ``excluded`` in labels.json) -- an exclusion made after the labels and their QA sheets drops the frame here."""
+    it = doc["items"].get(pid)
+    return bool(it and it["core_px"] > 0 and pid not in EXCLUDED_PIDS and pid not in doc.get("excluded", {}))
 PLUMEBOX_NOTE_DROP = re.compile(r"burn[- ]?outs?|\b(?:tyre|tire)s?\s+smoke|\bsteam", re.I)
 QA_VERDICTS = ("OK", "OVER", "NONE", "UNDER")
 QA_KEEP = ("OK", "UNDER")
@@ -462,9 +471,11 @@ def kept_list(labels_dir: str | Path, qa_key_path: str | Path, answer_paths: Seq
     prereg's stop.  Raises :class:`KeptListError` (nothing written) otherwise.  *toy_all* (a toy run's plumbing
     only): every labelled frame, no answers needed, marked ``"toy": true`` -- training refuses it without a limit."""
     doc = json.loads((Path(labels_dir) / "labels.json").read_text())
-    labelled = sorted(pid for pid, it in doc["items"].items() if it["core_px"] > 0)
+    labelled = sorted(pid for pid in doc["items"] if usable(pid, doc))
     res: dict[str, Any] = {"schema": KEPT_SCHEMA, "rule": "both graders OK or UNDER (prereg p7)",
-                           "label_rule": doc["rule"], "n_labelled": len(labelled), "toy": bool(toy_all)}
+                           "label_rule": doc["rule"], "n_labelled": len(labelled), "toy": bool(toy_all),
+                           "excluded_dropped": sorted(pid for pid, it in doc["items"].items()
+                                                      if it["core_px"] > 0 and not usable(pid, doc))}
     if toy_all:
         kept = labelled
     else:
@@ -490,7 +501,9 @@ def kept_list(labels_dir: str | Path, qa_key_path: str | Path, answer_paths: Seq
         if share < MIN_KEPT_SHARE:
             raise KeptListError(f"only {len(kept)} of {len(labelled)} labelled frames kept ({share:.0%} < "
                                 f"{MIN_KEPT_SHARE:.0%}): the prereg's stop -- go to the owner")
-    res.update(n_kept=len(kept), share=round(len(kept) / max(1, len(labelled)), 4), kept=kept)
+    res.update(n_kept=len(kept), share=round(len(kept) / max(1, len(labelled)), 4),
+               kept_sources=dict(sorted(Counter(str(doc["items"][p].get("source")) for p in kept).items())),
+               kept=kept)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(json.dumps(res, indent=1))
     return {k: v for k, v in res.items() if k != "kept"}
@@ -621,7 +634,7 @@ def build_index(labels_dir: str | Path, cache_dir: str | Path, assets_root: str 
         if line.strip():
             mined_keys.append(json.loads(line)["key"])
     counts: Counter = Counter()
-    pos = sorted(pid for pid, it in doc["items"].items() if it["core_px"] > 0)
+    pos = sorted(pid for pid in doc["items"] if usable(pid, doc))
     bgx = sorted(k for k, r in rows.items() if r["dataset"] == "bgx" and k not in drops)
     counts["bgx_dropped_by_hand"] = sum(1 for k, r in rows.items() if r["dataset"] == "bgx" and k in drops)
     mined = sorted(k for k in set(mined_keys) if k in rows and k not in drops and rows[k]["dataset"] != "bgx")
