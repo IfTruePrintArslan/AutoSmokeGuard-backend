@@ -53,8 +53,8 @@ def test_dual_labels_are_the_single_variants_masks_of_one_tile(cache, corpus, mo
         seen[meta["label"]] += 1
     assert seen["positive"] >= 2 and seen["negative"] >= 1
     plain = _gen(cache, corpus, negative_fraction=0.0)
-    res = plain.sample(0, fallback="reserve")
-    assert res is not None and "arm_masks" not in res[2]                # opt-in only
+    res = next(r for r in (plain.sample(i, fallback="reserve") for i in range(8)) if r is not None)
+    assert "arm_masks" not in res[2]                                    # opt-in only
 
 
 def test_a_dual_arm_render_equals_the_two_single_variant_renders(cache, corpus, tmp_path, monkeypatch):  # noqa: F811

@@ -135,6 +135,7 @@ import numpy as np
 from ..detector import VehicleDetector
 from ..pipeline import MIN_MEASURABLE_ROI_SIDE
 from ..preprocess import enhance
+from . import plume_library as PL
 from . import plume_sim as PS
 from . import synth_dataset as S
 from .finetune_data import DEFAULT_DATA_ROOT, NEVER_TRAIN_SHA256, ContaminationError, sha256_file
@@ -169,7 +170,17 @@ GENERATOR_NAME = "smoke_synth_v3_composite"
 #: the footprint IGNORE at U_IGNORE and above, R is its core 255 at every upscale (:func:`variant_label`); both arms'
 #: masks of one render (``CompositeGenerator(dual_labels=True)``: ``meta["arm_masks"]``); the screened expansion
 #: backgrounds (bgx, :mod:`.composite_bgx`) are a background dataset of their own, guarded by the cache's screen record.
-GENERATOR_VERSION = "4.6.0"
+#: 5.0.0 (round 5, rulings 73 and 76-79): the plume density is a REAL plume -- an element of the real-plume library
+#: (:mod:`.plume_library`, cut by :mod:`.real_plumes`; PLUME_DENSITY ``"library"``), sampled per source first,
+#: tailpipe elements only, scaled to the source vehicle, its exhaust anchor on the tailpipe point below the bumper
+#: line, no smoke above that line inside the box's x-range (:func:`.plume_library.bumper_weight`), its colour its own
+#: albedo relit to the scene (:func:`.plume_library.relit_field`; no tile-contrast solve, no depth rescale); the c_ver
+#: window on the plume's VISIBLE body (luma change >= CVER_VISIBLE_LUMA at frame scale), never anchored on the smoke
+#: under the vehicle (:meth:`CompositeGenerator._target_crop`).  Labels as 4.6.0 (both arms).
+GENERATOR_VERSION = "5.0.0"
+#: The oldest cache index the generator reads (a round-4 index: the camera's own vehicle flagged, close-range
+#: vehicles eligible); 5.0.0 changed the plume, not the index.
+CACHE_INDEX_MAJOR = 4
 CACHE_SCHEMA = "asg.composite_cache/1"
 #: Tile side, as v2 and ``MLConfig.input_size``.
 TILE = S.TILE
@@ -478,8 +489,10 @@ FRAME_WALK_MIN_REL = 0.5
 #: the core) as r4g-7; ``source_feasibility_r4g6.jsonl`` (r4g-6, the cal785 render) stays in the cache.  Round 4g
 #: P3m (ruling 59): re-screened under 4.5.0 (the background exclusion, the open frame side of side views, the local
 #: light of mists) as r4g-8; ``source_feasibility_r4g7.jsonl`` (r4g-7) stays in the cache.
-FEASIBILITY_FILE = "source_feasibility_r4g8.jsonl"
-FEASIBILITY_RULE = "r4g-8"
+#: Round 5 (generator 5.0.0): the plume is a real element placed by the bumper line -- a new screen (r5-1, its own
+#: file); ``source_feasibility_r4g8.jsonl`` (r4g-8, sim plumes) stays in the cache.
+FEASIBILITY_FILE = "source_feasibility_r5.jsonl"
+FEASIBILITY_RULE = "r5-1"
 #: Round 4g: 30 candidates (was 10 strict draws) -- under the hood guards most close-range dashcam vehicles hold a
 #: plume rarely; at 10 tries 206 train source frames kept a cell (bins over box share 0.18: 19 frames).
 FEASIBILITY_TRIES = 30
@@ -862,7 +875,9 @@ ENVELOPE_LIT_GAIN = 3.0
 #:   drift only as gentle attenuation (ELEMENT_ENVELOPE_GAMMA; :meth:`CompositeGenerator._place_element_native`);
 #: * ``"envelope"``: 4.3.3's (kept for comparison only).
 #: Chosen by the P3i bake-off (seed 4246; the ruling-29 measures and by eye).
-PLUME_DENSITY = "hybrid"
+#: * ``"library"`` (round 5, generator 5.0.0): a REAL plume from the real-plume library (:mod:`.plume_library`;
+#:   :meth:`CompositeGenerator._place_library`) -- every sim / procedural density failed the in-frame realism gate.
+PLUME_DENSITY = "library"
 #: The sim plume's dense extent (alpha >= LABEL_MIN_ALPHA at the drawn depth scale), by the box's share of the frame:
 #: knots ``(box share, length median in box widths along the drift from the exhaust, height median in box heights,
 #: up + down)``, log-linear in the share, flat outside; both log-normal (SIM_LOG_SIGMA, normal scores correlated
@@ -7203,6 +7218,7 @@ class CompositeGenerator:
         use_feasibility: bool = True,
         label_variant: str | None = None,
         dual_labels: bool = False,
+        plume_library: str | Path | None = None,
     ) -> None:
         if split not in {"train", "val"}:
             raise ValueError(f"split must be train or val, got {split!r}")
@@ -7221,7 +7237,7 @@ class CompositeGenerator:
         self.enhance_fraction = float(enhance_fraction)
         manifest = load_cache_manifest(self.cache_dir)
         major = int(str(manifest.get("generator_version") or "0").split(".")[0] or 0)
-        if major < int(GENERATOR_VERSION.split(".")[0]):
+        if major < CACHE_INDEX_MAJOR:
             raise ValueError(f"composite cache {self.cache_dir} was indexed by generator "
                              f"{manifest.get('generator_version')}: run `derive` for a round-4 index (camera's own "
                              "vehicle flagged, close-range vehicles eligible)")
@@ -7340,6 +7356,18 @@ class CompositeGenerator:
         self._sims: PS.SimLibrary | None = None
         if PLUME_DENSITY in ("sim", "hybrid"):
             self._sim_library()  # round 4g P3i: the plume density's source must be in the cache
+        # Round 5 (generator 5.0.0): the real-plume library -- *plume_library*, else $ASG_PLUME_LIBRARY, else the
+        # cache's (or the cache it was derived from) real_plumes/ -- this split's tailpipe elements, every one of
+        # them (both splits) checked against the evaluation exclusion list
+        self._plumes: PL.PlumeLibrary | None = None
+        if PLUME_DENSITY == "library":
+            root = PL.resolve_library(plume_library, os.environ, dict.fromkeys((self.cache_dir, self.elements_dir)))
+            self._plumes = PL.PlumeLibrary(root, split)
+            bad_pl = self._plumes.exclusion_hits(exclusion.hits)
+            if bad_pl:
+                raise ContaminationError(f"{len(bad_pl)} real-plume element(s) come from evaluation media: {bad_pl[:20]}")
+            if not len(self._plumes):
+                raise ValueError(f"real-plume library {root} has no {split} tailpipe element")
         self.rejections: Counter = Counter()
         self._exclude: frozenset[int] = frozenset()  # P3h (ruling 21): frames a render's cap has closed
         self.last_rejects: Counter = Counter()  # the reasons of the latest sample()'s rejected candidates
@@ -8140,6 +8168,16 @@ class CompositeGenerator:
         if PLUME_DENSITY == "hybrid":
             out["texture"] = {"blur_px": list(HYBRID_TEXTURE_BLUR), "amp": list(HYBRID_TEXTURE_AMP),
                               "clip": list(HYBRID_TEXTURE_CLIP), "element_min_px": HYBRID_ELEMENT_MIN_PX}
+        if self._plumes is not None:  # round 5: the real-plume library and how its elements are placed
+            out["library"] = self._plumes.describe()
+            out["placement"] = {"rotation_deg": PL.ROTATION_DEG, "tailpipe_x": list(PL.TAILPIPE_X),
+                                "tailpipe_x_motorcycle": list(PL.TAILPIPE_X_MOTORCYCLE),
+                                "tailpipe_band": PL.TAILPIPE_BAND, "rear_end_x": list(PL.REAR_END_X),
+                                "bumper_line": dict(PL.BUMPER_LINE), "bumper_ramp": PL.BUMPER_RAMP,
+                                "bumper_side_ramp": PL.BUMPER_SIDE_RAMP, "soot_albedo_max": PL.SOOT_ALBEDO_MAX,
+                                "fit_scales": list(PL.FIT_SCALES),
+                                "light_tint": PL.LIGHT_TINT, "sampling": "source first, then element; tailpipe; "
+                                                                        "the tile's polarity when the split has it"}
         return out
 
     # -- effects ----------------------------------------------------------- #
@@ -8257,6 +8295,7 @@ class CompositeGenerator:
                precheck: Callable[[np.ndarray, tuple[int, int]], str | None] | None = None,
                lowres: tuple[float, Callable[[np.ndarray, tuple[int, int]], str | None]] | None = None,
                bottom: float | None = None, light: bool = False, hood: float | None = None,
+               vehicle_type: str | None = None,
                ) -> tuple[np.ndarray, np.ndarray, tuple[int, int], dict[str, Any], dict[str, Any]] | str | None:
         """Pick an element and render it at *origin*, sized and aimed as real exhaust plumes are (C2).
 
@@ -8282,7 +8321,14 @@ class CompositeGenerator:
         envelope (:meth:`_place_envelope`).  No structure depends on the tile's crop or zoom.  The stack path
         (off: :data:`STACK_PLUMES`) is 4.3.1's.  Round 4g P3k (ruling 38): *hood* -- the camera's own hood line (frame
         row) that hides a sim plume below it in the ``"occluded"`` geometry (:data:`PLUME_GEOMETRY`).
+
+        Round 5 (generator 5.0.0): with the ``"library"`` density a non-stack plume is a real element
+        (:meth:`_place_library`; *vehicle_type* sets its bumper line), and its exhaust anchor -- the tailpipe point,
+        ``info["origin"]`` -- replaces *origin*.
         """
+        if not stack and PLUME_DENSITY == "library":
+            return self._place_library(rng, frame, box, behind, vehicle_type, soften=soften, area_max=area_max,
+                                       inside_max=inside_max, precheck=precheck, light=light, hood=hood)
         el = self._pick(rng, self._el_index, self._el_p, self.elements)
         alpha, colour = self._load_element(el)
         if not stack:
@@ -8826,6 +8872,195 @@ class CompositeGenerator:
         info["warp"] = dict(warp_c, colour=None)
         return a, None, (x0, y0), el, info
 
+    def _place_library(self, rng: np.random.Generator, frame: np.ndarray, box: tuple, behind: float | None,
+                       vehicle_type: str | None, *, soften: bool, area_max: float | None, inside_max: float | None,
+                       precheck: Callable[[np.ndarray, tuple[int, int]], str | None] | None, light: bool = False,
+                       hood: float | None = None,
+                       ) -> tuple[np.ndarray, np.ndarray, tuple[int, int], Mapping[str, Any], dict[str, Any]] | str | None:
+        """Round 5 (generator 5.0.0): a non-stack plume that is a REAL plume -- an element of the real-plume library
+        (:class:`.plume_library.PlumeLibrary`: a source uniformly, then one of its elements; of the tile's drawn
+        polarity, *light*, when the split has one), at its source vehicle's scale onto *box*
+        (:func:`.plume_library.element_scale`), flipped to trail to the drawn side (a side source's: *behind*; a rear
+        source's: either, at random), turned by at most :data:`.plume_library.ROTATION_DEG`, its exhaust anchor on the
+        tailpipe point (:func:`.plume_library.tailpipe_target`), and no smoke above the bumper line inside the box's
+        x-range (:func:`.plume_library.bumper_weight`, ruling 79).  The alpha is the element's own (no depth rescale,
+        no turbulence, no edge ramp).  The colour returned is the element's UNRELIT smoke-colour field (linear),
+        window-sized: :meth:`_library_colour` relights it.  ``info["origin"]``: the anchor in the frame.  Returns as
+        :meth:`_place` (``"pre_room"``: more dense smoke than the ground beside the source holds, as
+        :func:`plume_room`)."""
+        assert self._plumes is not None
+        bx, by, bw, bh = (float(v) for v in box)
+        fh, fw = frame.shape[:2]
+        rec, fallback = self._plumes.pick(rng, "light" if light else "dark")
+        meta = rec["meta"]
+        alpha = self._plumes.alpha(rec)
+        scale, scale_by = PL.element_scale(meta, alpha.shape, bw)
+        view = "r" if behind is None else ("L" if behind < 0 else "R")
+        side = (1.0 if behind > 0 else -1.0) if behind is not None else (1.0 if rng.random() < 0.5 else -1.0)
+        d0 = float((meta.get("direction") or (1.0, 0.0))[0])
+        flip = (d0 < 0.0) != (side < 0.0)
+        rot = float(rng.uniform(-PL.ROTATION_DEG, PL.ROTATION_DEG))
+        target = PL.tailpipe_target(box, view, side, vehicle_type, rng)
+        f_line = PL.bumper_line(vehicle_type)
+        why: str | None = None
+        placed_at = None
+        for shrink in PL.FIT_SCALES:  # the approved placement: (1.0,) -- no shrink-to-fit
+            placed = PL.place_element(alpha, meta, (fh, fw), target, scale * float(shrink), flip, rot)
+            if placed is None:
+                continue
+            a, s_w, (x0, y0), direction = placed
+            a = occlude_below((a * PL.bumper_weight(a.shape, (x0, y0), box, f_line)).astype(np.float32), y0, hood)
+            peak = float(a.max())
+            if peak <= 1e-4:
+                continue
+            n_dense = int((a >= LABEL_MIN_ALPHA).sum())
+            area = n_dense / max(bw * bh, 1.0)
+            if area_max is not None and area > area_max:
+                why = "pre_room"
+                continue
+            if inside_max is not None and mask_share_in_box(a >= 0.1 * peak, (x0, y0), box) > inside_max:
+                why = "inside_box"
+                continue
+            if precheck is not None:
+                why = precheck(a, (x0, y0))
+                if why is not None:
+                    continue
+            placed_at = float(shrink)
+            break
+        if placed_at is None:
+            return why
+        scale *= placed_at
+        info: dict[str, Any] = {
+            "scale": round(scale, 4), "rotation_deg": round(rot, 2), "plume_area_target": round(area, 4),
+            "drift_deg": round(math.degrees(math.atan2(-direction[1], direction[0])), 1),
+            "origin": (float(target[0]), float(target[1])),
+            "real_plume": {"id": rec["key"], "source": rec["group"], "dataset": rec["dataset"],
+                           "polarity": meta.get("polarity"), "polarity_fallback": bool(fallback),
+                           "scale": round(scale, 4), "scale_by": scale_by, "fit_shrink": placed_at,
+                           "flip": bool(flip),
+                           "rotation_deg": round(rot, 2), "side": int(side), "view": view,
+                           "anchor": [round(float(target[0]), 1), round(float(target[1]), 1)],
+                           "bumper_line": f_line, "native_px": [int(alpha.shape[0]), int(alpha.shape[1])],
+                           "behind": meta.get("behind")}}
+        if soften:
+            a, s_w = self._soften(rng, frame, a, s_w, (x0, y0), info, edge=False)
+        return a, s_w, (x0, y0), rec, info
+
+    def _library_colour(self, frame: np.ndarray, a: np.ndarray, s_field: np.ndarray, xy: tuple[int, int],
+                        rec: Mapping[str, Any], ambient: Mapping[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
+        """Round 5: a real plume's smoke colour in this scene (sRGB float 0-255, window-sized) -- its colour field
+        *s_field* (linear, as placed) relit (:func:`.plume_library.relit_field`): soot by the scene's *ambient*,
+        mist by the light where it is (:func:`local_shade`, as :meth:`_colour` with :data:`LOCAL_LIGHT`)."""
+        meta = rec["meta"]
+        pol = str(meta.get("polarity") or "dark")
+        x0, y0 = xy
+        shade = 1.0
+        if pol == "light" and LOCAL_LIGHT:
+            ys_, xs_ = np.nonzero(a >= LABEL_MIN_ALPHA)
+            body = ((x0 + int(xs_.min()), y0 + int(ys_.min()), x0 + int(xs_.max()) + 1, y0 + int(ys_.max()) + 1)
+                    if len(xs_) else (x0, y0, x0 + a.shape[1], y0 + a.shape[0]))
+            shade = local_shade(frame, body, ambient)
+        lin = PL.relit_field(s_field, float(meta.get("ambient_y") or 0.0), pol, ambient["rgb"], float(ambient["y"]),
+                             float(ambient["sky_y"]), shade, MIST_ALBEDO[1])
+        w = np.clip(a, 0.0, 1.0)
+        y_lin = float((PL._y(lin) * w).sum() / max(float(w.sum()), 1e-6))
+        ref = float(ambient["y"]) * (shade if pol == "light" else 1.0)
+        return to_srgb(lin), {"polarity": pol, "shade": round(float(shade), 3),
+                              "albedo": round(y_lin / max(ref, 1e-4), 3),
+                              "source_ambient_y": meta.get("ambient_y")}
+
+    def _library_measure(self, frame: np.ndarray, a: np.ndarray, col: np.ndarray, win_after: np.ndarray,
+                         xy: tuple[int, int], crop: Sequence[int] | None, camera: Sequence[float] | None,
+                         polarity: str, scatter: float, ground_up: float, ground_misses: int | None,
+                         target_dl: float, lit: Mapping[str, Any], ambient: Mapping[str, Any]) -> dict[str, Any]:
+        """Round 5: a real plume's colour as :meth:`_colour` reports it, MEASURED (nothing solved): the whole plume's
+        mean Lab against its ring (the C4 polarity check; regions as :meth:`_colour`'s), and the ground it is seen
+        against -- the ring around its body inside the tile *crop* (else the plume's) -- with the ground preference
+        (:func:`ground_preferred`; ``"ground_gap"`` when the slot must re-place it).  *win_after*: the plume window
+        composited (:func:`scatter_composite`); *target_dl*: the tile's drawn contrast, recorded only."""
+        x0, y0 = xy
+        hh, ww = a.shape
+        fh, fw = frame.shape[:2]
+        cm = camera_matrix(camera if camera is not None else (1.0, 0.0, 1.0, 0.0))
+
+        def to_lab(bgr: np.ndarray) -> np.ndarray:
+            return cv2.cvtColor(np.clip(cv2.transform(bgr.astype(np.float32), cm), 0, 255) / 255.0,
+                                cv2.COLOR_BGR2Lab)
+
+        def regions(rect: Sequence[int], proxy: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+            wx0, wy0, wx1, wy1 = (int(v) for v in rect)
+            bef = frame[wy0:wy1, wx0:wx1]
+            aft = bef.copy()
+            A = np.zeros(bef.shape[:2], np.float32)
+            px0, py0, px1, py1 = max(wx0, x0), max(wy0, y0), min(wx1, x0 + ww), min(wy1, y0 + hh)
+            if px1 > px0 and py1 > py0:
+                A[py0 - wy0:py1 - wy0, px0 - wx0:px1 - wx0] = a[py0 - y0:py1 - y0, px0 - x0:px1 - x0]
+                aft[py0 - wy0:py1 - wy0, px0 - wx0:px1 - wx0] = win_after[py0 - y0:py1 - y0, px0 - x0:px1 - x0]
+            sc = min(1.0, COLOUR_PROXY / float(max(bef.shape[:2]))) if proxy else 1.0
+            if sc < 1.0:
+                size = (max(1, int(round(bef.shape[1] * sc))), max(1, int(round(bef.shape[0] * sc))))
+                bef, aft = (cv2.resize(x_, size, interpolation=cv2.INTER_AREA) for x_ in (bef, aft))
+                A = cv2.resize(A, size, interpolation=cv2.INTER_AREA)
+            return A, to_lab(bef), to_lab(aft), sc
+
+        n = int((a >= LABEL_MIN_ALPHA).sum())
+        r = int(np.clip(round(0.25 * math.sqrt(max(n, 1))), 4, 40))
+        rect = (max(0, x0 - r - 1), max(0, y0 - r - 1), min(fw, x0 + ww + r + 1), min(fh, y0 + hh + r + 1))
+        A, lb, la, sc = regions(rect, True)
+        rs = max(1, int(round(r * sc)))
+        kc = max(3, int(round(11 * sc)) | 1)
+        de = np.linalg.norm(la - lb, axis=2)
+        m = A >= LABEL_MIN_ALPHA
+        vis = cv2.morphologyEx((m & (de >= LABEL_DELTA_E)).astype(np.uint8), cv2.MORPH_CLOSE,
+                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
+        if int(vis.sum()) >= 4:
+            m = vis.astype(bool) & (A >= 0.5 * LABEL_MIN_ALPHA)
+        if int(m.sum()) < 4:
+            m = A >= 0.5 * float(A.max())
+        ring = cv2.dilate(m.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rs + 1, 2 * rs + 1)))
+        ring = ring.astype(bool) & ~m
+        if int(ring.sum()) < 4:
+            ring = ~m if (~m).any() else m
+        got, ring_lab = la[m].mean(0), lb[ring].mean(0)
+        ground_l = float(ring_lab[0])
+        if crop is not None:
+            At, lbt, lat, sct = regions(crop, True)
+            foot = At >= IGNORE_MIN_ALPHA
+            if int(foot.sum()) >= 4:
+                mt = At >= max(LABEL_MIN_ALPHA, CORE_PROXY_REL * float(np.percentile(At[foot], 99)))
+                vt = mt & (np.linalg.norm(lat - lbt, axis=2) >= LABEL_DELTA_E)
+                if int(vt.sum()) >= 4:
+                    mt = vt
+                ph, pw = At.shape
+                kt = max(3, int(round(VCORE_CLOSE * pw / TILE)) | 1)
+                mt = _fill_holes(cv2.morphologyEx(mt.astype(np.uint8), cv2.MORPH_CLOSE,
+                                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))).astype(bool)
+                if int(mt.sum()) >= 4:
+                    r_t = float(np.clip(round(0.25 * math.sqrt(float(mt.sum()) * TILE * TILE / float(pw * ph))), 4, 40))
+                    kx, ky = max(1, int(round(r_t * pw / TILE))), max(1, int(round(r_t * ph / TILE)))
+                    rt = cv2.dilate(mt.astype(np.uint8),
+                                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * kx + 1, 2 * ky + 1)))
+                    rt = rt.astype(bool) & ~mt
+                    if int(rt.sum()) >= 4:
+                        ground_l = float(lbt[rt][:, 0].mean())
+        ground_match = ground_preferred(polarity, ground_l, ground_up)
+        if ground_misses is not None and not ground_preferred(polarity, ground_l, ground_up, ground_misses):
+            return {"polarity": polarity, "ground_gap": round(ground_l, 1), "ground_l": round(ground_l, 1)}
+        w = np.clip(a, 0.0, 1.0)[..., None]
+        smoke = (col * w).reshape(-1, 3).sum(0) / max(float(w.sum()), 1e-6)
+        smoke_lab = cv2.cvtColor(np.clip(smoke, 0, 255).astype(np.float32)[None, None] / 255.0, cv2.COLOR_BGR2Lab)[0, 0]
+        sign = -1.0 if polarity == "dark" else 1.0
+        return {"polarity": polarity, "light_thin": 1.0, "smoke_lab": [round(float(v), 1) for v in smoke_lab],
+                "target_d_lab": [round(sign * float(target_dl), 2), 0.0, 0.0],
+                "ring_lab": [round(float(v), 1) for v in ring_lab], "scatter_sigma": round(float(scatter), 2),
+                "smoke_l_floor": None, "smoke_b_floor": None,
+                "plume_lab_solved": [round(float(v), 1) for v in got], "tile_solve": False, "tile_reached": None,
+                "ground_l": round(ground_l, 1), "ground_match": bool(ground_match),
+                "ambient": {"l": round(float(ambient["l"]), 1), "sky_l": round(float(ambient["sky_l"]), 1),
+                            "ground_l": round(float(ambient["ground_l"]), 1), "shade": lit.get("shade"),
+                            "albedo": lit.get("albedo"), "source_ambient_y": lit.get("source_ambient_y"),
+                            "bound": None, "relit": True}}
+
     def _place_element_native(self, rng: np.random.Generator, frame: np.ndarray, box: tuple,
                               origin: tuple[float, float], el: Mapping[str, Any], alpha: np.ndarray,
                               colour: np.ndarray, *, soften: bool, behind: float | None, area_max: float | None,
@@ -9150,10 +9385,11 @@ class CompositeGenerator:
         return a, None, (x0, y0), el, info
 
     def _soften(self, rng: np.random.Generator, frame: np.ndarray, a: np.ndarray, c: np.ndarray,
-                xy: tuple[int, int], info: dict[str, Any], u_soft: float | None = None,
+                xy: tuple[int, int], info: dict[str, Any], u_soft: float | None = None, edge: bool = True,
                 ) -> tuple[np.ndarray, np.ndarray]:
         """Blur a rendered plume to the background's sharpness, plus :data:`PLUME_EDGE_SOFTEN` (at quantile
-        *u_soft* when given: R1, round 4f)."""
+        *u_soft* when given: R1, round 4f).  Round 5: without *edge* (a real plume: its edges are its own) the
+        background-matching blur only."""
         x0, y0 = xy
         if "bg_sigma" in info:
             sigma0 = float(info["bg_sigma"])
@@ -9161,7 +9397,7 @@ class CompositeGenerator:
             sigma0 = estimate_blur_sigma(luma(frame[y0:y0 + a.shape[0], x0:x0 + a.shape[1]]))
         sigma_el = 0.5 * max(1.0, info["scale"])
         lo_s, hi_s = PLUME_EDGE_SOFTEN
-        extra = float(lo_s + (hi_s - lo_s) * (rng.random() if u_soft is None else float(u_soft)))
+        extra = float(lo_s + (hi_s - lo_s) * (rng.random() if u_soft is None else float(u_soft))) if edge else 0.0
         match = math.sqrt(max(sigma0 ** 2 - sigma_el ** 2, 0.0))
         add = math.sqrt(match ** 2 + extra ** 2)
         # Round 4 (F3): the background-matching blur applies to the whole plume, the extra
@@ -9576,7 +9812,8 @@ class CompositeGenerator:
 
     def _target_crop(self, rng: np.random.Generator, scene: Mapping[str, Any], a_eff: np.ndarray,
                      xy: tuple[int, int], origin: Sequence[float], bh: float, shape: Sequence[int],
-                     wh: Sequence[float], share: float) -> tuple[int, int, int, int] | str:
+                     wh: Sequence[float], share: float, visible: np.ndarray | None = None,
+                     box: Sequence[float] | None = None) -> tuple[int, int, int, int] | str:
         """Round 4g P3b: a positive's c_ver crop for its drawn tile *share* (:func:`draw_tile_target`), or the
         reason there is none.
 
@@ -9585,16 +9822,29 @@ class CompositeGenerator:
         :data:`TILE_SHARE_TOL`, relative; then twice that), at most ``1 -`` :data:`TILE_CLEAN_MIN` of it under the
         plume's faint extent (clean context), and its inner :data:`TILE_ANCHOR_INNER` holds body within
         :data:`PLUME_SOURCE_GAP` source heights of the source (round 4g P3: crops where the plume meets its
-        source).  Alpha only -- the colour is solved for the tile afterwards."""
+        source).  Alpha only -- the colour is solved for the tile afterwards.
+
+        Round 5 (generator 5.0.0, the R-arm root fix of ruling 79): with *visible* (window-sized, the plume's
+        visible change at frame scale -- luma change >= :data:`CVER_VISIBLE_LUMA` where alpha >=
+        :data:`LABEL_MIN_ALPHA`, its colour known before the crop) the body is that, not the alpha; and with the
+        source *box* (frame px, x / y / w / h) nothing inside it anchors the window -- the densest smoke under the
+        vehicle, over the under-car shadow and the tyres, changes the image least."""
         h, w = int(shape[0]), int(shape[1])
         x0, y0 = xy
         hh, ww = a_eff.shape
         dense = a_eff >= LABEL_MIN_ALPHA
         if not dense.any():
             return "no_evidence"
-        thr = max(LABEL_MIN_ALPHA, CORE_PROXY_REL * float(np.percentile(a_eff[dense], 99)))
         body = np.zeros((h, w), np.float32)
-        body[y0:y0 + hh, x0:x0 + ww] = a_eff >= thr
+        if visible is not None:
+            vis = cv2.morphologyEx((np.asarray(visible, bool) & dense).astype(np.uint8), cv2.MORPH_CLOSE,
+                                   cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+            if not vis.any():
+                return "no_evidence"
+            body[y0:y0 + hh, x0:x0 + ww] = vis
+        else:
+            thr = max(LABEL_MIN_ALPHA, CORE_PROXY_REL * float(np.percentile(a_eff[dense], 99)))
+            body[y0:y0 + hh, x0:x0 + ww] = a_eff >= thr
         faint = np.zeros((h, w), np.float32)
         faint[y0:y0 + hh, x0:x0 + ww] = a_eff >= IGNORE_MIN_ALPHA
         ox, oy = float(origin[0]) - x0, float(origin[1]) - y0
@@ -9602,6 +9852,10 @@ class CompositeGenerator:
         anchor = np.zeros((h, w), np.float32)
         anchor[y0:y0 + hh, x0:x0 + ww] = (body[y0:y0 + hh, x0:x0 + ww] > 0) & (
             (gx - ox) ** 2 + (gy - oy) ** 2 <= (PLUME_SOURCE_GAP * bh) ** 2)
+        if box is not None:
+            bx_, by_, bw_, bh_ = (float(v) for v in box)
+            anchor[max(0, int(math.floor(by_))):max(0, int(math.ceil(by_ + bh_))),
+                   max(0, int(math.floor(bx_))):max(0, int(math.ceil(bx_ + bw_)))] = 0.0
         if not anchor.any():
             return "tile_detached"
         share = min(float(share) * TILE_SHARE_GAIN[tile_target_bin(scene["upscale"])], 1.0 - TILE_CLEAN_MIN)
@@ -9652,6 +9906,8 @@ class CompositeGenerator:
         rear = view == "r" and not stack
         # P3h (ruling 22): a rear / rear three-quarter source's plume may overlap the lower body (BODY_LINE_NEAR)
         body_line = source_body_line(view, veh.get("view_label"), stack)
+        # Round 5 (generator 5.0.0): a real plume from the library -- its own alpha and colour (relit), no strength
+        lib = self._plumes is not None and not stack
 
         def draw_origin(b: Sequence[float], r: np.random.Generator) -> tuple[float, float]:
             return stack_origin(b, r) if stack else view_origin(view, b, r)
@@ -9781,7 +10037,8 @@ class CompositeGenerator:
             placed = self._place(rng, before, box, origin, stack, q95, soften=False, behind=behind,
                                  area_max=area_max, inside_max=cap + INSIDE_PRECHECK_MARGIN,
                                  precheck=geometry_precheck, lowres=lowres, bottom=ego_y,
-                                 light=tile_polarity(u_pol, t_up) == "light", hood=hood)
+                                 light=tile_polarity(u_pol, t_up) == "light", hood=hood,
+                                 vehicle_type=veh["vehicle_type"])
             if isinstance(placed, str):
                 self.rejections["geo:" + placed] += 1  # the plume would lie on the vehicle: re-place it
                 continue
@@ -9789,8 +10046,10 @@ class CompositeGenerator:
                 self.rejections["geo:place"] += 1
                 continue
             a0, c, (x0, y0), el, info = placed
+            if lib:
+                origin = info.pop("origin")  # the element's exhaust anchor: the tailpipe point
             hh, ww = a0.shape
-            a_eff = depth_alpha(a0, depth_scale(a0, q95))
+            a_eff = a0 if lib else depth_alpha(a0, depth_scale(a0, q95))
             dense = a_eff >= LABEL_MIN_ALPHA
             n_dense = int(dense.sum())
             if n_dense < 20:
@@ -9815,14 +10074,17 @@ class CompositeGenerator:
             return self._reject("geometry")  # the vehicle keeps rejecting every plume geometry
         origin, a0, c, (x0, y0), el, info, inside, geo_tries = placed_ok
         hh, ww = a0.shape
-        warp = info.pop("warp")
-        c = render_colour(warp.pop("colour"), warp)
+        if not lib:
+            warp = info.pop("warp")
+            c = render_colour(warp.pop("colour"), warp)
         info["bg_sigma"] = estimate_blur_sigma(luma(before[y0:y0 + hh, x0:x0 + ww]))
-        a, c_s = self._soften(rng, before, a0, c, (x0, y0), info, u_soft=_normal_cdf(zs))
+        a, c_s = self._soften(rng, before, a0, c, (x0, y0), info, u_soft=_normal_cdf(zs), edge=not lib)
         a = occlude_below(a, y0, hood)  # P3k: the blur never carries the plume past the hood's edge
         crisp = info.pop("crisp", None)
-        k_depth = depth_scale(a, q95)
-        if not stack and "cone" not in info:
+        k_depth = 1.0 if lib else depth_scale(a, q95)
+        if lib:
+            a_eff = np.clip(a, 0.0, 1.0).astype(np.float32)  # round 5: the real plume's own alpha
+        elif not stack and "cone" not in info:
             # Round 4g P3i (ruling 27): the faint wings ramped out over a fixed width in frame px (SIM_EDGE_RAMP_PX)
             # -- never the tile's (4.3.x: EDGE_RAMP_TILE_PX / the crop's upscale, an edge that knew the zoom)
             a_eff = edge_ramp(depth_alpha(a, k_depth), SIM_EDGE_RAMP_PX, SIM_RAMP_REL)
@@ -9854,11 +10116,20 @@ class CompositeGenerator:
         # drawn before the crop -- which crop the tile takes never changes the plume's structure or colour draws
         ambient = None if stack else ambient_light(before)
         colour_seed = int(rng.integers(2 ** 62))
+        lib_vis = lib_col = lib_after = lib_lit = None
+        if lib:
+            # Round 5 (the R-arm root fix, ruling 79): the colour at frame scale first -- the element's own, relit --
+            # so the window can be placed on the plume's VISIBLE body (CVER_VISIBLE_LUMA), not on its alpha
+            lib_col, lib_lit = self._library_colour(before, a_eff, c_s, (x0, y0), el, ambient)
+            lib_after = scatter_composite(before, a_eff, lib_col, (x0, y0), scatter)
+            lib_vis = ((np.abs(luma(lib_after) - luma(before[y0:y0 + hh, x0:x0 + ww])) >= CVER_VISIBLE_LUMA)
+                       & (a_eff >= LABEL_MIN_ALPHA))
         # Round 4g P3b: the tile before the colour -- a c_ver crop where the plume's visible body covers the drawn
         # share (alpha only), clean context kept, the source end in it (_target_crop) -- then the colour solved
         # for the drawn contrast inside that tile, the plume made denser when the colour cannot reach it
         if mode == "cver":
-            crop = self._target_crop(rng, scene, a_eff, (x0, y0), origin, bh, (h, w), wh, tgt["share"])
+            crop = self._target_crop(rng, scene, a_eff, (x0, y0), origin, bh, (h, w), wh, tgt["share"],
+                                     visible=lib_vis, box=box if lib else None)
             if isinstance(crop, str):
                 return self._reject(crop)
             if ego_crop_y is not None and (0.5 * (crop[1] + crop[3]) > ego_crop_y
@@ -9875,7 +10146,18 @@ class CompositeGenerator:
         pol_force = tile_polarity(u_pol, t_up)
         ground_count = ground_strict if isinstance(ground_strict, dict) else ({"misses": 0} if ground_strict else None)
         ground_misses = None if ground_count is None else int(ground_count.get("misses", 0))
-        while True:
+        while lib:
+            # Round 5: nothing solved -- the real plume's relit colour, measured (polarity, ring, ground)
+            cinfo = self._library_measure(before, a_eff, lib_col, lib_after, (x0, y0), crop, cam["colour"],
+                                          str(lib_lit["polarity"]), scatter, t_up, ground_misses, dl_abs, lib_lit,
+                                          ambient)
+            if cinfo.get("ground_gap") is not None:
+                if ground_count is not None:
+                    ground_count["misses"] = ground_count.get("misses", 0) + 1
+                return self._reject("tile_ground")  # not its preferred ground yet: re-placed
+            col, a_col = lib_col, a_eff
+            break
+        while not lib:
             rng.bit_generator.state = state  # every solve draws the same chroma offsets
             col, a_col, cinfo = self._colour(rng, before, a_eff, c_s, (x0, y0), pol_force, cam["colour"],
                                              u_contrast=tgt["u"], scatter=scatter,
@@ -9982,8 +10264,11 @@ class CompositeGenerator:
         lab_tw = [cv2.cvtColor(t_.astype(np.float32) / 255.0, cv2.COLOR_BGR2Lab) for t_ in rendered["shown"][:2]]
         bstats = boundary_stats(core, a_tile, np.linalg.norm(lab_tw[1] - lab_tw[0], axis=2))
         feats.update(tile_de=t_de, tile_dl=t_dl, tile_target_rel=float(tgt["rel"]), tile_target_abs=float(dl_abs), tile_target_share=float(tgt["share"]),
-                     tile_bin=float(tgt["bin"]), tile_reached=float(cinfo["tile_reached"]
-                                                                    if cinfo.get("tile_reached") is not None else "nan"),
+                     tile_bin=float(tgt["bin"]),
+                     # round 5: a real plume is not solved for the drawn contrast -- its measured tile |dL*| over it
+                     tile_reached=float(cinfo["tile_reached"] if cinfo.get("tile_reached") is not None
+                                        else (abs(t_dl) / max(dl_abs, 1e-6) if lib and math.isfinite(t_dl)
+                                              else "nan")),
                      strength_steps=float(steps), albedo_thins=float(thins), polarity_flipped=float(flipped),
                      boundary_clean=bstats["clean"],
                      boundary_len=bstats["length"], ground_l=float(cinfo.get("ground_l", float("nan"))),

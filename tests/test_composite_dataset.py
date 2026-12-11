@@ -38,7 +38,9 @@ import torch
 
 from mlcore.config import DEFAULT_SEGMENTER_WEIGHTS, TRAINING_CURVE_PATH
 from mlcore.training import composite_dataset as C
+from mlcore.training import plume_library as PL
 from mlcore.training import plume_sim as PS
+from mlcore.training import real_plumes as RP
 from mlcore.training import synth_dataset as S
 from mlcore.training.finetune_data import ContaminationError
 
@@ -134,12 +136,30 @@ def _sim_library_into(cache):
     shutil.copytree(src / PS.SIM_LIBRARY_DIR, Path(cache) / PS.SIM_LIBRARY_DIR, dirs_exist_ok=True)
 
 
+_PLUME_LIBRARY: dict[str, Path] = {}
+
+
+def _plume_library_into(cache):
+    """Round 5 (generator 5.0.0): the generator's plume density source -- a stand-in real-plume library (synthetic
+    composites' true alphas, real_plumes.make_standin_library; built once per session, copied into every cache)."""
+    src = _PLUME_LIBRARY.get("dir")
+    if src is None:
+        src = Path(tempfile.mkdtemp(prefix="plume_library_"))
+        atexit.register(shutil.rmtree, src, True)
+        # plumes 0.8 x their vehicle's width (the real cuts' q10-q25): the fixture's 240 x 320 frames hold close cars
+        RP.make_standin_library(src / PL.LIBRARY_DIR, n=20, seed=5, per_source=2, light_share=0.35, extract=False,
+                                min_val_sources=3, plume_scale=0.8)
+        _PLUME_LIBRARY["dir"] = src
+    shutil.copytree(src / PL.LIBRARY_DIR, Path(cache) / PL.LIBRARY_DIR, dirs_exist_ok=True)
+
+
 def _build(root, cache, exclusion, **kw):
     kw.setdefault("detect_fn", fake_detect)
     kw.setdefault("element_scorer", fake_score)
     kw.setdefault("smoke_datasets", SMOKE_SETS)
     out = C.build_cache(root, cache, exclusion, workers=0, **kw)
     _sim_library_into(cache)
+    _plume_library_into(cache)
     return out
 
 
@@ -206,6 +226,12 @@ def _lenient_core(monkeypatch):
     _fixture_inside_caps(monkeypatch)
 
 
+def _sim_density(monkeypatch):
+    """Round 5 (generator 5.0.0): the plume density is a real plume from the library (PLUME_DENSITY "library");
+    tests of the 4.x simulated density (its snapshot, its fit, its colour solve) pin it back."""
+    monkeypatch.setattr(C, "PLUME_DENSITY", "hybrid")
+
+
 def _fixture_inside_caps(monkeypatch):
     """Round 4g P3i: the fixture's source is a close car (a 121 x 96 box, 15% of a 240 x 320 frame, 72 rows of road
     under it), and a sim plume (generator 4.4.0) rising from its bumper keeps over the inside-box caps: 7,550
@@ -220,6 +246,10 @@ def _fixture_inside_caps(monkeypatch):
     # off in generator 4.4.2's geometry ("fitted"); kept off here for tests that switch to the "occluded" one
     monkeypatch.setattr(C, "CLOSE_LATERAL_SHARE", (10.0, 20.0))
     monkeypatch.setattr(C, "GEOMETRY_TRIES", 12)
+    # Round 5 (generator 5.0.0): a real plume is placed at its vehicle's scale, never fitted; the fixture's close car
+    # (15% of a 240 x 320 frame, zoomed) sends most of them past the frame's edge band.  Control-flow tests let the
+    # placement shrink one to fit (plume_library.FIT_SCALES; off in the generator, measured on the real cache)
+    monkeypatch.setattr(PL, "FIT_SCALES", (1.0, 0.8, 0.64, 0.5, 0.4))
 
 
 # --------------------------------------------------------------------------- #
@@ -785,7 +815,11 @@ def test_train_and_val_are_disjoint_by_background_and_smoke_source(cache, corpus
     assert {e["group"] for e in tr.elements}.isdisjoint({e["group"] for e in va.elements})
     assert {e["source_key"] for e in tr.elements}.isdisjoint({e["source_key"] for e in va.elements})
     used = {va.sample(i)[2].get("element") for i in range(20)} - {None}
-    assert used <= {e["key"] for e in va.elements}
+    if C.PLUME_DENSITY == "library":  # round 5: the plume is a real-plume library element, split by its source
+        assert {r["group"] for r in tr._plumes.records}.isdisjoint({r["group"] for r in va._plumes.records})
+        assert used <= {r["key"] for r in va._plumes.records}
+    else:
+        assert used <= {e["key"] for e in va.elements}
 
 
 def test_negatives_have_all_zero_masks_and_no_retired_kinds(cache, corpus):
@@ -841,6 +875,20 @@ def _assert_source_zone(meta):
     bx, by, bw, bh = meta["box"]
     ox, oy = meta["origin"]
     assert meta["source_view"] in C.SOURCE_VIEWS
+    if meta.get("real_plume") and not meta["stack"]:
+        # Round 5 (generator 5.0.0): a real plume's anchor is the tailpipe point just below the bumper line
+        rp = meta["real_plume"]
+        u, v = (ox - bx) / bw, (oy - by) / bh
+        lo = PL.bumper_line(meta["vehicle_type"]) + PL.BUMPER_RAMP
+        assert lo - 1e-3 <= v <= min(lo + PL.TAILPIPE_BAND, 0.995) + 1e-3
+        if meta["source_view"] == "r":
+            xs = PL.TAILPIPE_X_MOTORCYCLE if meta["vehicle_type"] == "motorcycle" else PL.TAILPIPE_X
+            assert abs(u - xs[1 if rp["side"] > 0 else 0]) <= PL.TAILPIPE_X_JITTER + 1e-3
+        else:
+            u = u if meta["source_view"] == "L" else 1.0 - u
+            assert PL.REAR_END_X[0] - 1e-3 <= u <= PL.REAR_END_X[1] + 1e-3
+            assert rp["side"] == (-1 if meta["source_view"] == "L" else 1)   # trailing behind the vehicle
+        return
     if meta["stack"]:
         assert meta["vehicle_type"] in C.STACK_TYPES
     elif meta["source_view"] == "r":                                 # seen from the rear: under the bumper
@@ -1686,8 +1734,11 @@ def test_a_failed_last_attempt_never_drops_the_tile(cache, corpus, monkeypatch):
     _img, mask, meta = gen.sample(0)
     check(meta, mask)
     assert meta["candidates"] >= 3 and meta["rejects"].get("test") == 2
-    gen._positive = failing(C.POSITIVE_ATTEMPTS + 2)                 # then on a fresh scene
-    _img, mask, meta = gen.sample(1)
+    for idx in range(1, 9):                                          # then on a fresh scene (round 5: the
+        gen._positive = failing(C.POSITIVE_ATTEMPTS + 2)             # first slot whose reserve passes -- a real
+        _img, mask, meta = gen.sample(idx)                           # plume can leave a slot to the anchor)
+        if not meta.get("anchor"):
+            break
     check(meta, mask)
     assert meta["reserve_draws"] >= 3 and meta["candidates"] == C.POSITIVE_ATTEMPTS + meta["reserve_draws"]
     gen._positive = failing(C.POSITIVE_ATTEMPTS)                     # the renderer without fallback: skipped
@@ -2773,7 +2824,12 @@ def test_a_slot_keeps_its_polarity_draw_and_ground_count_through_the_reserve(cac
             return gen._reject("test")
         return real(rng, scene, u_pol, debug, **kw)
     gen._positive = spy
-    _img, _mask, meta = gen.sample(0)
+    for idx in range(8):  # round 5: the first slot whose reserve passes (a real plume can leave a slot empty)
+        seen.clear()
+        res = gen.sample(idx, fallback="reserve")
+        if res is not None:
+            break
+    _img, _mask, meta = res
     assert meta["reserve_draws"] >= 3 and len(seen) == meta["candidates"]
     assert len({u for u, _g in seen}) == 1 and len({g for _u, g in seen}) == 1
     assert meta["colour_kind"] == C.tile_polarity(seen[0][0], meta["crop_upscale"])
@@ -2946,8 +3002,11 @@ def test_a_tile_keeps_its_smoke_core_and_the_label_variant_and_mode_are_recorded
     _lenient_core(monkeypatch)
     gen = _gen(cache, corpus, negative_fraction=0.0)
     modes = []
-    for i in range(4):
-        res = gen.sample(i, fallback="reserve")
+    # round 5: a real plume's window never anchors inside its source's box, so on this fixture a slot and its reserve
+    # can come up empty (None); the first four that do not
+    results = [r for r in (gen.sample(i, fallback="reserve") for i in range(12)) if r is not None][:4]
+    assert len(results) == 4
+    for res in results:
         _img, mask, meta = res
         modes.append(meta["label_mode"])
         assert meta["label_mode"] == meta["features"]["label_mode"] == "core" and "rule_why" not in meta
@@ -3082,7 +3141,12 @@ def test_the_reserve_keeps_the_slots_box_share(cache, corpus, monkeypatch):
             return gen._reject("test")
         return real(rng, scene, u_pol, debug, **kw)
     gen._positive = spy
-    _img, _mask, meta = gen.sample(0, fallback="reserve")
+    for idx in range(8):  # round 5: the first slot whose reserve passes (a real plume can leave a slot empty)
+        scenes.clear()
+        res = gen.sample(idx, fallback="reserve")
+        if res is not None:
+            break
+    _img, _mask, meta = res
     assert meta["reserve_draws"] >= 3
     assert {"box_share_target", "bin"} <= set(C.RESERVE_KEEP_KEYS)
     slot = scenes[0]
@@ -3463,6 +3527,7 @@ def test_sim_snapshots_never_end_in_a_box_a_veil_or_a_chain():
 
 def test_generator_records_and_redraws_its_sim_snapshot(cache, corpus, monkeypatch):
     """Round 4g P3i: the same seed and index give the same sim snapshot and the same tile."""
+    _sim_density(monkeypatch)  # round 5: a test of the 4.x sim density (generator 5.0.0 places real plumes)
     _lenient_core(monkeypatch)
     assert C.PLUME_DENSITY in ("sim", "hybrid")
     a, b = _gen(cache, corpus, seed=11), _gen(cache, corpus, seed=11)
@@ -3506,6 +3571,7 @@ def test_the_plume_never_depends_on_the_crop_its_tile_takes(cache, corpus, monke
     ground (P3c, a placement preference judged inside the tile, so by design crop-dependent) is not skipped
     silently -- whichever crop moved it, the move must be the ground rule's (its ring is not the preferred ground
     after the slot's misses), and a candidate that is not moved must be on its preferred ground."""
+    _sim_density(monkeypatch)  # round 5: a test of the 4.x sim density (generator 5.0.0 places real plumes)
     for name in ("crop_texture", "crop_texture_field", "apply_crop_texture", "wisp_field", "crop_turbulence_amp"):
         assert not hasattr(C, name)
     _lenient_core(monkeypatch)
@@ -3523,8 +3589,8 @@ def test_the_plume_never_depends_on_the_crop_its_tile_takes(cache, corpus, monke
     def run(variant, seed):
         calls = []
 
-        def target_crop(self, rng, scene, a_eff, xy, origin, bh, hw, wh, share):
-            crop = orig_crop(self, rng, scene, a_eff, xy, origin, bh, hw, wh, share)
+        def target_crop(self, rng, scene, a_eff, xy, origin, bh, hw, wh, share, **kw):
+            crop = orig_crop(self, rng, scene, a_eff, xy, origin, bh, hw, wh, share, **kw)
             if isinstance(crop, str) or not variant:
                 return crop
             rng.random(3)  # a different search: the generator's draws move on
@@ -3649,6 +3715,7 @@ def test_close_sources_drift_their_plume_sideways_within_the_inside_cap(cache, c
     the dense body's centre at a lateral position drawn from the real close plumes (CLOSE_LATERAL, box widths from
     the box's centre), its start carried outward at most CLOSE_LATERAL_GAP of the source gap; the inside-box
     measure and cap are unchanged."""
+    _sim_density(monkeypatch)  # round 5: a test of the 4.x sim density (generator 5.0.0 places real plumes)
     assert C.close_lateral_weight(0.03) == 0.0 and C.close_lateral_weight(0.2) == 1.0
     assert 0.0 < C.close_lateral_weight(0.08) < 1.0
     assert C._quantile_at(0.5, C.CLOSE_LATERAL) == pytest.approx(0.80)
@@ -3686,6 +3753,7 @@ def test_the_hood_and_the_frame_edge_hide_a_plume_without_shrinking_it(cache, co
     are occluders -- the plume is fitted at its drawn size whatever room they leave, and only what lies below the
     hood line or outside the frame is hidden (its alpha, so its label too); in the "fitted" geometry (variant A,
     generator 4.4.0) the same lines shrink it."""
+    _sim_density(monkeypatch)  # round 5: a test of the 4.x sim density (generator 5.0.0 places real plumes)
     _lenient_core(monkeypatch)
     monkeypatch.setattr(C, "PLUME_GEOMETRY", "occluded")
     gen = _gen(cache, corpus, seed=3)
@@ -4047,7 +4115,7 @@ def test_s_and_r_render_the_same_tile_and_s_smoke_is_inside_r_smoke(cache, corpu
         _gen(cache, corpus, label_variant="X")
     gens = {v: _gen(cache, corpus, negative_fraction=0.0, label_variant=v) for v in ("S", "R")}
     n = with_s = 0
-    for i in range(6):
+    for i in range(12):
         rs, rr = (gens[v].sample(i, debug=True, fallback="none") for v in ("S", "R"))
         assert (rs is None) == (rr is None)
         if rs is None:
@@ -4193,6 +4261,7 @@ def test_a_mist_in_shade_is_lit_by_the_light_where_it_is(cache, corpus):
 def test_the_sim_density_memo_never_changes_a_tile(cache, corpus, monkeypatch):
     """Round 4g P3m (throughput): the snapshots' density cache (SIM_CACHE_SIZE) is a memo -- a generator that keeps
     one snapshot renders the same tiles as one that keeps SIM_CACHE_SIZE."""
+    _sim_density(monkeypatch)  # round 5: a test of the 4.x sim density (generator 5.0.0 places real plumes)
     _lenient_core(monkeypatch)
     assert C.SIM_CACHE_SIZE >= 1024
     big = _gen(cache, corpus, negative_fraction=0.0)

@@ -71,13 +71,14 @@ import cv2
 import numpy as np
 
 from . import composite_dataset as C
+from . import plume_library as PL
 
 logger = logging.getLogger("asg.ml")
 
 GRID_COLS, GRID_ROWS = 12, 8
 COL_NAMES = "ABCDEFGHIJKL"
 PLUMEBOX_SCHEMA = "asg.r5_plumebox_key/1"
-ELEMENT_SCHEMA = "asg.r5_element/1"
+ELEMENT_SCHEMA = PL.ELEMENT_SCHEMA
 ELEMENT_KEY_SCHEMA = "asg.r5_element_key/1"
 SHEET_W, MARGIN, BAR = 1600, 30, 30
 
@@ -334,7 +335,7 @@ def select_pool(specs: Sequence[Mapping[str, Any]], base: str | Path, *,
 
 README_PLUMEBOX = """{name}: {n} frames p_{first}-p_{last}, one sheet each (p_NNNN.jpg), ids only.
 
-Each sheet shows one real road photo or video frame twice: on top as it is, below with a {cols} x {rows} grid
+Each sheet shows one real photo or video frame twice: on top as it is, below with a {cols} x {rows} grid
 (columns A-{lastcol} left to right, rows 1-{rows} top to bottom, labels in the margins).  The frame is believed to
 show exhaust smoke from a road vehicle.
 
@@ -413,14 +414,24 @@ def _sha256(path: Path) -> str:
 
 def make_plumebox_sheets(sources: Sequence[Mapping[str, Any]], data_root: str | Path | None, sheets_dir: str | Path,
                          key_path: str | Path, *, name: str = "plumebox", seed: int = 5,
-                         stem: str = "plumebox") -> dict[str, Any]:
+                         stem: str = "plumebox", by_source: bool = False) -> dict[str, Any]:
     """Sheets + key for *sources* (pool frames, :func:`select_pool`: ``{"ref", "path" or "rel", "sha256", ...}``,
-    ``rel`` under *data_root*; checked against their sha256).  Ids ``p_NNNN`` in a seeded order."""
+    ``rel`` under *data_root*; checked against their sha256).  Ids ``p_NNNN`` in a seeded order; with *by_source*
+    (ruling 79) the sources in a seeded order and each source's frames together (by time), and the ids split in two
+    halves at the source boundary nearest the middle (one grader each)."""
     root, sheets_dir, key_path = Path(data_root or "."), Path(sheets_dir), Path(key_path)
     sheets_dir.mkdir(parents=True, exist_ok=True)
     for f in sheets_dir.glob("p_*.jpg"):
         f.unlink()
-    order = np.random.default_rng(seed).permutation(len(sources))
+    rng = np.random.default_rng(seed)
+    if by_source:
+        srcs = sorted({str(s_.get("source", s_["ref"])) for s_ in sources})
+        rank = {s_: i for i, s_ in enumerate(np.asarray(srcs, object)[rng.permutation(len(srcs))].tolist())}
+        order = np.array(sorted(range(len(sources)), key=lambda i: (
+            rank[str(sources[i].get("source", sources[i]["ref"]))], str(sources[i].get("screen", "")),
+            float(sources[i].get("frame_time") or 0.0), str(sources[i]["ref"]))), np.int64)
+    else:
+        order = rng.permutation(len(sources))
     items: dict[str, Any] = {}
     for n, k in enumerate(order.tolist()):
         src = dict(sources[k])
@@ -435,14 +446,35 @@ def make_plumebox_sheets(sources: Sequence[Mapping[str, Any]], data_root: str | 
         cv2.imwrite(str(sheets_dir / f"{pid}.jpg"), sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
         items[pid] = {**src, "shape": [int(img.shape[0]), int(img.shape[1])], "grid": [GRID_COLS, GRID_ROWS],
                       "sheet": f"{pid}.jpg", "placement": place}
-    (sheets_dir / "README.txt").write_text(README_PLUMEBOX.format(
+    halves = split_halves(items) if by_source else None
+    readme = README_PLUMEBOX.format(
         name=name, n=len(items), first="0000", last=f"{len(items) - 1:04d}", cols=GRID_COLS, rows=GRID_ROWS,
-        lastcol=COL_NAMES[GRID_COLS - 1], stem=stem))
+        lastcol=COL_NAMES[GRID_COLS - 1], stem=stem)
+    if halves:
+        readme += "\nTwo graders, one half each:\n" + "".join(
+            f"  half {h['half']}: {h['first']} to {h['last']} ({h['n']} sheets)\n" for h in halves)
+    (sheets_dir / "README.txt").write_text(readme)
     key = {"schema": PLUMEBOX_SCHEMA, "what": f"{name} (round 5, ruling 73): id -> source frame.  Builder key; never "
-                                              "shown to the grader.", "seed": seed, "n": len(items), "items": items}
+                                              "shown to the grader.", "seed": seed, "n": len(items),
+           "by_source": bool(by_source), "halves": halves, "items": items}
     key_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.write_text(json.dumps(key, indent=1))
-    return {"sheets": len(items), "dir": str(sheets_dir)}
+    return {"sheets": len(items), "dir": str(sheets_dir), "halves": halves}
+
+
+def split_halves(items: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Ruling 79: the ids (in order) cut in two at the source boundary nearest the middle."""
+    ids = sorted(items)
+    src = [str(items[i].get("source", items[i]["ref"])) for i in ids]
+    cuts = [k for k in range(1, len(ids)) if src[k] != src[k - 1]] or [len(ids) // 2]
+    cut = min(cuts, key=lambda k: (abs(k - len(ids) / 2.0), k))
+    out = []
+    for h, part in (("A", ids[:cut]), ("B", ids[cut:])):
+        if part:
+            out.append({"half": h, "first": part[0], "last": part[-1], "n": len(part),
+                        "sources": len({src[ids.index(i)] for i in part}),
+                        "by_screen": dict(Counter(str(items[i].get("screen", "?")) for i in part))})
+    return out
 
 
 def load_plumebox_answers(paths: Sequence[str | Path], ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
@@ -836,9 +868,13 @@ def cap_elements(metas: Sequence[Mapping[str, Any]], alphas: Mapping[str, np.nda
 
 
 def extract_library(key_path: str | Path, answer_paths: Sequence[str | Path], data_root: str | Path | None,
-                    out_dir: str | Path, *, min_conf: int = 2, cap: int = ELEMENT_CAP_PER_SOURCE) -> dict[str, Any]:
+                    out_dir: str | Path, *, min_conf: int = 2, cap: int = ELEMENT_CAP_PER_SOURCE,
+                    emitters: Sequence[str] | None = ("tailpipe",)) -> dict[str, Any]:
     """Step 2 over a graded plume-box set: an element per accepted region (all of them saved, the rejected ones
-    flagged, each tagged with its emitter), ``library.json`` with the counts and the per-source cap's selection."""
+    flagged, each tagged with its emitter), ``library.json`` with the counts and the per-source cap's selection.
+    Ruling 79: with *emitters* only frames whose graders did not tag another emitter are cut (v1 places tailpipe
+    plumes only; ``stack_skipped``); ``counts["by_behind"]`` -- per graded background, the frames cut and the elements
+    that passed the automatic rejects."""
     key = json.loads(Path(key_path).read_text())
     answers = load_plumebox_answers(answer_paths, key["items"])
     out_dir = Path(out_dir)
@@ -848,9 +884,13 @@ def extract_library(key_path: str | Path, answer_paths: Sequence[str | Path], da
         if reg is None:
             counts["not_boxed"] += 1
             continue
+        if emitters is not None and reg["emitter"] is not None and reg["emitter"] not in emitters:
+            counts[f"{reg['emitter']}_skipped"] += 1
+            continue
         if reg["behind"] == "cluttered":
             counts["cluttered_background"] += 1       # the boundary fill cannot predict it (spike self-test)
             continue
+        counts[f"behind:{reg['behind']}:cut"] += 1
         path = Path(it["path"]) if it.get("path") else Path(data_root or ".") / it["rel"]
         img = cv2.imread(str(path), cv2.IMREAD_COLOR)
         el = extract_plume(img, reg["plume"], reg["exhaust"], reg["vehicle"])
@@ -866,11 +906,13 @@ def extract_library(key_path: str | Path, answer_paths: Sequence[str | Path], da
         els.append(meta)
         counts[f"emitter:{meta['emitter']}"] += 1
         counts["ok" if meta["ok"] else "rejected"] += 1
+        if meta["ok"]:
+            counts[f"behind:{reg['behind']}:ok"] += 1
         for r in meta["rejects"]:
             counts[f"reject:{r}"] += 1
     selected = cap_elements(els, alphas, cap)
     counts["selected"] = len(selected)
-    lib = {"schema": "asg.r5_library/1", "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "counts": dict(counts),
+    lib = {"schema": PL.LIBRARY_SCHEMA, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "counts": dict(counts),
            "thresholds": REJECT, "element_cap_per_source": cap, "elements": [m["id"] for m in els],
            "selected": selected, "tailpipe": [m["id"] for m in els if m["emitter"] == "tailpipe"]}
     (out_dir / "library.json").write_text(json.dumps(lib, indent=1))
@@ -882,8 +924,8 @@ def extract_library(key_path: str | Path, answer_paths: Sequence[str | Path], da
 # --------------------------------------------------------------------------- #
 
 def composite(bg: np.ndarray, alpha: np.ndarray, s_lin: np.ndarray, xy: tuple[int, int]) -> np.ndarray:
-    """*alpha* (h x w) with smoke colour *s_lin* (linear BGR) over *bg* (BGR uint8) with its top-left at *xy*
-    (clipped), in linear light."""
+    """*alpha* (h x w) with smoke colour *s_lin* (linear BGR: one colour, or an h x w x 3 field) over *bg* (BGR
+    uint8) with its top-left at *xy* (clipped), in linear light."""
     out = C.to_linear(bg).copy()
     h, w = alpha.shape
     x, y = xy
@@ -891,30 +933,34 @@ def composite(bg: np.ndarray, alpha: np.ndarray, s_lin: np.ndarray, xy: tuple[in
     if bx1 <= bx0 or by1 <= by0:
         return bg.copy()
     a = alpha[by0 - y:by1 - y, bx0 - x:bx1 - x, None]
-    out[by0:by1, bx0:bx1] = a * np.asarray(s_lin, np.float32) + (1 - a) * out[by0:by1, bx0:bx1]
+    s_ = np.asarray(s_lin, np.float32)
+    if s_.ndim == 3:
+        s_ = s_[by0 - y:by1 - y, bx0 - x:bx1 - x]
+    out[by0:by1, bx0:bx1] = a * s_ + (1 - a) * out[by0:by1, bx0:bx1]
     return np.clip(C.to_srgb(out), 0, 255).astype(np.uint8)
 
 
-def relit_colour(meta: Mapping[str, Any], frame: np.ndarray, rect: Sequence[int]) -> np.ndarray:
-    """The element's smoke colour in another scene: its albedo against its source scene's light, times the target
-    scene's light (soot: the ambient; mist: the local light, as at extraction)."""
+def relit_colour(meta: Mapping[str, Any], frame: np.ndarray, rect: Sequence[int],
+                 s_field: np.ndarray | None = None) -> np.ndarray:
+    """The element's smoke colour in another scene, as generator 5.0.0 relights it
+    (:func:`.plume_library.relit_field`): its albedo against its source scene's light, times the target scene's
+    light (soot: the ambient; mist: the local light around *rect*).  *s_field*: the colour field as placed (linear;
+    default: the element's mean colour)."""
     amb = C.ambient_light(frame)
-    grey = np.full(3, float(amb["y"]), np.float32)
-    amb_rgb = 0.75 * grey + 0.25 * np.asarray(amb["rgb"], np.float32)
-    src_light = max(float(meta["ambient_y"]), 1e-4)
-    albedo = float(np.mean(meta["s_rgb"])) / src_light
-    if meta["polarity"] == "light":
-        light = max(float(amb["y"]) * C.local_shade(frame, rect, amb), float(amb["y"]))
-        albedo = min(albedo, 1.0)
-        return (albedo * light * amb_rgb / max(float(amb_rgb.mean()), 1e-6)).astype(np.float32)
-    return (min(albedo, 0.5) * amb_rgb).astype(np.float32)
+    pol = str(meta["polarity"])
+    shade = C.local_shade(frame, rect, amb) if pol == "light" else 1.0
+    s_ = np.asarray(meta["s_rgb"] if s_field is None else s_field, np.float32)
+    return PL.relit_field(s_, float(meta["ambient_y"]), pol, amb["rgb"], float(amb["y"]), float(amb["sky_y"]),
+                          shade, C.MIST_ALBEDO[1])
 
 
 README_ELEMENTS = """{name}: {n} smoke elements e_{first}-e_{last}, one row per element, {per} rows per sheet, ids only.
 
-Each row: (1) the source crop the element was cut from; (2) the element alone over mid-grey; (3) and (4) the element
-placed behind a vehicle in two other road frames.  The element is the smoke only: its shape and density come from the
-photo in (1); its colour and brightness are re-lit to each scene.
+Each row: (1) the source crop the element was cut from; (2) the element alone over mid-grey, in its own colour as
+cut; (3) and (4) the element placed at the tailpipe of a rear-view vehicle in two other road frames, as the training
+generator places it (scaled to the vehicle, no smoke above the bumper line over the vehicle).  The element is the
+smoke only: its shape and density come from the photo in (1); in (3) and (4) its colour and brightness are re-lit to
+each scene.  Judge the smoke and the cut-out, not the placement.
 
 For every id answer:
   verdict  "pass"     looks like a real vehicle-exhaust plume and a clean cut-out (no background objects, edges,
@@ -940,45 +986,49 @@ def _fit(img: np.ndarray, w: int, h: int) -> np.ndarray:
 
 
 def place_behind(meta: Mapping[str, Any], alpha: np.ndarray, frame: np.ndarray,
-                 box: Mapping[str, Any]) -> np.ndarray:
-    """The element behind the rear source vehicle *box* of *frame*: scaled so its source vehicle's width (else
-    its own width) matches the box's, the anchor at the box's bottom, a quarter in from its tailpipe side."""
-    bw = float(box["w"])
-    vr = meta.get("vehicle_rect")
-    ref = float(vr[2] - vr[0]) if vr else float(alpha.shape[1])
-    s = max(0.05, min(4.0, bw / max(ref, 1.0)))
-    a = cv2.resize(alpha, (max(2, int(round(alpha.shape[1] * s))), max(2, int(round(alpha.shape[0] * s)))),
-                   interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
-    ax, ay = float(meta["anchor"][0]) * s, float(meta["anchor"][1]) * s
-    if meta["direction"][0] < 0:          # the plume trails left: the tailpipe on the box's left quarter
-        tx = float(box["x"]) + 0.25 * bw
-    else:
-        tx = float(box["x"]) + 0.75 * bw
-    ty = float(box["y"]) + 0.95 * float(box["h"])
-    xy = (int(round(tx - ax)), int(round(ty - ay)))
-    s_lin = relit_colour(meta, frame, (int(box["x"]), int(box["y"]), int(box["x"] + bw), int(box["y"] + box["h"])))
-    return composite(frame, a, s_lin, xy)
+                 box: Mapping[str, Any], rng: np.random.Generator | None = None) -> np.ndarray:
+    """The element behind the rear source vehicle *box* (``x`` / ``y`` / ``w`` / ``h``, ``vehicle_type``) of
+    *frame*, placed as generator 5.0.0 places it (:mod:`.plume_library`): its source vehicle's width onto the box's,
+    in its own direction (no flip, no turn), its anchor on the tailpipe point on the side it trails to, nothing above
+    the bumper line inside the box's x-range, its colour field relit to the scene."""
+    rng = rng if rng is not None else np.random.default_rng(0)
+    b = (float(box["x"]), float(box["y"]), float(box["w"]), float(box["h"]))
+    vt = box.get("vehicle_type") or "car"
+    scale, _by = PL.element_scale(meta, alpha.shape, b[2])
+    side = 1.0 if float(meta["direction"][0]) >= 0.0 else -1.0
+    target = PL.tailpipe_target(b, "r", side, vt, rng)
+    placed = PL.place_element(alpha, meta, frame.shape[:2], target, scale, False, 0.0)
+    if placed is None:
+        return frame.copy()
+    a, s_w, xy, _d = placed
+    a = a * PL.bumper_weight(a.shape, xy, b, PL.bumper_line(vt))
+    ys, xs = np.nonzero(a >= C.LABEL_MIN_ALPHA)
+    rect = ((xy[0] + int(xs.min()), xy[1] + int(ys.min()), xy[0] + int(xs.max()) + 1, xy[1] + int(ys.max()) + 1)
+            if len(xs) else (int(b[0]), int(b[1]), int(b[0] + b[2]), int(b[1] + b[3])))
+    return composite(frame, a, relit_colour(meta, frame, rect, s_w), xy)
 
 
 def make_element_sheets(lib_dir: str | Path, cache_dir: str | Path, sheets_dir: str | Path, key_path: str | Path, *,
                         data_root: str | Path | None = None, only_ok: bool = True, seed: int = 7,
-                        per_sheet: int = 6, name: str = "elements") -> dict[str, Any]:
+                        per_sheet: int = 6, name: str = "elements",
+                        emitters: Sequence[str] | None = ("tailpipe",)) -> dict[str, Any]:
     """Step 3: element QA sheets (README_ELEMENTS) and their key.  Backgrounds: train frames of the cache with a
     by-eye ``r`` source vehicle."""
     lib_dir, sheets_dir, key_path = Path(lib_dir), Path(sheets_dir), Path(key_path)
     manifest = C.load_cache_manifest(cache_dir)
     root = Path(data_root) if data_root else Path(str(manifest.get("data_root") or C.DEFAULT_DATA_ROOT))
     metas = [json.loads(p.read_text()) for p in sorted((lib_dir / "elements").glob("*.json"))]
-    if only_ok:
-        sel = set(json.loads((lib_dir / "library.json").read_text()).get("selected") or [])
-        metas = [m for m in metas if m["ok"] and m["id"] in sel]
+    if only_ok:  # ruling 79: everything that survives the automatic rejects (the per-source cap comes after QA)
+        metas = [m for m in metas if m["ok"]]
+    if emitters is not None:
+        metas = [m for m in metas if m.get("emitter") in emitters]
     bgs = []
     for r in C._iter_jsonl(Path(cache_dir) / "backgrounds.jsonl"):
         if r["split"] != "train":
             continue
         for d in r["detections"]:
             if d.get("view_label") == "r" and not d.get("ego") and d["bbox"]["w"] >= 60:
-                bgs.append((r["rel"], d["bbox"]))
+                bgs.append((r["rel"], dict(d["bbox"], vehicle_type=d.get("vehicle_type"))))
                 break
     rng = np.random.default_rng(seed)
     order = rng.permutation(len(metas))
@@ -995,14 +1045,16 @@ def make_element_sheets(lib_dir: str | Path, cache_dir: str | Path, sheets_dir: 
         src = cv2.imread(str(lib_dir / "elements" / f"{m['id']}_src.jpg"), cv2.IMREAD_COLOR)
         g_s = min(1.0, 0.8 * min(grey.shape[1] / a.shape[1], grey.shape[0] / a.shape[0]))
         ag = cv2.resize(a, (max(2, int(a.shape[1] * g_s)), max(2, int(a.shape[0] * g_s))), interpolation=cv2.INTER_AREA)
-        on_grey = composite(grey, ag, relit_colour(m, grey, (0, 0, grey.shape[1], grey.shape[0])),
+        own = cv2.resize(np.asarray(m["s_field"], np.float32), (ag.shape[1], ag.shape[0]),
+                         interpolation=cv2.INTER_LINEAR)  # over grey: its own colour, as cut (not relit)
+        on_grey = composite(grey, ag, own,
                             ((grey.shape[1] - ag.shape[1]) // 2, (grey.shape[0] - ag.shape[0]) // 2))
         panels = [_fit(src, PW, PH), _fit(on_grey, PW, PH)]
         used = []
         for j in rng.choice(len(bgs), size=2, replace=False).tolist():
             rel, box = bgs[j]
             fr = cv2.imread(str(root / rel), cv2.IMREAD_COLOR)
-            comp = place_behind(m, a, fr, box)
+            comp = place_behind(m, a, fr, box, rng)
             cx, cy = box["x"] + box["w"] / 2.0, box["y"] + box["h"]
             span = 2.2 * max(box["w"], box["h"])
             wx0, wy0 = int(max(0, cx - span)), int(max(0, cy - 1.4 * span))
@@ -1032,6 +1084,166 @@ def make_element_sheets(lib_dir: str | Path, cache_dir: str | Path, sheets_dir: 
 
 
 # --------------------------------------------------------------------------- #
+# 4. stand-in library (generator 5.0.0 before the real library: tests and smoke renders only)
+# --------------------------------------------------------------------------- #
+
+def standin_alpha(rng: np.random.Generator, h: int = 120, w: int = 220) -> np.ndarray:
+    """A procedural plume-shaped alpha (for stand-ins and tests only, never for training): leaving its left end,
+    widening, rising a little and thinning to the right, with smooth turbulence."""
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    t = xx / float(w)
+    cy = h * (0.70 - 0.30 * t * float(rng.uniform(0.4, 1.4)))
+    sig = h * (0.05 + 0.20 * t)
+    a = np.exp(-0.5 * ((yy - cy) / sig) ** 2) * (1.0 - t) ** 0.8 * np.clip(t * 14.0, 0.0, 1.0)
+    noise = cv2.GaussianBlur(rng.standard_normal((h, w)).astype(np.float32), (0, 0), max(2.0, 0.04 * w))
+    noise /= max(float(noise.std()), 1e-6)
+    a = a * np.clip(1.0 + 0.35 * noise, 0.2, 1.8)
+    return np.clip(a / max(float(a.max()), 1e-6) * float(rng.uniform(0.55, 0.85)), 0.0, 1.0).astype(np.float32)
+
+
+def standin_frame(rng: np.random.Generator, alpha: np.ndarray, polarity: str, side: float = 1.0,
+                  shape: Sequence[int] = (360, 480), plume_scale: float = 1.6) -> dict[str, Any]:
+    """A synthetic frame with a known plume, for a stand-in element: a smooth sky and road, a rear-view vehicle,
+    *alpha* (its left end the exhaust; mirrored for *side* -1) composited in linear light from its tailpipe with a
+    soot (``"dark"``) or mist (``"light"``) colour lit by the scene, *plume_scale* x the vehicle's width long (the real
+    round-5 cuts: 1.57 at the median); the grid cells a grader would give."""
+    H, W = int(shape[0]), int(shape[1])
+    hz = float(rng.uniform(0.36, 0.46))
+    yy = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None, None]
+    sky = np.array([205, 190, 175], np.float32) * (0.92 + 0.08 * yy / hz)
+    road = np.array([112, 110, 108], np.float32) * float(rng.uniform(0.8, 1.15)) * (1.05 - 0.15 * (yy - hz) / (1 - hz))
+    img = np.where(yy < hz, sky, road) * np.ones((1, W, 1), np.float32)
+    low = cv2.GaussianBlur(rng.standard_normal((H, W)).astype(np.float32), (0, 0), 25.0)
+    img += 1.0 * (low / max(float(low.std()), 1e-6))[..., None]
+    bw = int(W * float(rng.uniform(0.20, 0.28)))
+    bh = int(0.8 * bw)
+    bx = int(W * float(rng.uniform(0.15, 0.6) if side > 0 else rng.uniform(0.35, 0.75)) - bw / 2)
+    by = int(H * float(rng.uniform(0.74, 0.82))) - bh
+    body = float(rng.uniform(40, 80))
+    img[by:by + int(0.82 * bh), bx:bx + bw] = body
+    img[by + int(0.08 * bh):by + int(0.35 * bh), bx + int(0.12 * bw):bx + int(0.88 * bw)] = body + 40
+    for wx in (bx + int(0.05 * bw), bx + int(0.78 * bw)):
+        img[by + int(0.70 * bh):by + bh, wx:wx + int(0.17 * bw)] = 25.0
+    img = np.clip(img, 0, 255).astype(np.uint8)
+    lin = C.to_linear(img)
+    a = alpha if side > 0 else alpha[:, ::-1]
+    s = float(plume_scale) * bw / float(a.shape[1])
+    a = cv2.resize(a, (max(4, int(a.shape[1] * s)), max(4, int(a.shape[0] * s))), interpolation=cv2.INTER_AREA)
+    col = np.argmax(a.max(0) > 0.05) if side > 0 else a.shape[1] - 1 - np.argmax(a.max(0)[::-1] > 0.05)
+    row = int(np.argmax(a[:, col]))
+    tx = bx + (0.8 if side > 0 else 0.2) * bw
+    ty = by + 0.88 * bh
+    x0, y0 = int(round(tx - col)), int(round(ty - row))
+    A = np.zeros((H, W), np.float32)
+    sx0, sy0, sx1, sy1 = max(0, x0), max(0, y0), min(W, x0 + a.shape[1]), min(H, y0 + a.shape[0])
+    A[sy0:sy1, sx0:sx1] = a[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0]
+    A[:by + int(0.85 * bh), bx:bx + bw] = 0.0                     # nothing over the body above the bumper
+    amb = C.ambient_light(img)
+    if polarity == "dark":
+        S = SOOT_ALBEDO_MID * float(amb["y"]) * np.ones(3, np.float32)
+    else:
+        S = MIST_ALBEDO_MID * float(np.quantile(C.luma(lin * 255.0) / 255.0, 0.98)) * np.ones(3, np.float32)
+    out = A[..., None] * S + (1.0 - A[..., None]) * lin
+    out = C.to_srgb(out) + rng.normal(0.0, 1.2, out.shape).astype(np.float32)
+    img = np.clip(out + 0.5, 0, 255).astype(np.uint8)
+    cells = {(c, r) for c in range(GRID_COLS) for r in range(GRID_ROWS)
+             if (A[slice(*cell_rect((c, r), (H, W))[1::2]), slice(*cell_rect((c, r), (H, W))[0::2])] > 0.03).any()}
+    veh = set()
+    for c in range(GRID_COLS):
+        for r in range(GRID_ROWS):
+            cx0, cy0, cx1, cy1 = cell_rect((c, r), (H, W))
+            ov = max(0, min(cx1, bx + bw) - max(cx0, bx)) * max(0, min(cy1, by + bh) - max(cy0, by))
+            if ov > 0.25 * (cx1 - cx0) * (cy1 - cy0):
+                veh.add((c, r))
+    ex = (min(GRID_COLS - 1, int(tx * GRID_COLS / W)), min(GRID_ROWS - 1, int(ty * GRID_ROWS / H)))
+    return {"img": img, "alpha": A, "plume": cells | {ex}, "exhaust": ex, "vehicle": veh,
+            "box": [bx, by, bw, bh], "polarity": polarity, "s_lin": S, "tailpipe": (tx, ty),
+            "ambient_y": float(amb["y"])}
+
+
+def truth_element(fr: Mapping[str, Any]) -> dict[str, Any]:
+    """The element a perfect cut of a :func:`standin_frame` would give (its true alpha and colour), in
+    :func:`extract_region`'s output form."""
+    A = fr["alpha"]
+    ys, xs = np.nonzero(A > 0.01)
+    H, W = A.shape
+    x0, y0 = max(0, int(xs.min()) - 2), max(0, int(ys.min()) - 2)
+    x1, y1 = min(W, int(xs.max()) + 3), min(H, int(ys.max()) + 3)
+    a = A[y0:y1, x0:x1].astype(np.float32)
+    tx, ty = fr["tailpipe"]
+    ax, ay = float(np.clip(tx - x0, 0, x1 - x0 - 1)), float(np.clip(ty - y0, 0, y1 - y0 - 1))
+    gy, gx = np.mgrid[0:a.shape[0], 0:a.shape[1]]
+    wsum = float(a.sum()) + 1e-9
+    d = np.array([float((gx * a).sum()) / wsum - ax, float((gy * a).sum()) / wsum - ay])
+    d = d / (float(np.linalg.norm(d)) + 1e-9)
+    S = np.asarray(fr["s_lin"], np.float32)
+    bx, by, bw, bh = fr["box"]
+    return {"ok": True, "rejects": [], "metrics": {"truth": True}, "alpha": a, "rect": [x0, y0, x1, y1],
+            "anchor": [round(ax, 2), round(ay, 2)], "direction": [round(float(v), 4) for v in d],
+            "polarity": fr["polarity"], "s_rgb": [round(float(v), 5) for v in S],
+            "s_field": np.round(np.broadcast_to(S, (8, 8, 3)), 5).tolist(), "s_prior": [round(float(v), 5) for v in S],
+            "ambient_y": round(float(fr["ambient_y"]), 5), "vehicle_rect": [int(bx), int(by), int(bx + bw), int(by + bh)],
+            "frame_shape": [H, W]}
+
+
+def make_standin_library(out_dir: str | Path, alphas: Sequence[np.ndarray] | None = None, *, n: int = 12,
+                         seed: int = 11, per_source: int = 2, light_share: float = 0.3,
+                         min_val_sources: int = 1, extract: bool = True, plume_scale: float = 1.6) -> dict[str, Any]:
+    """A STAND-IN real-plume library (schema-identical to :func:`extract_library`'s; screen ``standin``): *n*
+    elements cut by :func:`extract_plume` from :func:`standin_frame` composites of *alphas* (cycled; default
+    :func:`standin_alpha` shapes), *per_source* per source, sources named so both splits
+    (:func:`.plume_library.element_split`) get at least *min_val_sources* / one.  Without *extract* each element is
+    the composite's truth (:func:`truth_element`) instead of its cut.  For tests and smoke renders of generator 5.0.0
+    before the real library exists -- never for training."""
+    out_dir = Path(out_dir)
+    rng = np.random.default_rng(seed)
+    n_src = max(2, -(-int(n) // max(1, per_source)))
+    names, i = {"train": [], "val": []}, 0
+    while len(names["val"]) < min_val_sources or len(names["train"]) + len(names["val"]) < n_src \
+            or not names["train"]:
+        nm = f"standin:{seed}:{i:04d}"
+        names[PL.element_split(nm)].append(nm)
+        i += 1
+    sources = (names["val"][:min_val_sources]
+               + names["train"][:max(1, n_src - min_val_sources)])[:max(n_src, min_val_sources + 1)]
+    els, alphas_by, counts = [], {}, Counter()
+    k = tries = 0
+    while len(els) < n and tries < 6 * n:
+        tries += 1
+        src = sources[(len(els) // max(1, per_source)) % len(sources)]
+        alpha = alphas[k % len(alphas)] if alphas else standin_alpha(rng)
+        k += 1
+        pol = "light" if rng.random() < light_share else "dark"
+        side = 1.0 if rng.random() < 0.5 else -1.0
+        fr = standin_frame(rng, alpha, pol, side, plume_scale=plume_scale)
+        el = (extract_plume(fr["img"], fr["plume"], fr["exhaust"], fr["vehicle"]) if extract
+              else truth_element(fr))
+        if "alpha" not in el or not el["ok"]:
+            counts["rejected"] += 1
+            continue
+        el["emitter"], el["emitter_by"], el["behind"] = "tailpipe", "standin", "plain"
+        eid = f"z_{len(els):04d}"
+        ok_png, buf = cv2.imencode(".png", fr["img"])
+        meta = save_element(el, out_dir / "elements", eid, {
+            "source": src, "screen": "standin", "ref": f"standin:{eid}", "element_cap": per_source,
+            "sha256": hashlib.sha256(buf.tobytes()).hexdigest() if ok_png else "", "polarity_drawn": pol,
+            "truth_box": fr["box"]}, fr["img"])
+        alphas_by[eid] = el["alpha"]
+        els.append(meta)
+        counts["ok"] += 1
+        counts[f"polarity:{meta['polarity']}"] += 1
+    lib = {"schema": PL.LIBRARY_SCHEMA, "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "standin": True,
+           "cut": "extract_plume" if extract else "truth",
+           "what": "STAND-IN library (synthetic composites, real_plumes.make_standin_library): tests and smoke "
+                   "renders only, never training", "seed": int(seed), "counts": dict(counts),
+           "thresholds": REJECT, "elements": [m["id"] for m in els], "selected": [m["id"] for m in els],
+           "tailpipe": [m["id"] for m in els]}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "library.json").write_text(json.dumps(lib, indent=1))
+    return lib
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -1052,6 +1264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--key", required=True)
     b.add_argument("--name", default="plumebox")
     b.add_argument("--stem", default="plumebox", help="answer file stem (_grader/r5/<stem>_<grader>.json)")
+    b.add_argument("--by-source", action="store_true", help="ruling 79: sources together, two halves")
     e = sub.add_parser("extract")
     e.add_argument("--key", required=True)
     e.add_argument("--answers", nargs="+", required=True)
@@ -1065,7 +1278,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     q.add_argument("--key", required=True)
     q.add_argument("--data-root", default=None)
     q.add_argument("--all", action="store_true", help="include the automatically rejected elements")
+    z = sub.add_parser("standin", help="a STAND-IN library (synthetic composites) for tests and smoke renders")
+    z.add_argument("--out", required=True)
+    z.add_argument("--cache", default=None, help="take the alpha shapes from this cache's smoke elements")
+    z.add_argument("--n", type=int, default=24)
+    z.add_argument("--seed", type=int, default=11)
+    z.add_argument("--per-source", type=int, default=2)
+    z.add_argument("--truth", action="store_true", help="the composites' true alpha, not their cut")
     a = p.parse_args(argv)
+    if a.cmd == "standin":
+        shapes = None
+        if a.cache:
+            man = C.load_cache_manifest(a.cache)
+            el_root = Path(str(man.get("elements_dir") or a.cache))
+            rows = [r for r in C._iter_jsonl(Path(a.cache) / "elements.jsonl") if r.get("kind") != "black"]
+            rng = np.random.default_rng(a.seed)
+            shapes = []
+            for j in rng.permutation(len(rows))[:4 * a.n].tolist():
+                rgba = cv2.imread(str(el_root / rows[j]["file"]), cv2.IMREAD_UNCHANGED)
+                if rgba is None or rgba.ndim != 3 or rgba.shape[2] != 4 or min(rgba.shape[:2]) < 24:
+                    continue
+                al = rgba[..., 3].astype(np.float32) / 255.0
+                al = np.clip(al / max(float(np.quantile(al[al > 0.02], 0.98)) if (al > 0.02).any() else 1.0, 1e-3)
+                             * float(rng.uniform(0.5, 0.85)), 0, 1)
+                shapes.append(al)
+                if len(shapes) >= 2 * a.n:
+                    break
+        print(json.dumps(make_standin_library(a.out, shapes, n=a.n, seed=a.seed, per_source=a.per_source,
+                                              extract=not a.truth)["counts"]))
+        return 0
     if a.cmd == "pool":
         spec_path = Path(a.spec)
         pool = select_pool(json.loads(spec_path.read_text())["screens"], spec_path.parent, box_cap=a.box_cap)
@@ -1075,7 +1316,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif a.cmd == "plumebox":
         src = json.loads(Path(a.sources).read_text())
         frames = src["frames"] if isinstance(src, dict) else src
-        print(json.dumps(make_plumebox_sheets(frames, a.data_root, a.sheets, a.key, name=a.name, stem=a.stem)))
+        print(json.dumps(make_plumebox_sheets(frames, a.data_root, a.sheets, a.key, name=a.name, stem=a.stem,
+                                              by_source=a.by_source)))
     elif a.cmd == "extract":
         print(json.dumps(extract_library(a.key, a.answers, a.data_root, a.out, min_conf=a.min_conf)["counts"]))
     else:

@@ -193,7 +193,7 @@ def test_extract_library_end_to_end(tmp_path):
     per-source selection; a cluttered background is not extracted."""
     _bg, img, _alpha, cells = _scene(np.asarray((0.01, 0.01, 0.012), np.float32))
     srcs = []
-    for n in range(2):
+    for n in range(3):
         path = tmp_path / f"f{n}.png"
         cv2.imwrite(str(path), img)
         srcs.append({"ref": f"s2:s_{n:04d}", "path": str(path), "sha256": RP._sha256(path), "source": "v1"})
@@ -204,12 +204,57 @@ def test_extract_library_end_to_end(tmp_path):
     ans = {"p_0000": {"status": "ok", "plume_cells": [rng], "exhaust_cell": "G6", "vehicle_cells": [],
                       "emitter": "tailpipe", "behind": "plain", "conf": 3},
            "p_0001": {"status": "ok", "plume_cells": [rng], "exhaust_cell": "G6", "vehicle_cells": [],
-                      "emitter": "tailpipe", "behind": "cluttered", "conf": 3}}
+                      "emitter": "tailpipe", "behind": "cluttered", "conf": 3},
+           "p_0002": {"status": "ok", "plume_cells": [rng], "exhaust_cell": "G6", "vehicle_cells": [],
+                      "emitter": "stack", "behind": "plain", "conf": 3}}
     (tmp_path / "a.json").write_text(json.dumps({"grader": "A", "items": ans}))
     lib = RP.extract_library(tmp_path / "key.json", [tmp_path / "a.json"], None, tmp_path / "lib")
     assert lib["counts"]["cluttered_background"] == 1 and lib["counts"]["ok"] == 1
+    assert lib["counts"]["stack_skipped"] == 1 and lib["counts"]["behind:plain:cut"] == 1     # ruling 79: tailpipe only
+    assert lib["counts"]["behind:plain:ok"] == 1 and lib["schema"] == RP.PL.LIBRARY_SCHEMA
     assert lib["selected"] == lib["elements"] == lib["tailpipe"] and len(lib["selected"]) == 1
     meta = json.loads((tmp_path / "lib" / "elements" / f"{lib['selected'][0]}.json").read_text())
     assert meta["schema"] == RP.ELEMENT_SCHEMA and meta["emitter"] == "tailpipe" and meta["behind"] == "plain"
     a16 = cv2.imread(str(tmp_path / "lib" / "elements" / meta["alpha_file"]), cv2.IMREAD_UNCHANGED)
     assert a16.dtype == np.uint16 and a16.shape == (meta["rect"][3] - meta["rect"][1], meta["rect"][2] - meta["rect"][0])
+
+
+def test_plumebox_sheets_by_source_split_in_halves(tmp_path):
+    """Ruling 79: a source's frames are numbered together and the two halves meet at a source boundary."""
+    srcs = []
+    for n, (src, k) in enumerate([("a", 3), ("b", 1), ("c", 4), ("d", 2)]):
+        for j in range(k):
+            path = tmp_path / f"{src}{j}.png"
+            cv2.imwrite(str(path), np.full((40, 60, 3), 10 * n + j, np.uint8))
+            srcs.append({"ref": f"s2:{src}{j}", "path": str(path), "source": src, "screen": "s2", "frame_time": j})
+    out = RP.make_plumebox_sheets(srcs, None, tmp_path / "sheets", tmp_path / "key.json", by_source=True)
+    key = json.loads((tmp_path / "key.json").read_text())["items"]
+    order = [key[f"p_{i:04d}"]["source"] for i in range(10)]
+    assert all(order[i] == order[i + 1] or order[i] not in order[i + 1:] for i in range(9))   # sources contiguous
+    a, b = out["halves"]
+    assert a["n"] + b["n"] == 10 and a["last"] < b["first"]
+    assert key[a["last"]]["source"] != key[b["first"]]["source"] and abs(a["n"] - 5) <= 2
+    assert "half A" in (tmp_path / "sheets" / "README.txt").read_text()
+
+
+def test_standin_library_is_a_loadable_library_in_both_splits(tmp_path):
+    """Generator 5.0.0's stand-in library (tests and smoke renders only): schema-identical to a cut one, every
+    element tailpipe and placeable, sources in both splits; the truth mode keeps each composite's true alpha."""
+    lib = RP.make_standin_library(tmp_path / "lib", n=6, seed=2, per_source=2, extract=False, min_val_sources=1)
+    assert lib["standin"] and lib["cut"] == "truth" and len(lib["selected"]) == 6
+    L = RP.PL.PlumeLibrary(tmp_path / "lib")
+    assert len(L) == 6 and {r["split"] for r in L.records} == {"train", "val"}
+    for r in L.records:
+        m = r["meta"]
+        a = L.alpha(r)
+        assert m["emitter"] == "tailpipe" and m["source"]["screen"] == "standin" and m["vehicle_rect"]
+        ax, ay = m["anchor"]
+        assert 0 <= ax < a.shape[1] and 0 <= ay < a.shape[0] and abs(np.hypot(*m["direction"]) - 1.0) < 1e-3
+    # the same frame, cut: a smooth scene, a light plume -- the matte recovers it
+    rng = np.random.default_rng(4)
+    fr = RP.standin_frame(rng, RP.standin_alpha(rng), "light", 1.0)
+    el = RP.extract_plume(fr["img"], fr["plume"], fr["exhaust"], fr["vehicle"])
+    x0, y0, x1, y1 = el["rect"]
+    t = fr["alpha"][y0:y1, x0:x1]
+    sup = (t > 0.02) | (el["alpha"] > 0.02)
+    assert el["polarity"] == "light" and float(np.corrcoef(t[sup], el["alpha"][sup])[0, 1]) > 0.7
