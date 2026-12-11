@@ -152,6 +152,29 @@ class FinetuneConfig:
     #: NCC audit JSON (``audit`` subcommand output) to record in the manifest;
     #: training refuses to start if it flagged anything.
     ncc_audit: str | None = None
+    #: Phase 4 (pools ``corpus`` / ``corpus_neg``): the evaluation protocol, the
+    #: QA'd corpus-mask manifest, and the protocol fold this model will be scored
+    #: on (-1 = train on every tuning fold; only for a ship candidate after CV).
+    protocol: str = ""
+    corpus_manifest: str = ""
+    heldout_fold: int | None = None
+    #: ``score``: keep the guard-passing epoch with the best selection score (needs
+    #: real inner-validation).  ``last_eligible``: a fixed schedule; keep the last
+    #: epoch that passes the synthetic guards -- nothing from the corpus selects.
+    select: str = "score"
+    #: Share of vehicle-box windows cut from the stack region instead of the exhaust ROI.
+    stack_share: float = 0.0
+    #: Keep only hard-negative windows at least this close to firing under the shipped model.
+    neg_min_closeness: float = 0.0
+    #: The synthetic curriculum: ``smoke_synth`` (the on-disk 2.0.0 set at
+    #: ``synth_root``, verified against the base checkpoint) or ``composite``
+    #: (smoke_synth v3 from :mod:`.composite_dataset`, generated on the fly from
+    #: ``composite_cache``; the guards are then measured on its validation split).
+    synth_source: str = "smoke_synth"
+    composite_cache: str = ""
+    composite_train: int = 2800
+    composite_val: int = 700
+    composite_cver_share: float | None = None
 
     def __post_init__(self) -> None:
         FD.validate_tag(self.tag)
@@ -174,6 +197,19 @@ class FinetuneConfig:
             raise ValueError(f"init must be 'base' or 'scratch', got {self.init!r}")
         if self.init == "scratch" and (self.l2sp > 0 or self.freeze_encoder_epochs > 0):
             raise ValueError("--l2sp / --freeze-encoder-epochs anchor to the base weights; meaningless from scratch")
+        if self.synth_source not in {"smoke_synth", "composite"}:
+            raise ValueError(f"synth_source must be 'smoke_synth' or 'composite', got {self.synth_source!r}")
+        if self.synth_source == "composite" and not self.composite_cache:
+            raise ValueError("--synth-source composite needs --composite-cache")
+        if self.select not in {"score", "last_eligible"}:
+            raise ValueError(f"select must be 'score' or 'last_eligible', got {self.select!r}")
+        if set(self.pools) & set(FD.CORPUS_POOLS):
+            if self.heldout_fold is None or not -1 <= int(self.heldout_fold) < FD.K_FOLDS:
+                raise ValueError("corpus pools need --heldout-fold 0..K-1 (or -1 for every tuning fold)")
+            if not self.protocol or not self.corpus_manifest:
+                raise ValueError("corpus pools need --protocol and --corpus-manifest")
+        elif self.heldout_fold is not None:
+            raise ValueError("--heldout-fold only applies to the corpus pools")
 
 
 # --------------------------------------------------------------------------- #
@@ -438,24 +474,60 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
     # ---- synthetic -------------------------------------------------------- #
     synth_root = Path(cfg.synth_root)
     synth_check: dict[str, Any] = {"skipped": "base checkpoint has no dataset_manifest"}
-    if base_manifest:
-        synth_check = verify_synth(synth_root, base_manifest)
-    synth_train = SmokeSegDataset(synth_root, "train", augment=True, limit=cfg.limit_synth, seed=cfg.seed)
-    synth_val = SmokeSegDataset(synth_root, "val", augment=False, limit=cfg.limit_val, seed=cfg.seed + 1)
-    val_kinds = _val_kinds(synth_val)
+    if cfg.synth_source == "composite":
+        from .composite_dataset import CompositeDataset  # noqa: PLC0415
+
+        opts = {} if cfg.composite_cver_share is None else {"cver_share": cfg.composite_cver_share}
+        synth_train = CompositeDataset(cfg.composite_cache, "train", length=cfg.limit_synth or cfg.composite_train,
+                                       seed=cfg.seed, resample_each_epoch=True, **opts)
+        synth_val = CompositeDataset(cfg.composite_cache, "val", length=cfg.limit_val or cfg.composite_val,
+                                     seed=cfg.seed + 1, **opts)
+        synth_check = {"skipped": "synth_source=composite: generated on the fly, not the base model's set",
+                       "composite": {"train": synth_train.manifest(), "val": synth_val.manifest()}}
+        val_kinds = synth_val.kinds()
+    else:
+        if base_manifest:
+            synth_check = verify_synth(synth_root, base_manifest)
+        synth_train = SmokeSegDataset(synth_root, "train", augment=True, limit=cfg.limit_synth, seed=cfg.seed)
+        synth_val = SmokeSegDataset(synth_root, "val", augment=False, limit=cfg.limit_val, seed=cfg.seed + 1)
+        val_kinds = _val_kinds(synth_val)
 
     # ---- real ------------------------------------------------------------- #
     splits = FD.load_splits(Path(cfg.splits))
     data_root = Path(cfg.data_root)
     pools = tuple(p for p in FD.POOLS if p in cfg.pools)
-    train_by_pool: dict[str, list[FD.RealRecord]] = {}
+    train_by_pool: dict[str, list[Any]] = {}
+    corpus: dict[str, list[Any]] = {}
+    corpus_meta: dict[str, Any] = {}
+    if set(pools) & set(FD.CORPUS_POOLS):
+        from . import corpus_masks as CM  # noqa: PLC0415
+        from . import protocol as PR  # noqa: PLC0415
+
+        proto = PR.load_protocol(Path(cfg.protocol))
+        man = CM.load_manifest(Path(cfg.corpus_manifest))
+        held = None if int(cfg.heldout_fold) < 0 else int(cfg.heldout_fold)
+        corpus = FD.select_corpus_records(proto, man, splits, data_root, held, cfg.neg_min_closeness)
+        corpus_meta = {
+            "protocol": {"path": Path(cfg.protocol).name, "sha256": FD.sha256_file(Path(cfg.protocol))},
+            "corpus_manifest": {"path": Path(cfg.corpus_manifest).name,
+                                "sha256": FD.sha256_file(Path(cfg.corpus_manifest))},
+            "heldout_fold": held, "neg_min_closeness": cfg.neg_min_closeness,
+            "scenes": {p: sorted({(r.source) for r in corpus[p]}) for p in FD.CORPUS_POOLS},
+        }
     for pool in pools:
+        if pool in FD.CORPUS_POOLS:
+            recs = list(corpus[pool])
+            if cfg.limit_real is not None:
+                recs = recs[: max(1, int(cfg.limit_real))]
+            train_by_pool[pool] = recs if cfg.real_fraction > 0 else []
+            continue
         recs = FD.select_records(splits, data_root, (pool,), cfg.fold, "train", cfg.realvid_holdout_sources)
         if cfg.limit_real is not None:
             recs = recs[: max(1, int(cfg.limit_real))]
         # The real_fraction=0 control trains on nothing real; record exactly that.
         train_by_pool[pool] = recs if cfg.real_fraction > 0 else []
-    inner = FD.select_records(splits, data_root, pools, cfg.fold, "innerval")
+    inner = FD.select_records(splits, data_root, tuple(p for p in pools if p not in FD.CORPUS_POOLS), cfg.fold,
+                              "innerval")
     if cfg.limit_real is not None:
         inner = inner[: max(1, int(cfg.limit_real))]
     test_ids = set(FD.povsseg_ids(splits, cfg.fold, "test"))
@@ -464,19 +536,23 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
               k.startswith("povsseg:")}
     if leaked:
         raise FD.ContaminationError(f"test-fold images reached training/selection: {sorted(leaked)[:5]}")
-    all_real = [r for rs in train_by_pool.values() for r in rs]
-    if cfg.real_fraction > 0 and not all_real:
+    all_real = [r for p, rs in train_by_pool.items() if p != "corpus_neg" for r in rs]
+    all_neg = list(train_by_pool.get("corpus_neg", []))
+    if cfg.real_fraction > 0 and not (all_real or all_neg):
         raise ValueError(f"--real-fraction {cfg.real_fraction} but no real training records in pools {pools}")
     if cfg.verify_sha:
         FD.verify_records(all_real + inner)
+        FD.verify_neg_records(all_neg)
 
     # Real tiles are cut at the checkpoint's own input size -- what the product
     # resizes every ROI to before segmenting it.
     tile = int(base_meta.get("input_size") or 256)
     real_train = FD.RealCropDataset(
         all_real, augment=True, seed=cfg.seed + 2, crop_mode=cfg.crop_mode, enhance_frames=cfg.enhance_real,
-        size=tile,
+        size=tile, stack_share=cfg.stack_share,
     ) if all_real else None
+    neg_train = FD.NegWindowDataset(all_neg, augment=True, seed=cfg.seed + 4, enhance_frames=cfg.enhance_real,
+                                    size=tile) if all_neg else None
     val_by_pool = {
         p: FD.RealCropDataset([r for r in inner if r.pool == p], augment=False, seed=cfg.seed + 3,
                               crop_mode=cfg.crop_mode, enhance_frames=cfg.enhance_real, deterministic=True,
@@ -487,17 +563,21 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
     logger.info(
         "Data: synth %d train / %d val; real train %s; inner-val %s; real RAM %.0f MB",
         len(synth_train), len(synth_val), dict(zip(pools, pool_sizes)), {p: len(v) for p, v in val_by_pool.items()},
-        ((real_train.bytes_held if real_train else 0) + sum(v.bytes_held for v in val_by_pool.values())) / 1e6,
+        ((real_train.bytes_held if real_train else 0) + (neg_train.bytes_held if neg_train else 0)
+         + sum(v.bytes_held for v in val_by_pool.values())) / 1e6,
     )
 
-    datasets: list[Any] = [synth_train] + ([real_train] if real_train is not None else [])
+    # ConcatDataset order must follow the pool order of ``pool_sizes``: every
+    # RealRecord pool (in FD.POOLS order) inside real_train, then corpus_neg.
+    has_real = real_train is not None or neg_train is not None
+    datasets: list[Any] = [synth_train] + [d for d in (real_train, neg_train) if d is not None]
     sampler = FD.MixedBatchSampler(
         n_synth=len(synth_train),
-        pool_sizes=pool_sizes if real_train is not None else [],
+        pool_sizes=pool_sizes if has_real else [],
         batch_size=cfg.batch_size,
-        real_fraction=cfg.real_fraction if real_train is not None else 0.0,
+        real_fraction=cfg.real_fraction if has_real else 0.0,
         seed=cfg.seed,
-        pool_weights=[cfg.pool_weights[p] for p in pools] if real_train is not None else None,
+        pool_weights=[cfg.pool_weights[p] for p in pools] if has_real else None,
     )
     train_loader = DataLoader(ConcatDataset(datasets), batch_sampler=sampler, num_workers=0)
     synth_val_loader = DataLoader(synth_val, batch_size=cfg.batch_size, shuffle=False, num_workers=0)
@@ -547,6 +627,8 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
 
     for epoch in range(1, cfg.epochs + 1):
         sampler.set_epoch(epoch)
+        if hasattr(synth_train, "set_epoch"):
+            synth_train.set_epoch(epoch)
         model.train()
         frozen = epoch <= cfg.freeze_encoder_epochs
         set_encoder_frozen(model, frozen)
@@ -576,7 +658,10 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
                     "lr": round(lr_now, 9), "encoder_frozen": frozen, "seconds": round(time.time() - t0, 2)})
         ok, why = passes_guards(rec, base_eval, cfg)
         rec["eligible"], rec["guard_failures"] = ok, why
-        improved = ok and rec["score"] < best_score - 1e-5
+        if cfg.select == "last_eligible":
+            improved = ok
+        else:
+            improved = ok and rec["score"] < best_score - 1e-5
         if improved:
             best_score, best_epoch, since_best = rec["score"], epoch, 0
         elif cfg.init == "base" or best_epoch > 0:
@@ -595,7 +680,8 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
             best_any_score, best_any_epoch = rec["score"], epoch
             um = _plain({**base_manifest, "finetune": {
                 **_finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth_val, train_by_pool,
-                                     inner, splits, real_per_batch, base_eval, epoch, history),
+                                     inner, splits, real_per_batch, base_eval, epoch, history,
+                                     corpus_meta),
                 "guard_eligible": bool(ok), "guard_failures": why,
                 "note": "best selection score IGNORING the guards; not a guard-eligible candidate"}})
             _save_checkpoint(model, unguarded_path, int(base_meta.get("base", 16)),
@@ -606,13 +692,13 @@ def finetune(cfg: FinetuneConfig) -> dict[str, Any]:
                 **base_manifest,
                 "finetune": _finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth_val,
                                                train_by_pool, inner, splits, real_per_batch, base_eval,
-                                               epoch, history),
+                                               epoch, history, corpus_meta),
             })
             _save_checkpoint(model, out_path, int(base_meta.get("base", 16)),
                              _plain({**rec["synth_val"], "real_val": rec["real_val"],
                                      "real_val_by_pool": rec["real_val_by_pool"]}),
                              manifest, epoch, _plain(history))
-        if since_best >= cfg.patience:
+        if cfg.select == "score" and since_best >= cfg.patience:
             logger.info("Early stop: no eligible improvement for %d epochs.", cfg.patience)
             break
 
@@ -660,7 +746,7 @@ def _pool_shares(cfg: FinetuneConfig, train_by_pool: dict[str, list]) -> dict[st
 
 
 def _finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth_val, train_by_pool, inner,
-                       splits, real_per_batch, base_eval, epoch, history) -> dict[str, Any]:
+                       splits, real_per_batch, base_eval, epoch, history, corpus_meta=None) -> dict[str, Any]:
     splits_path = Path(cfg.splits)
     realvid_train = train_by_pool.get("realvid", [])
     return {
@@ -673,7 +759,9 @@ def _finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth
             "epoch": base_meta.get("epoch"),
         },
         "synthetic": {
-            "root": str(cfg.synth_root), "train_samples": len(synth_train), "val_samples": len(synth_val),
+            "source": cfg.synth_source,
+            "root": str(cfg.composite_cache if cfg.synth_source == "composite" else cfg.synth_root),
+            "train_samples": len(synth_train), "val_samples": len(synth_val),
             "check": synth_check,
         },
         "real": {
@@ -691,7 +779,8 @@ def _finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth
             "realvid_train_clips": sorted({r.clip for r in realvid_train}),
             "realvid_holdout_sources": list(cfg.realvid_holdout_sources),
             "forbidden_sources": sorted(FD.forbidden_sources(splits)),
-            "crop_mode": cfg.crop_mode, "enhance_real": cfg.enhance_real,
+            "crop_mode": cfg.crop_mode, "enhance_real": cfg.enhance_real, "stack_share": cfg.stack_share,
+            "corpus": corpus_meta or None,
         },
         "mix": {
             "real_fraction": cfg.real_fraction, "batch_size": cfg.batch_size,
@@ -709,7 +798,8 @@ def _finetune_manifest(cfg, base_meta, base_sha, synth_check, synth_train, synth
             "freeze_encoder_epochs": cfg.freeze_encoder_epochs, "l2sp": cfg.l2sp, "grad_clip": cfg.grad_clip,
         },
         "selection": {
-            "rule": "min(select_real_weight*innerval_loss + (1-w)*synth_val_loss) over guard-passing epochs",
+            "rule": ("last guard-passing epoch of a fixed schedule" if cfg.select == "last_eligible" else
+                     "min(select_real_weight*innerval_loss + (1-w)*synth_val_loss) over guard-passing epochs"),
             "select_real_weight": cfg.select_real_weight,
             "max_synth_dice_drop": cfg.max_synth_dice_drop,
             "max_neg_fire_increase": cfg.max_neg_fire_increase,
@@ -824,8 +914,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     t.add_argument("--no-verify-sha", action="store_true")
     t.add_argument("--overwrite", action="store_true")
     t.add_argument("--ncc-audit", default=None, help="audit JSON to record (sha256) in the manifest; must be clean")
+    t.add_argument("--protocol", default="", help="protocol_splits.json (corpus pools)")
+    t.add_argument("--corpus-manifest", default="", help="corpus_masks.json (corpus pools)")
+    t.add_argument("--heldout-fold", type=int, default=None, help="protocol fold scored by this model; -1 = none")
+    t.add_argument("--select", choices=("score", "last_eligible"), default="score")
+    t.add_argument("--stack-share", type=float, default=0.0)
+    t.add_argument("--neg-min-closeness", type=float, default=0.0)
     t.add_argument("--keep-unguarded", action="store_true",
                    help="also save the best-score epoch ignoring the guards as <tag>_unguarded")
+    t.add_argument("--synth-source", choices=("smoke_synth", "composite"), default=d.synth_source,
+                   help="synthetic curriculum: the on-disk smoke_synth 2.0.0 set (default) or smoke_synth v3 "
+                        "composites generated on the fly from --composite-cache")
+    t.add_argument("--composite-cache", default=d.composite_cache)
+    t.add_argument("--composite-train", type=int, default=d.composite_train)
+    t.add_argument("--composite-val", type=int, default=d.composite_val)
+    t.add_argument("--composite-cver-share", type=float, default=None)
 
     b = sub.add_parser("build-splits", help="(re)build the committed split manifest")
     b.add_argument("--data-root", default=str(FD.DEFAULT_DATA_ROOT))
@@ -886,6 +989,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         limit_synth=args.limit_synth, limit_val=args.limit_val, limit_real=args.limit_real,
         max_batches=args.max_batches, verify_sha=not args.no_verify_sha, overwrite=args.overwrite,
         keep_unguarded=args.keep_unguarded, ncc_audit=args.ncc_audit,
+        protocol=args.protocol, corpus_manifest=args.corpus_manifest, heldout_fold=args.heldout_fold,
+        select=args.select, stack_share=args.stack_share, neg_min_closeness=args.neg_min_closeness,
+        synth_source=args.synth_source, composite_cache=args.composite_cache,
+        composite_train=args.composite_train, composite_val=args.composite_val,
+        composite_cver_share=args.composite_cver_share,
     )
     summary = finetune(cfg)
     print(json.dumps({k: v for k, v in summary.items() if k not in {"history", "config"}}, indent=1))

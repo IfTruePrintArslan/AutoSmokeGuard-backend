@@ -455,7 +455,11 @@
     "never_train_sha256": {
       "e6e4770bbe16a7473bbc9789160da4ec8ca7ceeb419e9b064af91c8b2d4198b4": "kamonyi_rwanda 3840x2743",
       "c5d50ec7f4eee7470e307c89a14c02a55c825a7977118fbb779d715da5524a3f": "kamonyi_rwanda 1920x1371",
-      "62d24f875e1579574792bde6ea021e401fcec805fdaa02acbe01391420a50acd": "kamonyi_rwanda 1280x914"
+      "62d24f875e1579574792bde6ea021e401fcec805fdaa02acbe01391420a50acd": "kamonyi_rwanda 1280x914",
+      "a868570f29151861fba4fe9b5c404a95321ea6571c1a104d39c408eb8a8f3bda": "commons air_pollution_echappement_truck",
+      "c1dfc17a0a649db2eaa272c3300ed40d83ccf1e0dd868a7fbd76bb39261f2508": "commons diesel_smoke",
+      "5ca7597137715ecd9518bc9db0a9a6ebdfcecde0f5b4e1d6acce116a488bb403": "commons clean toyota_corolla",
+      "1801dc24f5718668f2323f986134d828b3ae502986cdcd38ba8a75c06789a3de": "commons clean khyber_paksuzuki"
     }
   },
   "eval_clips": [

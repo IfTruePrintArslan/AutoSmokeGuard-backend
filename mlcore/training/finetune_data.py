@@ -72,7 +72,10 @@ DEFAULT_DATA_ROOT: Path = Path(os.environ.get("ASG_ML_DATA_ROOT") or (Path.home(
 POVSSEG_SUBDIR = "datasets/PoVSSeg/extracted/test_set"
 REALVID_SUBDIR = "datasets/realvid_masks"
 ROBOFLOW_SUBDIR = "datasets/roboflow_smoke_masks"
-POOLS = ("povsseg", "realvid", "roboflow")
+POOLS = ("povsseg", "realvid", "roboflow", "corpus", "corpus_neg")
+#: Phase 4 pools, governed by the evaluation protocol's folds instead of the
+#: allow-list: in-domain plume masks and hard-negative windows from the corpus.
+CORPUS_POOLS = ("corpus", "corpus_neg")
 #: Share of roboflow_smoke scene groups (``gid``) held out for early stopping.
 ROBOFLOW_VAL_FRACTION = 0.10
 
@@ -101,6 +104,11 @@ NEVER_TRAIN_SHA256: dict[str, str] = {
     "e6e4770bbe16a7473bbc9789160da4ec8ca7ceeb419e9b064af91c8b2d4198b4": "kamonyi_rwanda 3840x2743",
     "c5d50ec7f4eee7470e307c89a14c02a55c825a7977118fbb779d715da5524a3f": "kamonyi_rwanda 1920x1371",
     "62d24f875e1579574792bde6ea021e401fcec805fdaa02acbe01391420a50acd": "kamonyi_rwanda 1280x914",
+    # smoke-improve Phase 1 evaluation photos (eval_extra/README.md)
+    "a868570f29151861fba4fe9b5c404a95321ea6571c1a104d39c408eb8a8f3bda": "commons air_pollution_echappement_truck",
+    "c1dfc17a0a649db2eaa272c3300ed40d83ccf1e0dd868a7fbd76bb39261f2508": "commons diesel_smoke",
+    "5ca7597137715ecd9518bc9db0a9a6ebdfcecde0f5b4e1d6acce116a488bb403": "commons clean toyota_corolla",
+    "1801dc24f5718668f2323f986134d828b3ae502986cdcd38ba8a75c06789a3de": "commons clean khyber_paksuzuki",
 }
 EVAL_EXTRA_SUBDIR = "datasets/eval_extra"
 
@@ -770,7 +778,8 @@ def _components(mask: np.ndarray, min_share: float = 0.05) -> list[tuple[int, in
     return sorted(keep or comps, key=lambda c: -c[4])
 
 
-def _load_context(record: RealRecord, enhance_frames: bool, margin: float = 2.0) -> _Context:
+def _load_context(record: RealRecord, enhance_frames: bool, margin: float = 2.0,
+                  include_stack: bool = False) -> _Context:
     frame = cv2.imread(str(record.image), cv2.IMREAD_COLOR)
     if frame is None:
         raise OSError(f"could not read {record.image}")
@@ -795,6 +804,10 @@ def _load_context(record: RealRecord, enhance_frames: bool, margin: float = 2.0)
         roi = VehicleDetector.exhaust_roi(grown, frame.shape)
         x0, y0 = min(x0, roi["x"]), min(y0, roi["y"])
         x1, y1 = max(x1, roi["x"] + roi["w"]), max(y1, roi["y"] + roi["h"])
+        if include_stack:
+            st = stack_window(grown, frame.shape)
+            x0, y0 = min(x0, st["x"]), min(y0, st["y"])
+            x1, y1 = max(x1, st["x"] + st["w"]), max(y1, st["y"] + st["h"])
     x0, y0 = max(0, int(math.floor(x0))), max(0, int(math.floor(y0)))
     x1, y1 = min(w, int(math.ceil(x1))), min(h, int(math.ceil(y1)))
     image = np.ascontiguousarray(frame[y0:y1, x0:x1])
@@ -817,6 +830,10 @@ class RealCropDataset(SmokeSegDataset):
               are seen as well as the ROI-clipped parts.
     ``mixed`` ``roi`` half the time when a box exists, else ``mask``.
 
+    ``stack_share`` > 0: of the ``roi`` draws, this share uses the above-the-cab
+    stack region (:func:`stack_window`) instead of the exhaust ROI, so vertical
+    stack plumes are seen in the window the stack test arm segments.
+
     ``deterministic=True`` fixes every random choice (validation crops).
     """
 
@@ -830,6 +847,7 @@ class RealCropDataset(SmokeSegDataset):
         enhance_frames: bool = True,
         size: int = 256,
         deterministic: bool = False,
+        stack_share: float = 0.0,
     ) -> None:
         if crop_mode not in {"roi", "mask", "mixed"}:
             raise ValueError(f"crop_mode must be roi|mask|mixed, got {crop_mode!r}")
@@ -845,7 +863,8 @@ class RealCropDataset(SmokeSegDataset):
         self._cache = None
         self.records = list(records)
         self.names = [r.key for r in self.records]
-        self.items = [_load_context(r, enhance_frames) for r in self.records]
+        self.stack_share = float(stack_share)
+        self.items = [_load_context(r, enhance_frames, include_stack=self.stack_share > 0) for r in self.records]
         self.pools = [r.pool for r in self.records]
 
     def __len__(self) -> int:
@@ -870,7 +889,10 @@ class RealCropDataset(SmokeSegDataset):
                                                       rng.uniform(0.9, 1.1))
             box = {"x": int(round(vb["x"] + jx * vb["w"])), "y": int(round(vb["y"] + jy * vb["h"])),
                    "w": max(4, int(round(vb["w"] * js))), "h": max(4, int(round(vb["h"] * js)))}
-            roi = VehicleDetector.exhaust_roi(box, ctx.frame_shape)
+            if self.stack_share > 0 and not det and rng.random() < self.stack_share:
+                roi = stack_window(box, ctx.frame_shape)
+            else:
+                roi = VehicleDetector.exhaust_roi(box, ctx.frame_shape)
             x0, y0 = roi["x"] - ox, roi["y"] - oy
             x1, y1 = x0 + roi["w"], y0 + roi["h"]
         else:
@@ -923,6 +945,195 @@ class RealCropDataset(SmokeSegDataset):
         mask = cv2.resize(mcrop, (size, size), interpolation=cv2.INTER_AREA if down else cv2.INTER_NEAREST)
         mask = ((mask > 127).astype(np.uint8)) * 255
         return np.ascontiguousarray(image), np.ascontiguousarray(mask)
+
+
+# --------------------------------------------------------------------------- #
+# Phase 4: the corpus pools, selected by protocol fold
+# --------------------------------------------------------------------------- #
+
+#: The stack test arm's region (``roi_cache`` geometry ``stack_u10_s3``).
+STACK_UP, STACK_SIDE, STACK_OVERLAP = 1.0, 0.3, 0.35
+
+
+def stack_window(box: Mapping[str, int], shape: Sequence[int]) -> dict[str, int]:
+    """The above-the-cab region of ``box`` (same formula as ``roi_cache.stack_roi``), clamped."""
+    fh, fw = int(shape[0]), int(shape[1])
+    x, y, w, h = int(box["x"]), int(box["y"]), max(1, int(box["w"])), max(1, int(box["h"]))
+    x0 = max(0, int(round(x - STACK_SIDE * w)))
+    x1 = min(fw, int(round(x + w + STACK_SIDE * w)))
+    y0 = max(0, int(round(y - STACK_UP * h)))
+    y1 = min(fh, int(round(y + STACK_OVERLAP * h)))
+    return {"x": x0, "y": y0, "w": max(2, x1 - x0), "h": max(2, y1 - y0)}
+
+
+@dataclass(frozen=True)
+class NegRecord:
+    """A hard-negative window of a real frame: trained with an all-zero mask."""
+
+    key: str
+    pool: str
+    image: Path
+    image_sha256: str
+    window: Mapping[str, int]
+    source: str
+    scene: str
+    fold: int
+
+
+def _scene_table(protocol: Mapping[str, Any]) -> dict[str, tuple[str, str, int | None]]:
+    """source -> (scene, role, fold); a source with two placements is a protocol error."""
+    out: dict[str, tuple[str, str, int | None]] = {}
+    for it in protocol["items"]:
+        v = (it["scene"], it["role"], it["fold"])
+        if out.setdefault(it["source"], v) != v:
+            raise ValueError(f"protocol places source {it['source']} twice: {out[it['source']]} vs {v}")
+    return out
+
+
+def select_corpus_records(protocol: Mapping[str, Any], manifest: Mapping[str, Any], splits: Mapping[str, Any],
+                          data_root: Path, heldout_fold: int | None, neg_min_closeness: float = 0.0) -> dict[str, list]:
+    """Phase 4 training material for the model that will be scored on ``heldout_fold``.
+
+    ``corpus``     QA-accepted SAM plume masks (``corpus_masks.json``) plus every
+                   ``realvid_masks`` frame (reviewed masks of two corpus sources);
+    ``corpus_neg`` QA-accepted hard-negative windows (only those whose shipped-model
+                   closeness to firing is at least ``neg_min_closeness``).
+
+    A record may train only if its source's scene is a *tuning* scene outside the
+    held-out fold.  ``heldout_fold=None`` (every tuning fold) exists only for a
+    ship candidate built after the cross-validation is reported.  Anything from
+    the final test, the held-out fold, a source the protocol does not know, or
+    the never-train list raises :class:`ContaminationError` -- it is never
+    silently dropped -- *after* the fold filter has removed what may not train.
+    """
+    if heldout_fold is not None and not 0 <= int(heldout_fold) < K_FOLDS:
+        raise ValueError(f"heldout_fold must be 0..{K_FOLDS - 1} or None, got {heldout_fold!r}")
+    table = _scene_table(protocol)
+    data_root = Path(data_root)
+
+    def place(source: str) -> tuple[str, str, int | None]:
+        if source not in table:
+            raise ContaminationError(f"source {source!r} is not in the protocol")
+        return table[source]
+
+    def trainable(source: str) -> bool:
+        scene, role, fold = place(source)
+        return role == "tune" and (heldout_fold is None or fold != int(heldout_fold))
+
+    plume: list[RealRecord] = []
+    neg: list[NegRecord] = []
+    for r in manifest["records"]:
+        if r["qa"] != "accept" or not trainable(r["source"]):
+            continue
+        scene, _role, fold = place(r["source"])
+        if r.get("scene") != scene or r.get("fold") != fold:
+            raise ContaminationError(f"{r['key']}: manifest scene/fold {r.get('scene')}/{r.get('fold')} "
+                                     f"disagree with the protocol {scene}/{fold}")
+        if r["kind"] == "plume":
+            plume.append(RealRecord(key=f"corpus:{r['key']}", pool="corpus", image=data_root / r["image"],
+                                    mask=data_root / r["mask"], decode="u8_255", source=r["source"],
+                                    image_sha256=r["image_sha256"], mask_sha256=r["mask_sha256"],
+                                    vehicle_box=r.get("vehicle_box"), clip=r["item"]))
+        elif r["kind"] == "negative":
+            if float(r.get("closeness", 0.0)) < neg_min_closeness:
+                continue
+            neg.append(NegRecord(key=f"corpus_neg:{r['key']}", pool="corpus_neg", image=data_root / r["image"],
+                                 image_sha256=r["image_sha256"], window=r["window"], source=r["source"],
+                                 scene=scene, fold=int(fold)))
+    base = data_root / splits["data_roots"]["realvid"]
+    for r in splits["realvid"]["frames"]:
+        if not trainable(r["source"]):
+            continue
+        plume.append(RealRecord(key=f"corpus:realvid:{r['name']}", pool="corpus", image=base / r["image"],
+                                mask=base / r["mask"], decode="u8_255", source=r["source"],
+                                image_sha256=r["image_sha256"], mask_sha256=r["mask_sha256"],
+                                vehicle_box=r.get("vehicle_box"), clip=r.get("clip", "")))
+    assert_corpus_trainable(plume + neg, protocol, splits, heldout_fold)
+    return {"corpus": plume, "corpus_neg": neg}
+
+
+def assert_corpus_trainable(records: Sequence[Any], protocol: Mapping[str, Any], splits: Mapping[str, Any],
+                            heldout_fold: int | None) -> None:
+    """Raise if any record is final-test, held-out-fold, unknown or never-train material."""
+    table = _scene_table(protocol)
+    final = {s for s, (_sc, role, _f) in table.items() if role != "tune"}
+    held = {s for s, (_sc, role, f) in table.items() if heldout_fold is not None and f == int(heldout_fold)}
+    bad = sorted({r.key for r in records if r.source not in table or r.source in final or r.source in held})
+    if bad:
+        raise ContaminationError(f"{len(bad)} corpus record(s) are final-test / held-out / unknown: {bad[:5]}")
+    never = set(NEVER_TRAIN_SHA256) | set(splits["eval_exclusion"].get("never_train_sha256", {}))
+    never |= {i["sha256"] for i in protocol["items"] if i["role"] != "tune" or i["media"] != "clip"}
+    bad = sorted({r.key for r in records if r.image_sha256 in never})
+    if bad:
+        raise ContaminationError(f"{len(bad)} corpus record(s) are never-train media: {bad[:5]}")
+
+
+def verify_neg_records(records: Sequence[NegRecord]) -> None:
+    for r in records:
+        if not r.image.is_file():
+            raise FileNotFoundError(f"{r.key}: missing {r.image}")
+        if r.image_sha256 and sha256_file(r.image) != r.image_sha256:
+            raise ValueError(f"{r.key}: sha256 mismatch for {r.image}")
+
+
+class NegWindowDataset(SmokeSegDataset):
+    """Hard-negative windows, cut like the product cuts an ROI, with an all-zero mask.
+
+    The whole frame is enhanced (as the product does), a context 1.3x the window
+    is kept, and each draw jitters the window +-6% and scales it 0.9-1.1x before
+    the product's resize.
+    """
+
+    def __init__(self, records: Sequence[NegRecord], *, augment: bool, seed: int, enhance_frames: bool = True,
+                 size: int = 256, deterministic: bool = False) -> None:
+        self.root = Path(".")
+        self.split = "real_neg"
+        self.augment = bool(augment)
+        self.size = int(size)
+        self.deterministic = bool(deterministic)
+        self._rng = np.random.default_rng(seed)
+        self._cache = None
+        self.records = list(records)
+        self.names = [r.key for r in self.records]
+        self.pools = [r.pool for r in self.records]
+        self.items = []
+        for r in self.records:
+            frame = cv2.imread(str(r.image), cv2.IMREAD_COLOR)
+            if frame is None:
+                raise OSError(f"could not read {r.image}")
+            if enhance_frames:
+                frame = enhance(frame)
+            h, w = frame.shape[:2]
+            wx, wy, ww, wh = (int(r.window[k]) for k in ("x", "y", "w", "h"))
+            gx, gy = 0.3 * ww, 0.3 * wh
+            x0, y0 = max(0, int(wx - gx)), max(0, int(wy - gy))
+            x1, y1 = min(w, int(math.ceil(wx + ww + gx))), min(h, int(math.ceil(wy + wh + gy)))
+            self.items.append((np.ascontiguousarray(frame[y0:y1, x0:x1]), (wx - x0, wy - y0, ww, wh)))
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    @property
+    def bytes_held(self) -> int:
+        return int(sum(c.nbytes for c, _ in self.items))
+
+    def _read(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        ctx, (x, y, w, h) = self.items[index]
+        if not self.deterministic:
+            rng = self._rng
+            s = rng.uniform(0.9, 1.1)
+            cx = x + w / 2.0 + rng.uniform(-0.06, 0.06) * w
+            cy = y + h / 2.0 + rng.uniform(-0.06, 0.06) * h
+            w, h = w * s, h * s
+            x, y = cx - w / 2.0, cy - h / 2.0
+        ch, cw = ctx.shape[:2]
+        x0, y0 = max(0, int(round(x))), max(0, int(round(y)))
+        x1, y1 = min(cw, max(x0 + 2, int(round(x + w)))), min(ch, max(y0 + 2, int(round(y + h))))
+        crop = ctx[y0:y1, x0:x1]
+        size = self.size
+        down = crop.shape[0] > size or crop.shape[1] > size
+        image = cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA if down else cv2.INTER_LINEAR)
+        return np.ascontiguousarray(image), np.zeros((size, size), np.uint8)
 
 
 # --------------------------------------------------------------------------- #
