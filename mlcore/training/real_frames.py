@@ -164,6 +164,17 @@ def load_grid(grids_dir: str | Path, ref: str, shape: Sequence[int]) -> np.ndarr
 DBNET_ANCHOR_BLOCKS = -(16 / 2 - 0.5) / 16
 
 
+def block_edges(idx: Any, scale: float, limit: float, shift: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """Frame-pixel span ``[lo, hi]`` of DB-Net block(s) *idx* along one axis (*scale* frame px per block, *limit*
+    the frame's size on that axis): block ``i`` covers ``[(i + shift) * scale, (i + 1 + shift) * scale]``, clipped to
+    ``[0, limit]``.  ``shift=0`` is the geometry the product (``smoke_cver.block_regions``) and the c_ver evaluation
+    use today, to the bit; ``shift=DBNET_ANCHOR_BLOCKS`` moves every block's span onto its evidence (p9 prereg)."""
+    i = np.asarray(idx)
+    lo = np.clip((i + shift) * scale, 0.0, limit)
+    hi = np.clip((i + 1 + shift) * scale, 0.0, limit)
+    return lo, hi
+
+
 def frame_prob(grid: np.ndarray, shape: Sequence[int], anchor: float = DBNET_ANCHOR_BLOCKS) -> np.ndarray:
     """The block grid at frame resolution (bilinear), in [0, 1], each block's value centred where its evidence is
     (*anchor* blocks from the block's centre; ``anchor=0`` is the plain resize the product's ``block_regions``

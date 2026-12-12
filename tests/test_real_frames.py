@@ -779,3 +779,42 @@ def test_n8_rulings_scopes_and_round_two_drops(tmp_path):
     assert res["status"] == "pass_after_resample" and res["rounds"][1]["smoke"] == 1
     assert set(d2["frames"]) == want | {"x:x_0000", it[bgx2]["frame"]}           # x_0002 (near_vehicle false) stays
     assert [b["rule"] for b in d2["by_rule"]][-2:] == ["round 2 smoke", "round 2 unsure near a vehicle"]
+
+
+# --------------------------------------------------------------------------- #
+# p9: DB-Net block geometry shifted onto its evidence (prereg 2026-12-12-p9)
+# --------------------------------------------------------------------------- #
+
+def test_block_edges_shift_zero_is_todays_geometry_and_the_anchor_moves_it():
+    from mlcore import smoke_cver as SC
+
+    a = RF.DBNET_ANCHOR_BLOCKS
+    # a one-block grid: the whole frame at shift 0; shifted up / left by 7.5 px of 16 and clipped at 0 with the anchor
+    assert [float(v) for v in RF.block_edges(0, 16.0, 16.0)] == [0.0, 16.0]
+    assert [float(v) for v in RF.block_edges(0, 16.0, 16.0, a)] == [0.0, 8.5]
+    # one hot block at row 2, col 3 of a 6 x 10 grid on a 96 x 160 frame (16 px blocks)
+    grid = np.zeros((6, 10), np.float32)
+    grid[2, 3] = 0.9
+    (reg,) = SC.block_regions(grid, 0.5, 1, 96, 160)
+    x0, x1 = RF.block_edges(np.array([3]), 16.0, 160.0)
+    y0, y1 = RF.block_edges(np.array([2]), 16.0, 96.0)
+    for got, want in ((x0, reg["x0"]), (x1, reg["x1"]), (y0, reg["y0"]), (y1, reg["y1"])):
+        np.testing.assert_array_equal(got, want)                               # shift 0 == the product's box
+    assert [float(v) for v in RF.block_edges(3, 16.0, 160.0, a)] == [48 - 7.5, 64 - 7.5]
+    assert [float(v) for v in RF.block_edges(2, 16.0, 96.0, a)] == [32 - 7.5, 48 - 7.5]
+    # bit-identical to the product at shift 0 for fractional scales, clipped to the frame either way
+    grid = np.zeros((6, 10), np.float32)
+    grid[0, 0] = grid[0, 1] = grid[1, 1] = grid[5, 9] = 0.9
+    h, w = 100, 170
+    sx, sy = w / 10.0, h / 6.0
+    for reg in SC.block_regions(grid, 0.5, 1, h, w):
+        ys = np.rint(reg["y0"] / sy).astype(int)
+        xs = np.rint(reg["x0"] / sx).astype(int)
+        np.testing.assert_array_equal(RF.block_edges(xs, sx, w)[0], reg["x0"])
+        np.testing.assert_array_equal(RF.block_edges(xs, sx, w)[1], reg["x1"])
+        np.testing.assert_array_equal(RF.block_edges(ys, sy, h)[0], reg["y0"])
+        np.testing.assert_array_equal(RF.block_edges(ys, sy, h)[1], reg["y1"])
+    lo, hi = RF.block_edges(np.array([0, 9]), sx, w, a)
+    assert lo[0] == 0.0 and hi[0] == pytest.approx((1 + a) * sx) and hi[1] == pytest.approx((10 + a) * sx)
+    assert hi[1] < w
+    assert float(RF.block_edges(9, sx, w, 0.5)[1]) == w                       # clipped at the far edge too
