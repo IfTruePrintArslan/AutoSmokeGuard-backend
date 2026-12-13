@@ -1491,13 +1491,25 @@ def n8_drops(qa_key_path: str | Path, answer_paths: Sequence[str | Path], n8_pat
 #: R6C_SMOKE_ALPHA; 0 elsewhere.
 R6C_SMOKE_ALPHA = 0.10
 R6C_IGNORE_ALPHA = 0.03
-#: The prereg's minimum: train only with at least this many consensus fakes (a toy run with --limit excepted).
+#: The prereg's minimum: train only with at least this many consensus fakes (no exception but train_unet's
+#: --p18-test-mode, which refuses to write under a p18/models folder).
 P18_MIN_FAKES = 100
 #: The prereg's alignment check before any training: the labels of this many random fakes over their frames.
 R6C_QA_FAKES, R6C_QA_SEED = 20, 20261213
 R6C_SCHEMA = "asg.p18_r6c/1"
 R6C_VEHICLE_FIELDS = ("vid", "key", "rel", "path", "group", "dataset", "sha256", "shape", "box", "view",
                       "vehicle_type")
+#: In a grids folder: the sha256 of the fake frame every r6c grid was computed on (a grid of another frame of the
+#: same id -- e.g. a dry run's -- is refused).  The final run uses a fresh grids folder (p18/data/dbnet).
+R6C_GRID_RECORD = "r6c_grid_frames.json"
+#: Prereg amendment 1 (A1.2, A1.3): the gates a p18 training run needs, in its index's folder, made for that index
+#: (their ``index_sha256``): G7 with 0 hits (p18.py g7), G7b with 0 matches (p18.py g7b, after any rebuild with
+#: --drop-ids) and the 20-fake label-overlay sheet (``real_frames r6c qa``, its json beside it).
+P18_GATE_FILES = {"g7": "g7_r6c.json", "g7b": "g7b_sealed.json", "qa": "qa_overlay.jpg"}
+
+
+class P18GateError(RuntimeError):
+    """A p18 pre-training gate (G7, G7b, the QA sheet) is missing, failed, or was made for another index."""
 
 
 def alpha_label(alpha: np.ndarray) -> np.ndarray:
@@ -1586,9 +1598,79 @@ def load_r6c(fakes_paths: Sequence[str | Path], pass_paths: Sequence[str | Path]
     return fakes, sorted(passed), meta
 
 
+def load_drop_ids(path: str | Path) -> dict[str, Any]:
+    """Fakes to leave out of a p18 index (A1.2: matched to a sealed item): a G7b result (``drop_ids``, ``matched``)
+    or a list of ids; with the file's provenance."""
+    d = json.loads(Path(path).read_text())
+    ids = d.get("drop_ids") if isinstance(d, dict) else d
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise ValueError(f"{path}: not a G7b result (drop_ids) or a list of fake ids")
+    return {"file": str(Path(path).resolve()), "sha256": RP._sha256(Path(path)), "ids": sorted(set(ids)),
+            "index_sha256": d.get("index_sha256") if isinstance(d, dict) else None,
+            "reasons": {i: (d.get("matched") or {}).get(i) for i in sorted(set(ids))} if isinstance(d, dict) else {}}
+
+
+def _grid_provenance(grids_dir: Path, frames: Mapping[str, Path]) -> dict[str, str]:
+    """``{ref: frame sha256}`` of *frames* (ref -> fake frame); refuses a grid already in *grids_dir* that was not
+    recorded for this very frame (``R6C_GRID_RECORD``)."""
+    rec_p = Path(grids_dir) / R6C_GRID_RECORD
+    rec = json.loads(rec_p.read_text()) if rec_p.is_file() else {}
+    shas = {ref: RP._sha256(p) for ref, p in frames.items()}
+    stale = [ref for ref in frames
+             if (Path(grids_dir) / f"{_key_name(ref)}.npz").is_file() and rec.get(ref) != shas[ref]]
+    if stale:
+        raise ValueError(f"{len(stale)} DB-Net grids in {grids_dir} were not made on these fake frames (e.g. "
+                         f"{stale[:3]}): use a fresh grids folder")
+    return shas
+
+
+def p18_gates(index_path: str | Path) -> dict[str, Any]:
+    """Prereg amendment 1: the pre-training gates of a p18 index, from its folder (``P18_GATE_FILES``) -- each made
+    for this index (its ``index_sha256``): G7 passed with 0 hits; G7b with 0 matches (sealed-item matches dropped and
+    the check rerun on the rebuilt index); the label-overlay sheet of ``min(R6C_QA_FAKES, fakes)`` fakes whose json
+    records the sheet's sha256.  Raises :class:`P18GateError`; returns the gates' provenance."""
+    ip = Path(index_path)
+    sha = RP._sha256(ip)
+    d = ip.parent
+    n_fakes = int((json.loads(ip.read_text()).get("r6c") or {}).get("n_fakes", 0))
+    errs: list[str] = []
+    out: dict[str, Any] = {"index_sha256": sha}
+
+    def load(name: str) -> dict[str, Any] | None:
+        p = d / name
+        if not p.is_file():
+            errs.append(f"{name} missing")
+            return None
+        doc = json.loads(p.read_text())
+        if doc.get("index_sha256") != sha:
+            errs.append(f"{name} was made for another index ({str(doc.get('index_sha256'))[:12]})")
+        out[name] = {"file": str(p.resolve()), "sha256": RP._sha256(p)}
+        return doc
+
+    g7 = load(P18_GATE_FILES["g7"])
+    if g7 is not None and not (g7.get("pass") is True and g7.get("matches") == 0):
+        errs.append(f"G7 did not pass with 0 hits ({g7.get('matches')} hits)")
+    g7b = load(P18_GATE_FILES["g7b"])
+    if g7b is not None and not (g7b.get("pass") is True and g7b.get("matches") == 0):
+        errs.append(f"G7b found {g7b.get('matches')} fakes matching sealed items: rebuild the index with "
+                    "--drop-ids and rerun G7 / G7b / QA")
+    sheet = d / P18_GATE_FILES["qa"]
+    qa = load(P18_GATE_FILES["qa"] + ".json")
+    if qa is not None:
+        if not sheet.is_file() or RP._sha256(sheet) != qa.get("sheet_sha256"):
+            errs.append("the QA sheet is missing or differs from its json")
+        elif qa.get("n") != min(R6C_QA_FAKES, n_fakes):
+            errs.append(f"the QA sheet shows {qa.get('n')} fakes, not {min(R6C_QA_FAKES, n_fakes)}")
+        else:
+            out["qa_sheet"] = {"file": str(sheet.resolve()), "sha256": RP._sha256(sheet)}
+    if errs:
+        raise P18GateError(f"{ip.name}: " + "; ".join(errs))
+    return out
+
+
 def build_p18_index(base_index: str | Path, fakes_paths: Sequence[str | Path], pass_paths: Sequence[str | Path],
                     grids_dir: str | Path, out_path: str | Path, *, device: str | None = None,
-                    verify_sha: bool = True) -> dict[str, Any]:
+                    verify_sha: bool = True, drop_path: str | Path | None = None) -> dict[str, Any]:
     """The p18 tile index (prereg 2026-12-13-p18): every frame of *base_index* (p8's index: pos, bgx, mined, n8, n8r
     exactly as p8B trained on them) plus, per consensus-pass fake (*pass_paths*, ids of *fakes_paths*):
 
@@ -1601,7 +1683,9 @@ def build_p18_index(base_index: str | Path, fakes_paths: Sequence[str | Path], p
     Both carry the background's source key (:func:`negative_source` of ``vehicle.group``: the YouTube id, or the bgx
     source -- the key the base index's bgx negatives carry) and its :func:`p7_split`.  The fake, its alpha and its
     background must have one shape (and the background its recorded sha256).  A fake with no smoke-labelled pixel,
-    or no crop, is left out (counted)."""
+    or no crop, is left out (counted).  *drop_path* (prereg A1.2, :func:`load_drop_ids`): fakes matched to a sealed
+    item, left out with their r6cc pair (ids and reasons recorded under ``r6c.dropped_sealed``).  Grids already in
+    *grids_dir* must have been made on these very frames (``R6C_GRID_RECORD``)."""
     base_path = Path(base_index)
     base = json.loads(base_path.read_text())
     if base.get("schema") != P7_INDEX_SCHEMA:
@@ -1615,8 +1699,20 @@ def build_p18_index(base_index: str | Path, fakes_paths: Sequence[str | Path], p
     fakes, use, meta = load_r6c(fakes_paths, pass_paths)
     counts: Counter = Counter(r6c_manifest_fakes=len(fakes), r6c_pass_ids=len(use),
                               r6c_not_passed=len(fakes) - len(use))
-    dbnet_grids([{"ref": f"r6c:{fid}", "path": str(fakes[fid][1] / "frames" / f"{fid}.jpg")} for fid in use],
-                grids_dir, device=device)
+    sealed = load_drop_ids(drop_path) if drop_path else None
+    if sealed is not None:
+        unknown = sorted(set(sealed["ids"]) - set(use))
+        if unknown:
+            raise ValueError(f"drop ids not among the consensus fakes: {unknown[:5]}")
+        use = [fid for fid in use if fid not in set(sealed["ids"])]
+        counts["r6c_dropped_sealed"] = len(sealed["ids"])
+    frames_of = {f"r6c:{fid}": fakes[fid][1] / "frames" / f"{fid}.jpg" for fid in use}
+    shas = _grid_provenance(Path(grids_dir), frames_of)
+    dbnet_grids([{"ref": ref, "path": str(p)} for ref, p in frames_of.items()], grids_dir, device=device)
+    rec_p = Path(grids_dir) / R6C_GRID_RECORD
+    rec = json.loads(rec_p.read_text()) if rec_p.is_file() else {}
+    rec.update(shas)
+    rec_p.write_text(json.dumps(rec, indent=1, sort_keys=True))
     new: list[dict[str, Any]] = []
     dropped: dict[str, str] = {}
     fallback_ids: list[str] = []
@@ -1657,7 +1753,7 @@ def build_p18_index(base_index: str | Path, fakes_paths: Sequence[str | Path], p
                     "fallback": {s: [list(b) for b in bs] for s, bs in fallback.items()}, "rear": []}
 
         new.append({"kind": "r6c", "id": fid, "ref": f"r6c:{fid}", "path": str(frame_p),
-                    "sha256": RP._sha256(frame_p), "alpha": str(alpha_p), "alpha_sha256": RP._sha256(alpha_p),
+                    "sha256": shas[f"r6c:{fid}"], "alpha": str(alpha_p), "alpha_sha256": RP._sha256(alpha_p),
                     **common(), "background": str(bg_p), "vehicle": veh, "sim_id": rec.get("sim_id"),
                     "manifest": folder.name, "smoke_px": int(smoke.sum()),
                     "ignore_px": int((lab == MASK_IGNORE).sum())})
@@ -1680,7 +1776,7 @@ def build_p18_index(base_index: str | Path, fakes_paths: Sequence[str | Path], p
                           "centre": "bbox centre of the fake's smoke-labelled pixels", "fakes": fallback_ids},
                 split_key="negative_source(vehicle.group): the YouTube id, or the bgx source",
                 dropped=dropped, grids=str(Path(grids_dir).resolve()),
-                fakes_by_split=dict(Counter(f["split"] for f in r6)),
+                dropped_sealed=sealed, fakes_by_split=dict(Counter(f["split"] for f in r6)),
                 sources_by_split={s: len({f["source"] for f in r6 if f["split"] == s}) for s in ("train", "val")},
                 sims=len({f["sim_id"] for f in r6}))
     res = {k: v for k, v in base.items() if k not in ("frames", "counts", "by_kind_split", "sources")}
@@ -1781,7 +1877,8 @@ def make_r6c_qa(index_path: str | Path, out_path: str | Path, *, n: int = R6C_QA
     out.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out), np.vstack([head, sheet]), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
     every = {f["id"]: r6c_alignment(f) for f in r6}
-    doc = {"index": str(Path(index_path).resolve()), "seed": int(seed), "n": len(rows), "shown": shown,
+    doc = {"index": str(Path(index_path).resolve()), "index_sha256": RP._sha256(Path(index_path)),
+           "sheet_sha256": RP._sha256(out), "n_fakes": len(r6), "seed": int(seed), "n": len(rows), "shown": shown,
            "alignment_all": every,
            "alignment_summary": {k: round(float(np.median([a[k] for a in every.values()])), 2)
                                  for k in ("dL_smoke", "dL_clean")},
@@ -1861,9 +1958,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--base", required=True, help="the p8 tile index (its frames are kept as they are)")
     a.add_argument("--fakes", nargs="+", required=True, help="fakes manifests (fakes.json, fakes_b2.json, ...)")
     a.add_argument("--passed", nargs="+", required=True, help="consensus-pass id files (one per batch)")
-    a.add_argument("--grids", required=True, help="DB-Net grids of the fake frames (missing ones are computed)")
+    a.add_argument("--grids", required=True, help="DB-Net grids of the fake frames (missing ones are computed); the "
+                                                  "final run uses a fresh folder (p18/data/dbnet)")
     a.add_argument("--out", required=True)
     a.add_argument("--device", default=None)
+    a.add_argument("--drop-ids", default=None, help="A1.2: a G7b result (or a list of ids): fakes left out with "
+                                                    "their pairs")
     a = r6s.add_parser("qa", help="the prereg's label-overlay sheet (random fakes, seeded) + <out>.json")
     a.add_argument("--index", required=True)
     a.add_argument("--out", required=True)
@@ -1888,7 +1988,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                           n8_path=args.n8, n8_drops_path=args.n8_drops)
     elif args.cmd == "r6c":
         if args.r6ccmd == "index":
-            res = build_p18_index(args.base, args.fakes, args.passed, args.grids, args.out, device=args.device)
+            res = build_p18_index(args.base, args.fakes, args.passed, args.grids, args.out, device=args.device,
+                                  drop_path=args.drop_ids)
         else:
             res = make_r6c_qa(args.index, args.out, n=args.n, seed=args.seed)
     elif args.cmd == "n8":

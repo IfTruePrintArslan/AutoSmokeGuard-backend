@@ -111,8 +111,21 @@ def _fakes(tmp_path, bgx_val_source):
                                  "group": group, "dataset": ds, "sha256": RP._sha256(bgp), "shape": [H, W],
                                  "box": list(VEHICLE), "view": "r", "vehicle_type": "car"}})
     (fk / "fakes.json").write_text(json.dumps({"n": len(rows), "fakes": rows}))
+    (tmp_path / "grids" / RF.R6C_GRID_RECORD).write_text(json.dumps(   # the grids were made on these frames
+        {f"r6c:{r['id']}": RP._sha256(fk / "frames" / f"{r['id']}.jpg") for r in rows}))
     (tmp_path / "r6c" / "pass.json").write_text(json.dumps(["f000", "f001", "f002", "f004"]))
     return fk / "fakes.json", tmp_path / "r6c" / "pass.json"
+
+
+def _gates(index, g7_hits=0, g7b_matches=0, qa=True):
+    """The A1.2 / A1.3 gate files beside *index*, made for it."""
+    sha = RP._sha256(index)
+    (index.parent / "g7_r6c.json").write_text(json.dumps({"index_sha256": sha, "matches": g7_hits,
+                                                          "pass": g7_hits == 0}))
+    (index.parent / "g7b_sealed.json").write_text(json.dumps({"index_sha256": sha, "matches": g7b_matches,
+                                                             "pass": g7b_matches == 0}))
+    if qa:
+        RF.make_r6c_qa(index, index.parent / "qa_overlay.jpg")
 
 
 def _case(tmp_path):
@@ -241,33 +254,97 @@ def test_r6c_label_overlay_sheet(tmp_path):
     assert not doc["smoke_le_clean"] and all(a["dL_smoke"] > a["dL_clean"] for a in doc["alignment_all"].values())
 
 
+def test_the_p18_index_drops_sealed_matches_with_their_pairs(tmp_path):
+    """A1.2: --drop-ids (a G7b result) leaves the matched fakes and their r6cc pairs out and records them."""
+    bgx_val = _src("val", "kv_")
+    base, _doc = _base(tmp_path, bgx_val)
+    fakes, passed = _fakes(tmp_path, bgx_val)
+    g7b = tmp_path / "g7b.json"
+    g7b.write_text(json.dumps({"index_sha256": "x", "matches": 1, "pass": False, "drop_ids": ["f001"],
+                               "matched": {"f001": ["r6cc:video_id:Ab3_dE5-gH7"]}}))
+    res = RF.build_p18_index(base, [fakes], [passed], tmp_path / "grids", tmp_path / "i.json", drop_path=g7b)
+    idx = json.loads((tmp_path / "i.json").read_text())
+    ids = {(f["kind"], f["id"]) for f in idx["frames"] if f["kind"] in ("r6c", "r6cc")}
+    assert ids == {(k, i) for k in ("r6c", "r6cc") for i in ("f000", "f002", "f004")}
+    assert res["r6c"]["n_fakes"] == 3 and res["counts"]["r6c_dropped_sealed"] == 1
+    d = res["r6c"]["dropped_sealed"]
+    assert d["ids"] == ["f001"] and d["sha256"] == RP._sha256(g7b) and d["reasons"]["f001"]
+    g7b.write_text(json.dumps(["f003"]))                                     # f003 is not a consensus fake
+    with pytest.raises(ValueError, match="not among the consensus fakes"):
+        RF.build_p18_index(base, [fakes], [passed], tmp_path / "grids", tmp_path / "i.json", drop_path=g7b)
+
+
+def test_a_grid_made_on_another_frame_is_refused(tmp_path):
+    bgx_val = _src("val", "kv_")
+    base, _doc = _base(tmp_path, bgx_val)
+    fakes, passed = _fakes(tmp_path, bgx_val)
+    frame = tmp_path / "r6c" / "fakes" / "frames" / "f002.jpg"
+    cv2.imwrite(str(frame), np.full((H, W, 3), 33, np.uint8))                 # f002 re-rendered after its grid
+    with pytest.raises(ValueError, match="fresh grids folder"):
+        RF.build_p18_index(base, [fakes], [passed], tmp_path / "grids", tmp_path / "i.json")
+    (tmp_path / "grids" / RF.R6C_GRID_RECORD).unlink()                        # grids of unknown provenance
+    with pytest.raises(ValueError, match="fresh grids folder"):
+        RF.build_p18_index(base, [fakes], [passed], tmp_path / "grids", tmp_path / "i.json")
+
+
+def _train(T, tmp_path, opts, **kw):
+    args = dict(dataset_root=tmp_path, out_path=tmp_path / "cand.pt", epochs=1, batch_size=4, limit=40,
+                warmup_epochs=1, data_source="real_frames", composite=opts, select="val_loss", patience=100, base=8,
+                synth_mix=0.0)
+    args.update(kw)
+    return T.train(**args)
+
+
 def test_train_unet_p18_arm(tmp_path, monkeypatch):
-    """p18A trains with --synth-mix 0 (v2 share 0), refuses another v2 share, and refuses an index with fewer than
-    P18_MIN_FAKES consensus fakes unless it is a toy run (--limit); the checkpoint records the r6c provenance."""
+    """p18A trains with --synth-mix 0 (v2 share 0) and refuses another v2 share; fewer than P18_MIN_FAKES fakes are
+    refused even with --limit (only --p18-test-mode waives it, and it refuses an --out under p18/models); the
+    G7 / G7b / QA gates of that very index are never waived; the checkpoint records the r6c provenance."""
     from mlcore.training import train_unet as T
 
     _case(tmp_path)
+    index = tmp_path / "p18" / "index.json"
     kept = tmp_path / "kept.json"
     kept.write_text(json.dumps({"kept": ["p_train", "p_val"], "toy": False}))
     monkeypatch.setattr(T, "get_device", lambda: __import__("torch").device("cpu"))
-    opts = {"index": str(tmp_path / "p18" / "index.json"), "kept": str(kept), "mix": "p18A", "train": 4000,
-            "val": 1000}
+    opts = {"index": str(index), "kept": str(kept), "mix": "p18A", "train": 4000, "val": 1000}
     with pytest.raises(ValueError, match="contradicts"):
-        T.train(dataset_root=tmp_path, out_path=tmp_path / "m.pt", epochs=1, limit=40, data_source="real_frames",
-                composite=opts, synth_mix=0.1)
-    with pytest.raises(ValueError, match=f"at least {RF.P18_MIN_FAKES}"):
-        T.train(dataset_root=tmp_path, out_path=tmp_path / "m.pt", epochs=1, data_source="real_frames",
-                composite=opts, synth_mix=0.0)
+        _train(T, tmp_path, opts, synth_mix=0.1)
+    with pytest.raises(RF.P18GateError, match="g7_r6c.json missing"):
+        _train(T, tmp_path, opts, p18_test_mode=True)
+    _gates(index, g7_hits=1)
+    with pytest.raises(RF.P18GateError, match="G7 did not pass"):
+        _train(T, tmp_path, opts, p18_test_mode=True)
+    _gates(index, g7b_matches=2)
+    with pytest.raises(RF.P18GateError, match="G7b found 2"):
+        _train(T, tmp_path, opts, p18_test_mode=True)
+    _gates(index)
+    (index.parent / "qa_overlay.jpg").write_bytes(b"not the sheet")
+    with pytest.raises(RF.P18GateError, match="QA sheet"):
+        _train(T, tmp_path, opts, p18_test_mode=True)
+    _gates(index)
+    with pytest.raises(ValueError, match=f"at least {RF.P18_MIN_FAKES}"):      # --limit is no bypass
+        _train(T, tmp_path, opts)
+    with pytest.raises(ValueError, match="refuses to write a p18 candidate"):
+        _train(T, tmp_path, opts, p18_test_mode=True, out_path=tmp_path / "p18" / "models" / "x.pt")
+    with pytest.raises(ValueError, match="refuses to write a p18 candidate"):
+        _train(T, tmp_path, opts, p18_test_mode=True, out_path=tmp_path / "smoke_unet.candidate_p18A.pt")
+    with pytest.raises(ValueError, match="p18 mixes only"):
+        _train(T, tmp_path, {**opts, "mix": "p7A"}, p18_test_mode=True)
     out = tmp_path / "cand.pt"
-    T.train(dataset_root=tmp_path, out_path=out, epochs=1, batch_size=4, limit=40, warmup_epochs=1,
-            data_source="real_frames", composite=opts, select="val_loss", patience=100, base=8, synth_mix=0.0)
+    _train(T, tmp_path, opts, p18_test_mode=True, out_path=out)
     blob = __import__("torch").load(str(out), map_location="cpu", weights_only=False)
     man = blob["dataset_manifest"]
     assert man["train"]["mix"] == "p18A" and man["train"]["mix_shares"] == RF.P7_MIXES["p18A"]
     assert "mix" not in man and man["val"]["v2_tiles"] == 0                       # no v2 stream at all
     assert man["train"]["alloc"] == {"pos": 12, "r6c": 4, "r6cc": 2, "n8": 6, "n8r": 6, "bgx": 5, "mined": 5}
     assert man["train"]["r6c"]["n_fakes"] == 4 and man["train"]["base_index"]["frames"] == 10
+    p18 = man["train"]["p18"]
+    assert p18["test_mode"] and p18["gates"]["index_sha256"] == man["train"]["index_sha256"] == RP._sha256(index)
     assert set(blob["history"][0]["geometry"]) == {"pos", "r6c", "r6cc", "n8", "n8r", "bgx", "mined"}
+    (index.parent / "g7b_sealed.json").write_text("{}")
+    index.write_text(index.read_text() + " ")                                   # the index changed after its gates
+    with pytest.raises(RF.P18GateError, match="another index"):
+        _train(T, tmp_path, opts, p18_test_mode=True)
     args = T._build_arg_parser().parse_args(["--dataset", "real_frames", "--real-index", "i", "--real-kept", "k",
-                                             "--real-mix", "p18B"])
-    assert args.real_mix == "p18B" and args.synth_mix == 0.0
+                                             "--real-mix", "p18B", "--p18-test-mode"])
+    assert args.real_mix == "p18B" and args.synth_mix == 0.0 and args.p18_test_mode

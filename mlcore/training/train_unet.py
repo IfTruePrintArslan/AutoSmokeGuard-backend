@@ -762,6 +762,7 @@ def train(
     init_weights: Path | None = None,
     select: str = "dice",
     synth_mix: float = 0.0,
+    p18_test_mode: bool = False,
 ) -> dict[str, Any]:
     """Train the segmenter and save the best checkpoint.
 
@@ -802,6 +803,12 @@ def train(
         synth_mix: Composite runs only: share of each training epoch drawn
             from the on-disk v2 smoke_synth train split at ``dataset_root``
             (the rest is composite).  0 = composite only.
+        p18_test_mode: real_frames with a p18 mix only: waive the prereg's
+            minimum of consensus fakes (tests, toy runs); refuses an
+            ``out_path`` under a ``p18/models`` folder or named as a p18
+            candidate, and is recorded in the checkpoint (p18.py's chain of
+            custody refuses such a checkpoint).  The pre-training gates
+            (``real_frames.p18_gates``) are never waived.
 
     Returns:
         A summary dict with the best metrics, the history and timings.
@@ -816,6 +823,8 @@ def train(
         raise ValueError(f"synth_mix must be in [0, 1), got {synth_mix}")
     if not composite_like and (init_weights is not None or synth_mix):
         raise ValueError("init_weights and synth_mix are composite-run options")
+    if p18_test_mode and data_source != "real_frames":
+        raise ValueError("p18_test_mode is a real_frames (p18 mix) option")
     curve_path = Path(TRAINING_CURVE_PATH)
     if composite_like:
         out_path = Path(out_path)
@@ -879,7 +888,7 @@ def train(
     elif data_source == "real_frames":
         # p7 (rulings 80 / 81): real exhaust frames, tiles cut as c_ver cuts them; the prereg's mix.  p18: plus the
         # r6c fakes and their r6cc backgrounds (v2 share 0, so only --synth-mix 0 agrees with it).
-        from .real_frames import P7_MIXES, P7_TILE, P18_MIN_FAKES, RealFrameTiles  # noqa: PLC0415
+        from .real_frames import P7_MIXES, P7_TILE, P18_MIN_FAKES, RealFrameTiles, p18_gates  # noqa: PLC0415
 
         opts = dict(composite or {})
         mix_name = str(opts["mix"])
@@ -898,16 +907,30 @@ def train(
             n_train, n_val = min(n_train, int(limit)), min(n_val, max(4, int(limit) // 4))
         n_synth, n_val_synth = int(round(n_train * v2)), int(round(n_val * v2))
         shares = {k: v for k, v in mix.items() if k != "v2"}
+        is_p18 = bool(shares.get("r6c") or shares.get("r6cc"))
+        p18_record = None
+        if p18_test_mode and not is_p18:
+            raise ValueError("--p18-test-mode is for the p18 mixes only")
+        if is_p18:
+            out_parts = Path(out_path).resolve().parts
+            if p18_test_mode and (any(a == "p18" and b == "models" for a, b in zip(out_parts, out_parts[1:]))
+                                  or Path(out_path).name.startswith("smoke_unet.candidate_p18")):
+                raise ValueError(f"--p18-test-mode refuses to write a p18 candidate: {out_path}")
+            gates = p18_gates(opts["index"])   # prereg A1.2 / A1.3: G7, G7b, QA sheet, for this very index
+            n_fakes = int((json.loads(Path(opts["index"]).read_text()).get("r6c") or {}).get("n_fakes", 0))
+            if n_fakes < P18_MIN_FAKES and not p18_test_mode:
+                raise ValueError(f"{opts['index']} holds {n_fakes} consensus fakes: the p18 prereg trains only with "
+                                 f"at least {P18_MIN_FAKES}")
+            p18_record = {"gates": gates, "n_fakes": n_fakes, "min_fakes": P18_MIN_FAKES,
+                          "test_mode": bool(p18_test_mode)}
         real_train = RealFrameTiles(opts["index"], "train", shares, n_train - n_synth, seed, kept=kept_doc["kept"])
-        if shares.get("r6c") and not limit and real_train.r6c_fakes < P18_MIN_FAKES:
-            raise ValueError(f"{opts['index']} holds {real_train.r6c_fakes} consensus fakes: the p18 prereg trains "
-                             f"only with at least {P18_MIN_FAKES} (toy runs need --limit)")
         real_val = RealFrameTiles(opts["index"], "val", shares, n_val - n_val_synth, seed + 1, kept=kept_doc["kept"],
                                   resample=False)
         worker_init = _loader_worker_init if num_workers else None
         composite_train_manifest = {**real_train.manifest(), "mix": mix_name, "mix_shares": dict(mix),
                                     "kept_file": {"path": str(opts["kept"]), "sha256": _sha256(Path(opts["kept"])),
-                                                  "n_kept": kept_doc.get("n_kept"), "toy": bool(kept_doc.get("toy"))}}
+                                                  "n_kept": kept_doc.get("n_kept"), "toy": bool(kept_doc.get("toy"))},
+                                    "p18": p18_record}
         train_ds = real_train
         if n_synth:
             train_ds = MixedStream(real_train, SmokeSegDataset(dataset_root, "train", augment=True, cache=False,
@@ -1164,6 +1187,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                              "index's r6c fakes and r6cc backgrounds, v2 share 0)")
     parser.add_argument("--real-train", type=int, default=4000, help="real_frames: tiles per epoch (v2 included)")
     parser.add_argument("--real-val", type=int, default=1000, help="real_frames: frozen val tiles (v2 included)")
+    parser.add_argument("--p18-test-mode", action="store_true",
+                        help="real_frames, p18 mixes: tests / toy runs only -- waives the 100-fake minimum, refuses "
+                             "an --out under p18/models; the G7 / G7b / QA gates still apply")
     parser.add_argument("--synth-mix", type=float, default=0.0,
                         help="composite runs: share of each epoch drawn from the v2 smoke_synth train split at --data")
     return parser
@@ -1214,6 +1240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         init_weights=Path(args.init) if args.init else None,
         select=args.select,
         synth_mix=args.synth_mix,
+        p18_test_mode=args.p18_test_mode,
     )
     best = summary["best_metrics"]
     print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2, default=str))
