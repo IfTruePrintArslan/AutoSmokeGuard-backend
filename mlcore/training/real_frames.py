@@ -536,8 +536,9 @@ MIN_CROP_PX = 8
 MIN_BLOCKS = 2
 P7_TILE = 256
 SPLIT_NAMESPACE, VAL_FRACTION, SPLIT_SEED = "p7", 0.20, 20261211
-#: n8 / n8r: p8's same-domain clean-vehicle negatives, DB-Net-region and rear-zone tiles (last: p7's draws unchanged)
-KINDS = ("pos", "bgx", "mined", "n8", "n8r")
+#: n8 / n8r: p8's same-domain clean-vehicle negatives, DB-Net-region and rear-zone tiles (last: p7's draws unchanged);
+#: r6c / r6cc: p18's 3D synthetic plumes and their clean background frames (after them: p7's and p8's draws unchanged)
+KINDS = ("pos", "bgx", "mined", "n8", "n8r", "r6c", "r6cc")
 #: The prereg's arms: share of each epoch's tiles (v2 = shipped's original training data, smoke_synth).
 P7_MIXES: dict[str, dict[str, float]] = {
     "p7A": {"pos": 0.50, "bgx": 0.25, "mined": 0.25},
@@ -545,6 +546,10 @@ P7_MIXES: dict[str, dict[str, float]] = {
     # p8 prereg (2026-12-12) + amendment 1: p7B plus N8 = N8-region (n8) + N8-rear (n8r), 50 / 50 of the N8 share
     "p8A": {"pos": 0.35, "v2": 0.15, "n8": 0.125, "n8r": 0.125, "bgx": 0.125, "mined": 0.125},
     "p8B": {"pos": 0.30, "v2": 0.10, "n8": 0.175, "n8r": 0.175, "bgx": 0.125, "mined": 0.125},
+    # p18 prereg (2026-12-13): p8B's sources with v2 removed (share 0: --synth-mix 0) plus the r6c fakes and their
+    # paired clean background tiles (r6cc); the prereg table's columns, in its order
+    "p18A": {"pos": 0.30, "r6c": 0.10, "r6cc": 0.05, "n8": 0.15, "n8r": 0.15, "bgx": 0.125, "mined": 0.125},
+    "p18B": {"pos": 0.20, "r6c": 0.20, "r6cc": 0.10, "n8": 0.125, "n8r": 0.125, "bgx": 0.125, "mined": 0.125},
 }
 
 
@@ -867,6 +872,12 @@ class RealFrameTiles:
     epoch are a function of ``(seed, epoch)`` (``resample=False``: always epoch 0), made in the main process
     (:meth:`set_epoch`), so the tiles do not depend on the DataLoader's workers.  Labels: a positive's mask
     (255 / ``MASK_IGNORE`` / 0) cut and resized (nearest) with the crop; a negative's is all 0.
+
+    p18 (:func:`build_p18_index`): an ``r6c`` tile (a 3D synthetic plume composited on a real frame) and an ``r6cc``
+    tile (that fake's clean background frame, the same boxes) are drawn uniformly over the fakes of *split*, their
+    geometry as a positive's; a fake with no DB-Net region holding smoke uses its plume-centred crops (a scale
+    uniformly, ``plume_s<scale>``).  An r6c label is :func:`alpha_label` of the fake's alpha, cut and resized as a
+    positive's mask; an r6cc label is all 0.
     """
 
     ignore_value = MASK_IGNORE
@@ -945,6 +956,10 @@ class RealFrameTiles:
                         boxes, geom = f["boxes"][other[0]], f"{other[0]}_for_{t}"
                     elif kind == "pos":
                         boxes, geom = [f["core_box"]], "core_box"
+                    elif kind in ("r6c", "r6cc"):   # p18: no region holds smoke -> a plume-centred scale uniformly
+                        scales = sorted(f["fallback"])
+                        sc = scales[int(rng.integers(len(scales)))]
+                        boxes, geom = f["fallback"][sc], f"plume_{sc}"
                     else:
                         boxes, geom = f["rear"], "rear"
                 box = boxes[int(rng.integers(len(boxes)))]
@@ -994,6 +1009,9 @@ class RealFrameTiles:
             if m is None or list(m.shape) != list(f["shape"]):
                 raise OSError(f"{f['id']}: mask unreadable or not {f['shape']}")
             mask = cv2.resize(m[y0:y1, x0:x1], (P7_TILE, P7_TILE), interpolation=cv2.INTER_NEAREST)
+        elif kind == "r6c":   # p18: the label from the fake's visible plume alpha (frame-aligned)
+            m = alpha_label(read_alpha(f["alpha"], f["shape"]))
+            mask = cv2.resize(m[y0:y1, x0:x1], (P7_TILE, P7_TILE), interpolation=cv2.INTER_NEAREST)
         else:
             mask = np.zeros((P7_TILE, P7_TILE), np.uint8)
         if flip:
@@ -1032,7 +1050,14 @@ class RealFrameTiles:
                 "n8r_origin_tiles": self.origin_counts(),
                 "n8r_origin_shares": {o: round(n / max(1, self.alloc.get("n8r", 0)), 4)
                                       for o, n in self.origin_counts().items()},
+                "base_index": idx.get("base_index"), "r6c": idx.get("r6c"),
+                "r6c_sampling": "uniform over the fakes of the split (r6c and r6cc alike)",
                 "enhance": self.do_enhance, "tile": P7_TILE}
+
+    @property
+    def r6c_fakes(self) -> int:
+        """Consensus fakes in the whole index (both splits; p18's minimum is on this number)."""
+        return int((json.loads(self.index_path.read_text()).get("r6c") or {}).get("n_fakes", 0))
 
 
 # --------------------------------------------------------------------------- #
@@ -1458,6 +1483,314 @@ def n8_drops(qa_key_path: str | Path, answer_paths: Sequence[str | Path], n8_pat
 
 
 # --------------------------------------------------------------------------- #
+# p18: r6c 3D synthetic plumes and their clean backgrounds (prereg 2026-12-13-p18)
+# --------------------------------------------------------------------------- #
+
+#: Labels from a fake's visible plume alpha (``fakes/alpha/<id>.png``: uint8 = round(alpha x 255), aligned to the
+#: fake's frame): smoke where alpha >= R6C_SMOKE_ALPHA; ignored (out of the loss) where R6C_IGNORE_ALPHA <= alpha <
+#: R6C_SMOKE_ALPHA; 0 elsewhere.
+R6C_SMOKE_ALPHA = 0.10
+R6C_IGNORE_ALPHA = 0.03
+#: The prereg's minimum: train only with at least this many consensus fakes (a toy run with --limit excepted).
+P18_MIN_FAKES = 100
+#: The prereg's alignment check before any training: the labels of this many random fakes over their frames.
+R6C_QA_FAKES, R6C_QA_SEED = 20, 20261213
+R6C_SCHEMA = "asg.p18_r6c/1"
+R6C_VEHICLE_FIELDS = ("vid", "key", "rel", "path", "group", "dataset", "sha256", "shape", "box", "view",
+                      "vehicle_type")
+
+
+def alpha_label(alpha: np.ndarray) -> np.ndarray:
+    """p18's label of a fake (uint8: ``MASK_SMOKE`` / ``MASK_IGNORE`` / 0) from its visible plume alpha: a uint8
+    array is alpha x 255 (as the fakes store it), any other dtype alpha in [0, 1]."""
+    a = np.asarray(alpha)
+    a = a.astype(np.float32) / 255.0 if a.dtype == np.uint8 else a.astype(np.float32)
+    out = np.zeros(a.shape, np.uint8)
+    out[a >= R6C_IGNORE_ALPHA] = MASK_IGNORE
+    out[a >= R6C_SMOKE_ALPHA] = MASK_SMOKE
+    return out
+
+
+def read_alpha(path: str | Path, shape: Sequence[int] | None = None) -> np.ndarray:
+    """A fake's stored alpha (single-channel uint8), checked against the frame's *shape*."""
+    a = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if a is None or a.ndim != 2 or a.dtype != np.uint8:
+        raise OSError(f"{path}: not a single-channel uint8 alpha")
+    if shape is not None and list(a.shape) != [int(shape[0]), int(shape[1])]:
+        raise OSError(f"{path}: alpha {list(a.shape)} is not aligned to a {list(shape)} frame")
+    return a
+
+
+def plume_boxes(smoke: np.ndarray, vehicle_w: float) -> dict[str, list[list[int]]]:
+    """p18's fallback crops of a fake with no DB-Net region holding smoke: per N8-rear scale (``REAR_SCALES``) one
+    box of side ``scale x the vehicle's width`` and aspect ``REAR_ASPECT`` (as :func:`rear_zone_boxes`), centred on
+    the plume -- the centre of the bounding box of its smoke-labelled pixels; moved inside the frame; a box under
+    ``MIN_CROP_PX`` is left out.  ``{}`` when *smoke* is empty."""
+    h, w = smoke.shape[:2]
+    ys, xs = np.nonzero(smoke)
+    if not len(xs):
+        return {}
+    cx, cy = (int(xs.min()) + int(xs.max()) + 1) / 2.0, (int(ys.min()) + int(ys.max()) + 1) / 2.0
+    vw = max(1.0, float(vehicle_w))
+    out: dict[str, list[list[int]]] = {}
+    for sc in REAR_SCALES:
+        side = sc * vw
+        cw, ch = min(float(w), side * math.sqrt(REAR_ASPECT)), min(float(h), side / math.sqrt(REAR_ASPECT))
+        if cw < MIN_CROP_PX or ch < MIN_CROP_PX:
+            continue
+        x0 = int(round(min(max(0.0, cx - cw / 2.0), w - cw)))
+        y0 = int(round(min(max(0.0, cy - ch / 2.0), h - ch)))
+        out[f"s{sc:g}"] = [[x0, y0, min(w, x0 + int(round(cw))), min(h, y0 + int(round(ch)))]]
+    return out
+
+
+def r6c_regions(grid: np.ndarray, shape: Sequence[int], smoke: np.ndarray) -> dict[str, list[list[int]]]:
+    """A fake's crop boxes per geometry: the DB-Net regions (:func:`frame_regions`, ``MIN_BLOCKS``) on the fake
+    frame whose blocks hold at least one smoke-labelled pixel (as p7's positives: regions over the plume)."""
+    return {tag: _box_list(b for b, inside, _r in frame_regions(grid, shape, thr)
+                           if smoke[b[1]:b[3], b[0]:b[2]][inside].any())
+            for tag, thr, _share in GEOMETRY}
+
+
+def _pass_ids(path: str | Path) -> list[str]:
+    d = json.loads(Path(path).read_text())
+    ids = d.get("ids") if isinstance(d, dict) else d
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise ValueError(f"{path}: not a list of fake ids (or {{\"ids\": [...]}})")
+    return ids
+
+
+def load_r6c(fakes_paths: Sequence[str | Path], pass_paths: Sequence[str | Path]
+             ) -> tuple[dict[str, tuple[dict[str, Any], Path]], list[str], dict[str, Any]]:
+    """The fakes of every manifest (``{id: (record, the manifest's folder)}``; frames and alphas are
+    ``<folder>/frames/<id>.jpg`` and ``<folder>/alpha/<id>.png``), the consensus-pass ids (sorted, every one in a
+    manifest) and the files' provenance.  An id in two manifests raises."""
+    fakes: dict[str, tuple[dict[str, Any], Path]] = {}
+    meta: dict[str, Any] = {"manifests": [], "passed": []}
+    for p in fakes_paths:
+        p = Path(p)
+        rows = json.loads(p.read_text())["fakes"]
+        for r in rows:
+            if r["id"] in fakes:
+                raise ValueError(f"fake {r['id']} is in two manifests ({p.name})")
+            fakes[r["id"]] = (r, p.resolve().parent)
+        meta["manifests"].append({"file": str(p.resolve()), "sha256": RP._sha256(p), "fakes": len(rows)})
+    passed: set[str] = set()
+    for p in pass_paths:
+        ids = _pass_ids(p)
+        passed |= set(ids)
+        meta["passed"].append({"file": str(Path(p).resolve()), "sha256": RP._sha256(Path(p)), "ids": len(ids)})
+    unknown = sorted(passed - set(fakes))
+    if unknown:
+        raise ValueError(f"{len(unknown)} consensus-pass ids are in no fakes manifest (e.g. {unknown[:3]})")
+    return fakes, sorted(passed), meta
+
+
+def build_p18_index(base_index: str | Path, fakes_paths: Sequence[str | Path], pass_paths: Sequence[str | Path],
+                    grids_dir: str | Path, out_path: str | Path, *, device: str | None = None,
+                    verify_sha: bool = True) -> dict[str, Any]:
+    """The p18 tile index (prereg 2026-12-13-p18): every frame of *base_index* (p8's index: pos, bgx, mined, n8, n8r
+    exactly as p8B trained on them) plus, per consensus-pass fake (*pass_paths*, ids of *fakes_paths*):
+
+    * ``r6c``: the fake frame; boxes = :func:`r6c_regions` per geometry (DB-Net Coarse2fine grids of the fake frames,
+      computed into *grids_dir* as every index's grids are, :func:`dbnet_grids`); ``fallback`` = :func:`plume_boxes`
+      when no region at either threshold holds smoke (else ``{}``); label = :func:`alpha_label` of its alpha;
+    * ``r6cc``: the fake's background frame (``vehicle.path``, read as ``plume3d_kit.make_fake`` reads it: the frame
+      as stored, the fake has its shape), the same ``boxes`` and ``fallback``; label all 0.
+
+    Both carry the background's source key (:func:`negative_source` of ``vehicle.group``: the YouTube id, or the bgx
+    source -- the key the base index's bgx negatives carry) and its :func:`p7_split`.  The fake, its alpha and its
+    background must have one shape (and the background its recorded sha256).  A fake with no smoke-labelled pixel,
+    or no crop, is left out (counted)."""
+    base_path = Path(base_index)
+    base = json.loads(base_path.read_text())
+    if base.get("schema") != P7_INDEX_SCHEMA:
+        raise ValueError(f"{base_index}: not a p7 index ({base.get('schema')})")
+    if base.get("r6c") or any(f["kind"] in ("r6c", "r6cc") for f in base["frames"]):
+        raise ValueError(f"{base_index} already holds r6c tiles: give the p8 index")
+    missing = [f["id"] for f in base["frames"]
+               if not Path(f["path"]).is_file() or (f["kind"] == "pos" and not Path(f["mask"]).is_file())]
+    if missing:
+        raise OSError(f"{len(missing)} frames (or masks) of {base_path.name} are missing (e.g. {missing[:3]})")
+    fakes, use, meta = load_r6c(fakes_paths, pass_paths)
+    counts: Counter = Counter(r6c_manifest_fakes=len(fakes), r6c_pass_ids=len(use),
+                              r6c_not_passed=len(fakes) - len(use))
+    dbnet_grids([{"ref": f"r6c:{fid}", "path": str(fakes[fid][1] / "frames" / f"{fid}.jpg")} for fid in use],
+                grids_dir, device=device)
+    new: list[dict[str, Any]] = []
+    dropped: dict[str, str] = {}
+    fallback_ids: list[str] = []
+    for fid in use:
+        rec, folder = fakes[fid]
+        v = rec["vehicle"]
+        frame_p, alpha_p, bg_p = folder / "frames" / f"{fid}.jpg", folder / "alpha" / f"{fid}.png", Path(v["path"])
+        img = cv2.imread(str(frame_p), cv2.IMREAD_COLOR)
+        bg = cv2.imread(str(bg_p), cv2.IMREAD_COLOR)
+        if img is None or bg is None:
+            raise OSError(f"{fid}: fake frame or background unreadable")
+        shape = tuple(int(s) for s in img.shape[:2])
+        if tuple(bg.shape[:2]) != shape or (v.get("shape") and tuple(int(s) for s in v["shape"]) != shape):
+            raise ValueError(f"{fid}: fake {shape} and background {tuple(bg.shape[:2])} / {v.get('shape')} differ")
+        if verify_sha and v.get("sha256") and RP._sha256(bg_p) != v["sha256"]:
+            raise ValueError(f"{fid}: background {v.get('key')} differs from its recorded sha256")
+        lab = alpha_label(read_alpha(alpha_p, shape))
+        smoke = lab == MASK_SMOKE
+        if not smoke.any():
+            dropped[fid] = "no pixel with alpha >= 0.10"
+            counts["r6c_no_smoke_px"] += 1
+            continue
+        boxes = r6c_regions(load_grid(grids_dir, f"r6c:{fid}", shape), shape, smoke)
+        fallback = {} if any(boxes.values()) else plume_boxes(smoke, float(v["box"][2]))
+        if not any(boxes.values()) and not fallback:
+            dropped[fid] = "no region with smoke and every plume-centred crop under MIN_CROP_PX"
+            counts["r6c_no_crop"] += 1
+            continue
+        if fallback:
+            fallback_ids.append(fid)
+        src = negative_source(v.get("group") or v["key"])
+        split = p7_split(src)
+        veh = {k: v.get(k) for k in R6C_VEHICLE_FIELDS}
+
+        def common() -> dict[str, Any]:   # one copy per entry: the same boxes, no shared lists
+            return {"shape": list(shape), "source": src, "split": split,
+                    "boxes": {t: [list(b) for b in bs] for t, bs in boxes.items()},
+                    "fallback": {s: [list(b) for b in bs] for s, bs in fallback.items()}, "rear": []}
+
+        new.append({"kind": "r6c", "id": fid, "ref": f"r6c:{fid}", "path": str(frame_p),
+                    "sha256": RP._sha256(frame_p), "alpha": str(alpha_p), "alpha_sha256": RP._sha256(alpha_p),
+                    **common(), "background": str(bg_p), "vehicle": veh, "sim_id": rec.get("sim_id"),
+                    "manifest": folder.name, "smoke_px": int(smoke.sum()),
+                    "ignore_px": int((lab == MASK_IGNORE).sum())})
+        new.append({"kind": "r6cc", "id": fid, "ref": str(v.get("key") or bg_p), "path": str(bg_p),
+                    "sha256": v.get("sha256") or RP._sha256(bg_p), **common(), "fake": f"r6c:{fid}",
+                    "vehicle": veh})
+        counts["r6c"] += 1
+        counts["r6cc"] += 1
+        counts["r6c_fallback"] += int(bool(fallback))
+        counts["r6c_no_0.7_region"] += int(not boxes["0.7"])
+    frames = list(base["frames"]) + new
+    by = Counter((f["kind"], f["split"]) for f in frames)
+    r6 = [f for f in new if f["kind"] == "r6c"]
+    meta.update(schema=R6C_SCHEMA, prereg="r4gates/plans/2026-12-13-p18-prereg.md", n_fakes=len(r6),
+                label={"smoke_alpha": R6C_SMOKE_ALPHA, "ignore_alpha": R6C_IGNORE_ALPHA, "mask_smoke": MASK_SMOKE,
+                       "mask_ignore": MASK_IGNORE, "alpha_encoding": "uint8 = round(alpha x 255)"},
+                regions="DB-Net Coarse2fine regions (GEOMETRY, MIN_BLOCKS) on the fake frame with >= 1 smoke px "
+                        "in their blocks",
+                fallback={"scales": list(REAR_SCALES), "aspect": REAR_ASPECT, "side": "scale x vehicle box width",
+                          "centre": "bbox centre of the fake's smoke-labelled pixels", "fakes": fallback_ids},
+                split_key="negative_source(vehicle.group): the YouTube id, or the bgx source",
+                dropped=dropped, grids=str(Path(grids_dir).resolve()),
+                fakes_by_split=dict(Counter(f["split"] for f in r6)),
+                sources_by_split={s: len({f["source"] for f in r6 if f["split"] == s}) for s in ("train", "val")},
+                sims=len({f["sim_id"] for f in r6}))
+    res = {k: v for k, v in base.items() if k not in ("frames", "counts", "by_kind_split", "sources")}
+    res.update(base_index={"file": str(base_path.resolve()), "sha256": RP._sha256(base_path),
+                           "frames": len(base["frames"]), "by_kind_split": base.get("by_kind_split")},
+               r6c=meta, counts={**base.get("counts", {}), **dict(counts)},
+               by_kind_split={f"{k}:{s}": n for (k, s), n in sorted(by.items())},
+               sources={f"{k}:{s}": len({f['source'] for f in frames if f['kind'] == k and f['split'] == s})
+                        for k, s in sorted(by)},
+               frames=frames)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def _first_box(f: Mapping[str, Any]) -> tuple[list[int], str]:
+    for tag, _thr, _share in GEOMETRY:
+        if f["boxes"].get(tag):
+            return list(f["boxes"][tag][0]), tag
+    sc = sorted(f["fallback"])[len(f["fallback"]) // 2]
+    return list(f["fallback"][sc][0]), f"plume_{sc}"
+
+
+def r6c_alignment(f: Mapping[str, Any]) -> dict[str, float]:
+    """How the label sits on the fake: mean |L*(fake) - L*(background)| (OpenCV 0-255 scale) on the smoke-labelled
+    pixels and on the pixels labelled 0 -- the plume changes the frame where the label says, and nowhere else but
+    for JPEG noise, when the alpha is aligned."""
+    img = cv2.imread(f["path"], cv2.IMREAD_COLOR)
+    bg = cv2.imread(f["background"], cv2.IMREAD_COLOR)
+    lab = alpha_label(read_alpha(f["alpha"], f["shape"]))
+    d = np.abs(cv2.cvtColor(img, cv2.COLOR_BGR2LAB)[..., 0].astype(np.float32)
+               - cv2.cvtColor(bg, cv2.COLOR_BGR2LAB)[..., 0].astype(np.float32))
+    smoke, clean = lab == MASK_SMOKE, lab == 0
+    return {"dL_smoke": round(float(d[smoke].mean()), 2) if smoke.any() else 0.0,
+            "dL_clean": round(float(d[clean].mean()), 2) if clean.any() else 0.0}
+
+
+def make_r6c_qa(index_path: str | Path, out_path: str | Path, *, n: int = R6C_QA_FAKES,
+                seed: int = R6C_QA_SEED) -> dict[str, Any]:
+    """The prereg's alignment check before any training: *n* random fakes of a p18 index (seeded), one row each --
+    the fake frame with its label's contours (GREEN smoke, YELLOW the ignore band's outer edge) and its first crop
+    box (MAGENTA), that crop's r6c tile with the same contours, and the paired r6cc tile (the background, the same
+    box).  Writes *out_path* (jpg) and ``<out_path>.json`` (the fakes shown, their boxes and :func:`r6c_alignment`
+    over every fake of the index)."""
+    idx = json.loads(Path(index_path).read_text())
+    r6 = sorted((f for f in idx["frames"] if f["kind"] == "r6c"), key=lambda f: f["id"])
+    pair = {f["id"]: f for f in idx["frames"] if f["kind"] == "r6cc"}
+    if not r6:
+        raise ValueError(f"{index_path}: no r6c fakes")
+    rng = np.random.default_rng(int(seed))
+    pick = sorted(int(i) for i in rng.choice(len(r6), size=min(int(n), len(r6)), replace=False))
+    vh, tile, gap, bar = 288, 256, 8, 24
+    rows, shown = [], []
+    for i in pick:
+        f, c = r6[i], pair[r6[i]["id"]]
+        if c["boxes"] != f["boxes"] or c["fallback"] != f["fallback"]:
+            raise ValueError(f"{f['id']}: r6c and r6cc boxes differ")
+        img = cv2.imread(f["path"], cv2.IMREAD_COLOR)
+        bg = cv2.imread(c["path"], cv2.IMREAD_COLOR)
+        lab = alpha_label(read_alpha(f["alpha"], f["shape"]))
+        (x0, y0, x1, y1), geom = _first_box(f)
+
+        def contours(view: np.ndarray, m: np.ndarray, thick: int) -> np.ndarray:
+            for sel, col in (((m > 0), (0, 220, 255)), ((m == MASK_SMOKE), (0, 255, 0))):
+                cs, _ = cv2.findContours(sel.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                cv2.drawContours(view, cs, -1, col, thick)
+            return view
+
+        s = vh / float(f["shape"][0])
+        vw = int(round(f["shape"][1] * s))
+        view = cv2.resize(img, (vw, vh), interpolation=cv2.INTER_AREA)
+        contours(view, cv2.resize(lab, (vw, vh), interpolation=cv2.INTER_NEAREST), 1)
+        cv2.rectangle(view, (int(x0 * s), int(y0 * s)), (int(x1 * s), int(y1 * s)), (255, 0, 255), 1)
+        t6 = contours(to_tile(img[y0:y1, x0:x1], tile),
+                      cv2.resize(lab[y0:y1, x0:x1], (tile, tile), interpolation=cv2.INTER_NEAREST), 2)
+        tc = to_tile(bg[y0:y1, x0:x1], tile)
+        al = r6c_alignment(f)
+        row = np.full((bar + max(vh, tile), vw + tile * 2 + gap * 2, 3), 24, np.uint8)
+        RP._label(row, f"{f['id']} {f['split']} {f['source'][:22]}  {geom}  dL smoke {al['dL_smoke']:.1f} / "
+                       f"clean {al['dL_clean']:.1f}   | r6c tile | r6cc tile", (4, bar - 7), 0.5)
+        row[bar:bar + vh, :vw] = view
+        row[bar:bar + tile, vw + gap:vw + gap + tile] = t6
+        row[bar:bar + tile, vw + 2 * gap + tile:vw + 2 * gap + 2 * tile] = tc
+        rows.append(row)
+        shown.append({"id": f["id"], "box": [x0, y0, x1, y1], "geometry": geom, **al})
+    cw = max(r.shape[1] for r in rows)
+    cells = [np.pad(r, ((0, gap), (0, cw - r.shape[1] + gap), (0, 0)), constant_values=24) for r in rows]
+    half = (len(cells) + 1) // 2
+    cols = [np.vstack(cells[:half]), np.vstack(cells[half:]) if cells[half:] else None]
+    if cols[1] is not None and cols[1].shape[0] < cols[0].shape[0]:
+        cols[1] = np.pad(cols[1], ((0, cols[0].shape[0] - cols[1].shape[0]), (0, 0), (0, 0)), constant_values=24)
+    sheet = np.hstack([c for c in cols if c is not None])
+    head = np.full((34, sheet.shape[1], 3), 24, np.uint8)
+    RP._label(head, f"p18 r6c label alignment: {len(rows)} random fakes (seed {seed}) of {len(r6)}.  GREEN = smoke "
+                    f"(alpha >= {R6C_SMOKE_ALPHA}), YELLOW = edge of the ignore band (alpha >= {R6C_IGNORE_ALPHA}), "
+                    "MAGENTA = the crop", (6, 23), 0.6)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out), np.vstack([head, sheet]), [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    every = {f["id"]: r6c_alignment(f) for f in r6}
+    doc = {"index": str(Path(index_path).resolve()), "seed": int(seed), "n": len(rows), "shown": shown,
+           "alignment_all": every,
+           "alignment_summary": {k: round(float(np.median([a[k] for a in every.values()])), 2)
+                                 for k in ("dL_smoke", "dL_clean")},
+           "smoke_le_clean": sorted(i for i, a in every.items() if a["dL_smoke"] <= a["dL_clean"])}
+    Path(str(out) + ".json").write_text(json.dumps(doc, indent=1))
+    return {k: v for k, v in doc.items() if k not in ("alignment_all", "shown")} | {"sheet": str(out)}
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -1522,6 +1855,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--n8", required=True)
     a.add_argument("--out", required=True)
     a.add_argument("--rulings", default=None, help="amendment 3: the gate's N8 QA rulings (drops before round 2)")
+    r6p = sub.add_parser("r6c", help="p18: r6c 3D synthetic plumes (r6c) and their clean backgrounds (r6cc)")
+    r6s = r6p.add_subparsers(dest="r6ccmd", required=True)
+    a = r6s.add_parser("index", help="the p18 tile index: the base (p8) index plus the consensus fakes' r6c / r6cc")
+    a.add_argument("--base", required=True, help="the p8 tile index (its frames are kept as they are)")
+    a.add_argument("--fakes", nargs="+", required=True, help="fakes manifests (fakes.json, fakes_b2.json, ...)")
+    a.add_argument("--passed", nargs="+", required=True, help="consensus-pass id files (one per batch)")
+    a.add_argument("--grids", required=True, help="DB-Net grids of the fake frames (missing ones are computed)")
+    a.add_argument("--out", required=True)
+    a.add_argument("--device", default=None)
+    a = r6s.add_parser("qa", help="the prereg's label-overlay sheet (random fakes, seeded) + <out>.json")
+    a.add_argument("--index", required=True)
+    a.add_argument("--out", required=True)
+    a.add_argument("--n", type=int, default=R6C_QA_FAKES)
+    a.add_argument("--seed", type=int, default=R6C_QA_SEED)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.cmd == "grids":
@@ -1539,6 +1886,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.cmd == "index":
         res = build_index(args.labels, args.cache, args.assets, args.grids, args.out, frame_limit=args.frame_limit,
                           n8_path=args.n8, n8_drops_path=args.n8_drops)
+    elif args.cmd == "r6c":
+        if args.r6ccmd == "index":
+            res = build_p18_index(args.base, args.fakes, args.passed, args.grids, args.out, device=args.device)
+        else:
+            res = make_r6c_qa(args.index, args.out, n=args.n, seed=args.seed)
     elif args.cmd == "n8":
         if args.n8cmd == "select":
             res = select_n8(args.spec, args.out)

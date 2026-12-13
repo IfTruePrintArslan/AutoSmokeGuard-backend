@@ -7,6 +7,8 @@ NOT training data -- a grading kit.  Steps (each writes under ``--out``, the r6 
     python -m mlcore.training.plume3d_kit vehicles --out R6 --cache CACHE --n 60 --seed 2026121
     python -m mlcore.training.plume3d_kit masks    --out R6 --sam CHECKPOINT
     python -m mlcore.training.plume3d_kit fakes    --out R6 --n 40 --seed 2026121 --real-stats STATS
+    python -m mlcore.training.plume3d_kit fakes    --out R6 ... --id-offset 83 --fakes-json fakes_b2.json
+                                                   --exclude-from R6/fakes/fakes.json   (a later batch; no overwrite)
     python -m mlcore.training.plume3d_kit reals    --out R6 --rows R6/reals/candidates_final.json --seed 2026121
     python -m mlcore.training.plume3d_kit kit      --out R6 --seed 2026121
 
@@ -712,15 +714,51 @@ def _spread_key(rec: Mapping[str, Any], v: Mapping[str, Any], uses: Mapping[Any,
     return tuple(uses[k] for k in _use_keys(rec, v))
 
 
+def _combo(rec: Mapping[str, Any], v: Mapping[str, Any]) -> tuple[Any, ...]:
+    """One fake's exact combination: its sim, view, render frame and vehicle."""
+    return rec["sim_id"], rec["view_name"], rec["frame"], v["vid"]
+
+
+def _prior_fakes(manifests: Iterable[Path]) -> tuple[set[tuple[Any, ...]], Counter]:
+    """Earlier batches' fakes manifests: their fakes' combos (:func:`_combo`) and use counters (:func:`_use_keys`)."""
+    combos: set[tuple[Any, ...]] = set()
+    uses: Counter = Counter()
+    for p in manifests:
+        for f in json.loads(Path(p).read_text())["fakes"]:
+            rec = {"sim_id": f["sim_id"], "view_name": f["view_name"], "frame": f["frame_no"]}
+            combos.add(_combo(rec, f["vehicle"]))
+            for k in _use_keys(rec, f["vehicle"]):
+                uses[k] += 1
+    return combos, uses
+
+
 def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
-              min_free_gb: float | None = None, only: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """*n* fakes, one per vehicle (in ``vehicles.json`` order), at most :data:`SIM_CAP` per sim, each sim's soot
-    colour and views mixed; every fake's render, placement and camera match recorded.  *only*: the sims to draw
-    from (a batch; default every finished sim)."""
+              min_free_gb: float | None = None, only: Sequence[str] | None = None, *, sim_cap: int | None = None,
+              id_offset: int = 0, fakes_json: str = "fakes.json",
+              exclude_from: Sequence[Path] = ()) -> list[dict[str, Any]]:
+    """*n* fakes, one per vehicle (in ``vehicles.json`` order), at most *sim_cap* (default :data:`SIM_CAP`) per sim
+    in this run, each sim's soot colour and views mixed; every fake's render, placement and camera match recorded.
+    *only*: the sims to draw from (a batch; default every finished sim).
+
+    A later batch in the same ``fakes/``: ids from ``f<id_offset>``, its own manifest *fakes_json*, and
+    *exclude_from* (earlier batches' manifests): a combo (:func:`_combo`) already made there is skipped, and their
+    uses count in the spread order (:func:`_spread_key`) but not toward *sim_cap*.  Nothing is written if a file of
+    an id this run could write, or the manifest, already exists (:class:`FileExistsError`)."""
+    cap = SIM_CAP if sim_cap is None else int(sim_cap)
+    if id_offset < 0 or not fakes_json or Path(fakes_json).name != fakes_json:
+        raise ValueError(f"id_offset must be >= 0 and fakes_json a bare file name: {id_offset}, {fakes_json!r}")
+    fdir = out / "fakes"
+    ids = [f"f{id_offset + i:03d}" for i in range(n)]
+    clash = [p for p in [fdir / fakes_json] + [fdir / sub / f"{fid}.{ext}" for fid in ids
+                                                for sub, ext in (("frames", "jpg"), ("tiles", "png"), ("alpha", "png"))]
+             if p.exists()]
+    if clash:
+        raise FileExistsError(f"{len(clash)} output file(s) already exist, nothing written (a later batch needs "
+                              f"--id-offset and --fakes-json): " + ", ".join(str(p) for p in clash[:6]))
+    prior_combos, spread = _prior_fakes(exclude_from)
     vdoc = json.loads((out / "vehicles.json").read_text())
     ranges = kit_ranges(real_stats)
     recs = load_renders(out, only)
-    fdir = out / "fakes"
     for sub in ("frames", "tiles", "alpha"):
         (fdir / sub).mkdir(parents=True, exist_ok=True)
     uses: Counter = Counter()
@@ -741,14 +779,15 @@ def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
                                                        f"edge={mq['straight_edge']:.2f})"})
             continue
         img = cv2.imread(v["path"], cv2.IMREAD_COLOR)
-        cands = [r for r in recs if _render_ok_for(r, v) and uses[r["sim_id"]] < SIM_CAP]
+        cands = [r for r in recs if _render_ok_for(r, v) and uses[r["sim_id"]] < cap
+                 and _combo(r, v) not in prior_combos]
         if not cands:
             rejects.append({"vid": v["vid"], "reject": "no_render_for_view"})
             continue
         # least-used sims first, and within a sim its least-used render, view and frame, and a source video it has
-        # not been placed on (spread); then a seeded order
+        # not been placed on (spread, counting the earlier batches' uses); then a seeded order
         order = rng.permutation(len(cands))
-        cands = sorted((cands[i] for i in order), key=lambda r: _spread_key(r, v, uses))
+        cands = sorted((cands[i] for i in order), key=lambda r: _spread_key(r, v, spread))
         done = False
         for rec in cands[:tries]:
             res, info = make_fake(v, mask, rec, rng, ranges, frame=img)
@@ -756,12 +795,13 @@ def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
                 rejects.append({"vid": v["vid"], **{k: info.get(k) for k in ("render", "reject", "stats", "quality",
                                                                              "quality_fails")}})
                 continue
-            fid = f"f{len(rows):03d}"
+            fid = ids[len(rows)]
             (fdir / "frames" / f"{fid}.jpg").write_bytes(res["frame_jpg"])
             cv2.imwrite(str(fdir / "tiles" / f"{fid}.png"), res["tile"])
             cv2.imwrite(str(fdir / "alpha" / f"{fid}.png"), np.round(res["alpha"] * 255).astype(np.uint8))
             for k_ in _use_keys(rec, v):
                 uses[k_] += 1
+                spread[k_] += 1
             rows.append({"id": fid, "vehicle": v, "mask": vdoc["masks"][v["vid"]], "mask_quality": mq,
                          "spec_soot": rec["spec"]["soot"],
                          "wind": rec["spec"]["wind"], "puff": bool(rec["spec"]["puff"]), "view_name": rec["view_name"],
@@ -770,11 +810,12 @@ def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
             break
         if not done:
             logger.info("vehicle %s: no render passed", v["vid"])
-    _write_json(fdir / "fakes.json", {"n": len(rows), "seed": seed,
-                                      "sims": sorted({r["sim_id"] for r in recs}),
-                                      "sim_uses": {k: c for k, c in uses.items() if isinstance(k, str)}, "fakes": rows,
-                                      "rejects": rejects, "ranges": ranges,
-                                      "filter_stats": filter_stats(rejects, rows)})
+    _write_json(fdir / fakes_json, {"n": len(rows), "seed": seed, "sim_cap": cap, "id_offset": id_offset,
+                                    "exclude_from": [Path(p).name for p in exclude_from],
+                                    "sims": sorted({r["sim_id"] for r in recs}),
+                                    "sim_uses": {k: c for k, c in uses.items() if isinstance(k, str)}, "fakes": rows,
+                                    "rejects": rejects, "ranges": ranges,
+                                    "filter_stats": filter_stats(rejects, rows)})
     return rows
 
 
@@ -994,12 +1035,12 @@ def sample_fakes(ids: Sequence[str], n: int | None, sample_seed: int) -> list[st
 
 def cmd_kit(out: Path, seed: int, *, allow: Sequence[str] | None = None, n_fakes: int | None = None,
             sample_seed: int | None = None, name: str = "pilot_kit", key_name: str = "pilot_key.json",
-            ) -> dict[str, Any]:
+            fakes_json: str = "fakes.json") -> dict[str, Any]:
     """The blind kit (``<name>/``: tiles, frames, panels, README, answers template) and its key outside it
-    (``_key/<key_name>``).  The fakes: all, or those on the *allow* list (a filter grader's passes), and of them a
-    seeded random *n_fakes* (*sample_seed*; the gate kit: 40 of the filter-passed fakes); the reals: all.  *seed*
-    orders the items."""
-    fakes_all = json.loads((out / "fakes" / "fakes.json").read_text())["fakes"]
+    (``_key/<key_name>``).  The fakes: all of ``fakes/<fakes_json>`` (a batch's manifest), or those on the *allow*
+    list (a filter grader's passes), and of them a seeded random *n_fakes* (*sample_seed*; the gate kit: 40 of the
+    filter-passed fakes); the reals: all.  *seed* orders the items."""
+    fakes_all = json.loads((out / "fakes" / fakes_json).read_text())["fakes"]
     known = {f["id"] for f in fakes_all}
     pool = sorted(known) if allow is None else [i for i in allow if i in known]
     missing = sorted(set(allow or ()) - known)
@@ -1104,6 +1145,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--threads", type=int, default=BLENDER_THREADS, help="sims: Blender threads (0 = every core)")
     p.add_argument("--mem-cap-gb", type=float, default=MEM_CAP_GB, help="sims: stop a sim past this resident size")
     p.add_argument("--tries", type=int, default=12, help="fakes: renders tried per vehicle (default 12)")
+    p.add_argument("--sim-cap", type=int, default=None,
+                   help=f"fakes: most fakes per sim in this run (default {SIM_CAP})")
+    p.add_argument("--id-offset", type=int, default=0, help="fakes: number the fakes from f<N> (default 0)")
+    p.add_argument("--fakes-json", default="fakes.json",
+                   help="fakes: the manifest written under fakes/; kit: the manifest read from there")
+    p.add_argument("--exclude-from", type=Path, action="append", default=None,
+                   help="fakes: an earlier batch's manifest (repeatable): its combos are skipped, its uses spread")
     p.add_argument("--allow", default=None,
                    help="kit: the fake ids allowed (a JSON list / {ids|pass: [...]}, a text file, or a,b,c)")
     p.add_argument("--n-fakes", type=int, default=None, help="kit: a seeded random this many of the allowed fakes")
@@ -1139,14 +1187,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif a.step == "masks":
         cmd_masks(out, a.sam)
     elif a.step == "fakes":
-        cmd_fakes(out, a.n or 40, a.seed, a.real_stats, tries=a.tries, min_free_gb=a.min_free_gb,
-                  only=a.only.split(",") if a.only else None)
+        try:
+            cmd_fakes(out, a.n or 40, a.seed, a.real_stats, tries=a.tries, min_free_gb=a.min_free_gb,
+                      only=a.only.split(",") if a.only else None, sim_cap=a.sim_cap, id_offset=a.id_offset,
+                      fakes_json=a.fakes_json, exclude_from=a.exclude_from or ())
+        except FileExistsError as e:
+            print(f"fakes: {e}", file=sys.stderr)
+            return 2
     elif a.step == "reals":
         doc = json.loads(a.rows.read_text())
         cmd_reals(out, doc["rows"] if isinstance(doc, dict) else doc, a.n or 40, a.seed)
     elif a.step == "kit":
         cmd_kit(out, a.seed, allow=load_allow(a.allow), n_fakes=a.n_fakes, sample_seed=a.sample_seed,
-                name=a.kit_name, key_name=a.key_name if a.key_name.endswith(".json") else a.key_name + ".json")
+                name=a.kit_name, key_name=a.key_name if a.key_name.endswith(".json") else a.key_name + ".json",
+                fakes_json=a.fakes_json)
     elif a.step == "preview":
         print(cmd_owner_preview(out, a.n or 12, a.seed))
     return 0

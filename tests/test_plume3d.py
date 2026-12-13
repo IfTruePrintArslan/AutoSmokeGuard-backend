@@ -897,3 +897,166 @@ def test_load_renders_reads_only_the_batch(tmp_path):
             {"spec": {"sim_id": sid}, "renders": [{"file": "a.png", "near_file": "a_near.png", "sim_id": sid}]}))
     assert {r["sim_id"] for r in K.load_renders(tmp_path)} == {"s000", "s001", "s014"}
     assert {r["sim_id"] for r in K.load_renders(tmp_path, ["s000", "s001"])} == {"s000", "s001"}
+
+
+# --------------------------------------------------------------------------- #
+# fakes: a later batch beside the first (id offset, own manifest, exclusions, cap, no overwrite)
+# --------------------------------------------------------------------------- #
+
+def _batch_scene(tmp_path, monkeypatch, n_vehicles=4, sims=("s000", "s001"), renders=(("r_near", 10), ("r_far", 20)),
+                 reject=None):
+    """An ``--out`` with *n_vehicles* vehicles (each its own source video) and the sims' renders, every rule but the
+    cap and the exclusions stubbed: ``make_fake`` accepts each candidate (unless *reject* says so) and logs the
+    candidates it is given (``tried``: per vehicle, the render combos in the order tried)."""
+    import json as _json
+
+    import cv2
+    out = tmp_path / "r6"
+    (out / "masks").mkdir(parents=True)
+    vehicles, masks = [], {}
+    for i in range(n_vehicles):
+        vid = f"v{i}"
+        cv2.imwrite(str(out / "masks" / f"{vid}.png"), np.full((30, 40), 255, np.uint8))
+        cv2.imwrite(str(out / "masks" / f"{vid}.jpg"), np.full((30, 40, 3), 90, np.uint8))
+        masks[vid] = str(out / "masks" / f"{vid}.png")
+        vehicles.append({"vid": vid, "group": f"g{i}", "path": str(out / "masks" / f"{vid}.jpg"), "view": "r",
+                         "vehicle_type": "car", "box": [5, 5, 20, 15], "shape": [30, 40]})
+    (out / "vehicles.json").write_text(_json.dumps({"vehicles": vehicles, "masks": masks}))
+    recs = [{"file": f"{sid}_{view}_f{fr:03d}.png", "near_file": f"{sid}_{view}_f{fr:03d}_near.png", "sim_id": sid,
+             "view_name": view, "frame": fr, "t_s": fr / 24.0,
+             "spec": {"soot": {"kind": "diesel_black"}, "wind": 2.0, "puff": False}}
+            for sid in sims for view, fr in renders]
+    tried: dict = {}
+
+    def make_fake(v, mask, rec, rng, ranges, frame=None):
+        tried.setdefault(v["vid"], []).append((rec["sim_id"], rec["view_name"], rec["frame"]))
+        info = {"render": rec["file"], "render_near": rec["near_file"], "sim_id": rec["sim_id"]}
+        if reject is not None and reject(v, rec):
+            return None, {**info, "reject": "stub"}
+        return {"frame_jpg": b"jpg:" + rec["file"].encode(), "tile": np.full((8, 8, 3), 7, np.uint8),
+                "alpha": np.full((30, 40), 0.5, np.float32)}, info
+
+    monkeypatch.setattr(K, "load_renders", lambda o, only=None: [dict(r) for r in recs
+                                                                  if only is None or r["sim_id"] in only])
+    monkeypatch.setattr(K, "kit_ranges", lambda p: {"width_over_box": (0.0, 1.0)})
+    monkeypatch.setattr(K, "_render_ok_for", lambda r, v: True)
+    monkeypatch.setattr(K, "_check_disk", lambda *a, **k: None)
+    monkeypatch.setattr(K, "make_fake", make_fake)
+    return out, tried
+
+
+def _tree(d):
+    return sorted(str(p.relative_to(d)) for p in d.rglob("*")) if d.exists() else []
+
+
+def test_fakes_defaults_keep_the_old_ids_and_manifest(tmp_path, monkeypatch):
+    import json as _json
+    out, _ = _batch_scene(tmp_path / "a", monkeypatch)
+    assert K.main(["fakes", "--out", str(out), "--n", "3", "--seed", "4", "--real-stats", str(tmp_path / "x")]) == 0
+    doc = _json.loads((out / "fakes" / "fakes.json").read_text())
+    assert [f["id"] for f in doc["fakes"]] == ["f000", "f001", "f002"]
+    assert _tree(out / "fakes") == sorted(["alpha", "frames", "tiles", "fakes.json"]
+                                          + [f"{s}/f00{i}.{e}" for s, e in (("alpha", "png"), ("frames", "jpg"),
+                                                                            ("tiles", "png")) for i in range(3)])
+    assert doc["sim_cap"] == K.SIM_CAP and doc["id_offset"] == 0 and doc["exclude_from"] == []
+    # the explicit defaults give the same fakes, byte for byte
+    out2, _ = _batch_scene(tmp_path / "b", monkeypatch)
+    K.cmd_fakes(out2, 3, 4, tmp_path / "x", sim_cap=K.SIM_CAP, id_offset=0, fakes_json="fakes.json", exclude_from=())
+    doc2 = _json.loads((out2 / "fakes" / "fakes.json").read_text())
+    strip = [{k: v for k, v in f.items() if k not in ("vehicle", "mask")} for f in doc["fakes"]]
+    assert strip == [{k: v for k, v in f.items() if k not in ("vehicle", "mask")} for f in doc2["fakes"]]
+    for p in (out / "fakes").rglob("f0*"):
+        assert p.read_bytes() == (out2 / "fakes" / p.relative_to(out / "fakes")).read_bytes()
+
+
+def test_fakes_id_offset_names_the_files_and_ids(tmp_path, monkeypatch):
+    import json as _json
+    out, _ = _batch_scene(tmp_path, monkeypatch)
+    rows = K.cmd_fakes(out, 3, 4, tmp_path / "x", id_offset=83, fakes_json="fakes_b2.json")
+    assert [r["id"] for r in rows] == ["f083", "f084", "f085"]
+    assert sorted(p.name for p in (out / "fakes" / "frames").iterdir()) == ["f083.jpg", "f084.jpg", "f085.jpg"]
+    assert (out / "fakes" / "tiles" / "f085.png").is_file() and (out / "fakes" / "alpha" / "f083.png").is_file()
+    assert not (out / "fakes" / "fakes.json").exists()
+    doc = _json.loads((out / "fakes" / "fakes_b2.json").read_text())
+    assert [f["id"] for f in doc["fakes"]] == ["f083", "f084", "f085"] and doc["id_offset"] == 83
+    with pytest.raises(ValueError):
+        K.cmd_fakes(out, 3, 4, tmp_path / "x", id_offset=90, fakes_json="../fakes_b3.json")
+
+
+def test_fakes_sim_cap_is_honoured(tmp_path, monkeypatch):
+    import json as _json
+    from collections import Counter
+    out, _ = _batch_scene(tmp_path, monkeypatch, n_vehicles=7)
+    rows = K.cmd_fakes(out, 7, 4, tmp_path / "x", sim_cap=2)
+    assert Counter(r["sim_id"] for r in rows) == {"s000": 2, "s001": 2}
+    doc = _json.loads((out / "fakes" / "fakes.json").read_text())
+    assert doc["sim_cap"] == 2 and doc["sim_uses"] == {"s000": 2, "s001": 2}
+    assert [r["reject"] for r in doc["rejects"]] == ["no_render_for_view"] * 3
+
+
+def test_fakes_exclude_prior_combos_and_spread_on_prior_uses_but_cap_on_this_run(tmp_path, monkeypatch):
+    import json as _json
+    # (a) the exact combo: v0 on (s000, r_near, 10) was made in batch 1, so v0 cannot have it again; v1 can
+    out, tried = _batch_scene(tmp_path / "a", monkeypatch, n_vehicles=2, sims=("s000",), renders=(("r_near", 10),))
+    K.cmd_fakes(out, 1, 4, tmp_path / "x")
+    assert (out / "fakes" / "fakes.json").is_file()
+    rows = K.cmd_fakes(out, 2, 4, tmp_path / "x", id_offset=1, fakes_json="fakes_b2.json",
+                       exclude_from=[out / "fakes" / "fakes.json"])
+    assert [(r["id"], r["vehicle"]["vid"]) for r in rows] == [("f001", "v1")]
+    doc = _json.loads((out / "fakes" / "fakes_b2.json").read_text())
+    assert doc["rejects"][0] == {"vid": "v0", "reject": "no_render_for_view"} and doc["exclude_from"] == ["fakes.json"]
+    # (b) the spread: batch 1 used s000's r_near render, so batch 2 tries s000's other render first, whatever the seed
+    # (without the earlier manifest the seeded order puts r_near first for some seeds)
+    firsts = {True: set(), False: set()}
+    for seed in range(12):
+        for use_prior in (True, False):
+            out, tried = _batch_scene(tmp_path / f"b{seed}{use_prior}", monkeypatch, n_vehicles=1, sims=("s000",))
+            prior = out / "b1.json"
+            prior.write_text(_json.dumps({"fakes": [{"sim_id": "s000", "view_name": "r_near", "frame_no": 10,
+                                                     "vehicle": {"vid": "x9", "group": "g9"}}]}))
+            K.cmd_fakes(out, 1, seed, tmp_path / "x", exclude_from=[prior] if use_prior else ())
+            firsts[use_prior].add(tried["v0"][0])
+    assert firsts[True] == {("s000", "r_far", 20)} and ("s000", "r_near", 10) in firsts[False]
+    # (c) the earlier batch's uses do not count toward this run's cap: 6 prior fakes on s000, still 3 more here
+    out, _ = _batch_scene(tmp_path / "c", monkeypatch, n_vehicles=3, sims=("s000",))
+    prior = out / "b1.json"
+    prior.write_text(_json.dumps({"fakes": [{"sim_id": "s000", "view_name": "r_near", "frame_no": 10,
+                                             "vehicle": {"vid": f"x{i}", "group": f"h{i}"}} for i in range(6)]}))
+    rows = K.cmd_fakes(out, 3, 4, tmp_path / "x", sim_cap=6, exclude_from=[prior])
+    assert len(rows) == 3 and {r["sim_id"] for r in rows} == {"s000"}
+    assert _json.loads((out / "fakes" / "fakes.json").read_text())["sim_uses"] == {"s000": 3}
+
+
+def test_fakes_refuse_to_overwrite_and_write_nothing(tmp_path, monkeypatch, capsys):
+    out, _ = _batch_scene(tmp_path, monkeypatch)
+    (out / "fakes" / "tiles").mkdir(parents=True)
+    (out / "fakes" / "tiles" / "f085.png").write_bytes(b"batch 1")         # an id this run (f083-f086) would write
+    before = _tree(out / "fakes")
+    with pytest.raises(FileExistsError, match="f085.png"):
+        K.cmd_fakes(out, 4, 4, tmp_path / "x", id_offset=83, fakes_json="fakes_b2.json")
+    assert _tree(out / "fakes") == before and (out / "fakes" / "tiles" / "f085.png").read_bytes() == b"batch 1"
+    (out / "fakes" / "fakes_b2.json").write_text("{}")                     # the manifest's name taken
+    before = _tree(out / "fakes")
+    with pytest.raises(FileExistsError, match="fakes_b2.json"):
+        K.cmd_fakes(out, 2, 4, tmp_path / "x", id_offset=90, fakes_json="fakes_b2.json")
+    assert _tree(out / "fakes") == before and (out / "fakes" / "fakes_b2.json").read_text() == "{}"
+    # the CLI: a clear message and a non-zero exit
+    rc = K.main(["fakes", "--out", str(out), "--n", "2", "--real-stats", str(tmp_path / "x"), "--id-offset", "90",
+                 "--fakes-json", "fakes_b2.json"])
+    assert rc != 0 and "already exist" in capsys.readouterr().err and _tree(out / "fakes") == before
+    # past the taken ids and under a free name it runs
+    assert len(K.cmd_fakes(out, 2, 4, tmp_path / "x", id_offset=90, fakes_json="fakes_b3.json")) == 2
+
+
+def test_kit_reads_an_alternate_manifest(tmp_path):
+    import json as _json
+    out = _fake_out(tmp_path)
+    doc = _json.loads((out / "fakes" / "fakes.json").read_text())
+    (out / "fakes" / "fakes_b2.json").write_text(_json.dumps({"fakes": doc["fakes"][3:]}))
+    assert K.main(["kit", "--out", str(out), "--seed", "5", "--fakes-json", "fakes_b2.json",
+                   "--kit-name", "filter_kit_b2", "--key-name", "filter_key_b2"]) == 0
+    key = _json.loads((out / "_key" / "filter_key_b2.json").read_text())["items"]
+    assert sorted(v["id"] for v in key.values() if v["kind"] == "fake") == ["f003", "f004", "f005"]
+    assert sum(v["kind"] == "real" for v in key.values()) == 6
+    assert len(list((out / "filter_kit_b2" / "tiles").iterdir())) == 9
+    assert {v["id"] for v in K.cmd_kit(out, 5).values() if v["kind"] == "fake"} == {f"f{i:03d}" for i in range(6)}

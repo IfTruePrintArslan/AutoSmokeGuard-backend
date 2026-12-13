@@ -877,8 +877,9 @@ def train(
             synth_ds = SmokeSegDataset(dataset_root, "train", augment=True, cache=False, seed=seed)
             train_ds = MixedStream(train_ds, synth_ds, max(1, n_synth), seed)
     elif data_source == "real_frames":
-        # p7 (rulings 80 / 81): real exhaust frames, tiles cut as c_ver cuts them; the prereg's mix.
-        from .real_frames import P7_MIXES, P7_TILE, RealFrameTiles  # noqa: PLC0415
+        # p7 (rulings 80 / 81): real exhaust frames, tiles cut as c_ver cuts them; the prereg's mix.  p18: plus the
+        # r6c fakes and their r6cc backgrounds (v2 share 0, so only --synth-mix 0 agrees with it).
+        from .real_frames import P7_MIXES, P7_TILE, P18_MIN_FAKES, RealFrameTiles  # noqa: PLC0415
 
         opts = dict(composite or {})
         mix_name = str(opts["mix"])
@@ -898,6 +899,9 @@ def train(
         n_synth, n_val_synth = int(round(n_train * v2)), int(round(n_val * v2))
         shares = {k: v for k, v in mix.items() if k != "v2"}
         real_train = RealFrameTiles(opts["index"], "train", shares, n_train - n_synth, seed, kept=kept_doc["kept"])
+        if shares.get("r6c") and not limit and real_train.r6c_fakes < P18_MIN_FAKES:
+            raise ValueError(f"{opts['index']} holds {real_train.r6c_fakes} consensus fakes: the p18 prereg trains "
+                             f"only with at least {P18_MIN_FAKES} (toy runs need --limit)")
         real_val = RealFrameTiles(opts["index"], "val", shares, n_val - n_val_synth, seed + 1, kept=kept_doc["kept"],
                                   resample=False)
         worker_init = _loader_worker_init if num_workers else None
@@ -1155,8 +1159,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="keep the epoch with the best val Dice (default) or the lowest val loss")
     parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
     parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
-    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B"), default=None,
-                        help="real_frames: the prereg's mix (p8: with the index's N8 negatives)")
+    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B"), default=None,
+                        help="real_frames: the prereg's mix (p8: with the index's N8 negatives; p18: with the "
+                             "index's r6c fakes and r6cc backgrounds, v2 share 0)")
     parser.add_argument("--real-train", type=int, default=4000, help="real_frames: tiles per epoch (v2 included)")
     parser.add_argument("--real-val", type=int, default=1000, help="real_frames: frozen val tiles (v2 included)")
     parser.add_argument("--synth-mix", type=float, default=0.0,
