@@ -537,8 +537,22 @@ MIN_BLOCKS = 2
 P7_TILE = 256
 SPLIT_NAMESPACE, VAL_FRACTION, SPLIT_SEED = "p7", 0.20, 20261211
 #: n8 / n8r: p8's same-domain clean-vehicle negatives, DB-Net-region and rear-zone tiles (last: p7's draws unchanged);
-#: r6c / r6cc: p18's 3D synthetic plumes and their clean background frames (after them: p7's and p8's draws unchanged)
-KINDS = ("pos", "bgx", "mined", "n8", "n8r", "r6c", "r6cc")
+#: r6c / r6cc: p18's 3D synthetic plumes and their clean background frames (after them: p7's and p8's draws unchanged);
+#: p20 b' (BPRIME_DESIGN §8 T4): r6l / r6lc (light-polarity fakes, their clean twins), r6x / r6xc (close-range fakes,
+#: their clean twins) and anc (unlabelled anchors, KD only) -- appended, so p7's, p8's and p18's draws are unchanged
+KINDS = ("pos", "bgx", "mined", "n8", "n8r", "r6c", "r6cc", "r6l", "r6lc", "r6x", "r6xc", "anc")
+#: The kinds before b': a manifest lists the others only when the index holds them (p18 manifests unchanged).
+P18_KINDS = KINDS[:7]
+#: b': the 3D fakes (mid, mid light, close) and their clean twins (the same real frame and boxes, no plume).
+R6_POS = frozenset({"r6c", "r6l", "r6x"})
+R6_TWIN = frozenset({"r6cc", "r6lc", "r6xc"})
+TWIN_OF = {"r6c": "r6cc", "r6l": "r6lc", "r6x": "r6xc"}
+#: b' tile groups (BPRIME_DESIGN §3.1): GT positives, GT clean, unlabelled anchors (``__getitem__``'s third value).
+GROUP_POS, GROUP_CLEAN, GROUP_ANC = 0, 1, 2
+GROUP_NAMES = {GROUP_POS: "POS", GROUP_CLEAN: "CLEAN", GROUP_ANC: "ANC"}
+KIND_GROUP: dict[str, int] = {"pos": GROUP_POS, **{k: GROUP_POS for k in sorted(R6_POS)},
+                              **{k: GROUP_CLEAN for k in ("bgx", "mined", "n8", "n8r", *sorted(R6_TWIN))},
+                              "anc": GROUP_ANC}
 #: The prereg's arms: share of each epoch's tiles (v2 = shipped's original training data, smoke_synth).
 P7_MIXES: dict[str, dict[str, float]] = {
     "p7A": {"pos": 0.50, "bgx": 0.25, "mined": 0.25},
@@ -551,6 +565,16 @@ P7_MIXES: dict[str, dict[str, float]] = {
     "p18A": {"pos": 0.30, "r6c": 0.10, "r6cc": 0.05, "n8": 0.15, "n8r": 0.15, "bgx": 0.125, "mined": 0.125},
     "p18B": {"pos": 0.20, "r6c": 0.20, "r6cc": 0.10, "n8": 0.125, "n8r": 0.125, "bgx": 0.125, "mined": 0.125},
 }
+#: p20 b' (design 2026-12-13), v2 share 0.  bpD: 4,000 GT tiles a epoch.  bpKD: 5,000 tiles a epoch = the same
+#: 4,000 GT tiles at bpD's shares (x 0.8) + 1,000 anchor tiles (KD only).  r6c / r6l / r6x: 3D fakes (mid, mid light,
+#: close); r6cc / r6lc / r6xc: their clean twins (pair-exact or twin-proposal box, 50 / 50); anc: unlabelled anchors.
+BPRIME_MIXES: dict[str, dict[str, float]] = {
+    "bpD":  {"pos": 0.20, "r6c": 0.08, "r6cc": 0.05, "r6l": 0.05, "r6lc": 0.03, "r6x": 0.10, "r6xc": 0.10,
+             "n8": 0.06, "n8r": 0.12, "bgx": 0.10, "mined": 0.11},
+    "bpKD": {"pos": 0.16, "r6c": 0.064, "r6cc": 0.04, "r6l": 0.04, "r6lc": 0.024, "r6x": 0.08, "r6xc": 0.08,
+             "n8": 0.048, "n8r": 0.096, "bgx": 0.08, "mined": 0.088, "anc": 0.20},
+}
+P7_MIXES.update(BPRIME_MIXES)
 
 
 def p7_split(source: str) -> str:
@@ -878,19 +902,29 @@ class RealFrameTiles:
     geometry as a positive's; a fake with no DB-Net region holding smoke uses its plume-centred crops (a scale
     uniformly, ``plume_s<scale>``).  An r6c label is :func:`alpha_label` of the fake's alpha, cut and resized as a
     positive's mask; an r6cc label is all 0.
+
+    b' (:func:`build_bprime_index`, BPRIME_DESIGN §8 T4): ``r6l`` / ``r6x`` tiles are cut as r6c's (regions, else the
+    plume-centred fallback; label from the alpha).  A clean twin (``r6cc`` / ``r6lc`` / ``r6xc`` of a b' index, which
+    carries ``proposals``) draws a twin-proposal box (the DB-Net regions c_ver would give the host vehicle on the
+    clean frame) or the pair-exact box, ``TWIN_PROPOSAL_SHARE`` / the rest; a twin with no proposal takes the
+    pair-exact box.  An ``anc`` tile (an unlabelled anchor) is drawn by origin first (``ANCHOR_ORIGIN_SHARES``,
+    A1 : A2 = 2 : 1), then a frame, then one of its crops, with the same jitter and flip; its label is all
+    ``MASK_IGNORE`` (the target is the teacher's output, never a label).  *return_group*: ``__getitem__`` returns
+    ``(x, y, group)`` (``KIND_GROUP``: POS / CLEAN / ANC = 0 / 1 / 2).
     """
 
     ignore_value = MASK_IGNORE
 
     def __init__(self, index_path: str | Path, split: str, shares: Mapping[str, float], length: int, seed: int,
                  kept: Iterable[str] | None = None, resample: bool = True, jitter: float = CROP_JITTER,
-                 enhance: bool = True) -> None:
+                 enhance: bool = True, return_group: bool = False) -> None:
         self.index_path = Path(index_path)
         idx = json.loads(self.index_path.read_text())
         if idx.get("schema") != P7_INDEX_SCHEMA:
             raise ValueError(f"{index_path}: not a p7 index ({idx.get('schema')})")
         self.split, self.seed, self.resample, self.jitter = split, int(seed), bool(resample), float(jitter)
         self.do_enhance = bool(enhance)
+        self.return_group = bool(return_group)
         self.augment = False
         self.kept = None if kept is None else set(kept)
         self.frames: dict[str, list[dict[str, Any]]] = {k: [] for k in KINDS}
@@ -914,6 +948,12 @@ class RealFrameTiles:
         for i, f in enumerate(self.frames["n8r"]):
             self.n8r_by_origin.setdefault(str(f.get("origin")), []).append(i)
         self.n8r_origins = sorted(self.n8r_by_origin)
+        self.anc_by_origin: dict[str, list[int]] = {}
+        for i, f in enumerate(self.frames["anc"]):
+            self.anc_by_origin.setdefault(str(f.get("origin")), []).append(i)
+        self.anc_origins = sorted(self.anc_by_origin)
+        if "anc" in sh and not any(ANCHOR_ORIGIN_SHARES.get(o, 0.0) > 0 for o in self.anc_origins):
+            raise ValueError(f"{index_path}: no anchor origin with a draw share ({self.anc_origins})")
         self.length = int(length)
         alloc = {k: int(math.floor(self.length * v / total)) for k, v in sh.items()}
         first = next(iter(sh))
@@ -932,6 +972,9 @@ class RealFrameTiles:
         out = []
         for kind in KINDS:
             for _ in range(self.alloc.get(kind, 0)):
+                if kind == "anc":   # b': the origin first (A1 : A2 = 2 : 1), then a frame, then one of its crops
+                    out.append(self._draw_anchor(rng))
+                    continue
                 if kind == "pos":   # ruling 82: the source first, then a frame of it
                     cands = self.pos_by_source[self.pos_sources[int(rng.integers(len(self.pos_sources)))]]
                     fi = cands[int(rng.integers(len(cands)))]
@@ -948,6 +991,17 @@ class RealFrameTiles:
                     crop = _jitter(rng, box, f["shape"], self.jitter)
                     out.append((kind, fi, crop, bool(rng.random() < 0.5), f"rear_{sc}"))
                     continue
+                if kind in R6_TWIN and "proposals" in f:   # b' twin: a twin-proposal box or the pair-exact one
+                    if rng.random() < TWIN_PROPOSAL_SHARE and any(f["proposals"].values()):
+                        t = tags[int(np.searchsorted(cum / cum[-1], rng.random(), side="right"))]
+                        boxes, geom = f["proposals"].get(t) or [], f"prop_{t}"
+                        if not boxes:
+                            o = next(g for g in tags if g != t and f["proposals"].get(g))
+                            boxes, geom = f["proposals"][o], f"prop_{o}_for_{t}"
+                        box = boxes[int(rng.integers(len(boxes)))]
+                        crop = _jitter(rng, box, f["shape"], self.jitter)
+                        out.append((kind, fi, crop, bool(rng.random() < 0.5), geom))
+                        continue
                 t = tags[int(np.searchsorted(cum / cum[-1], rng.random(), side="right"))]
                 boxes, geom = f["boxes"].get(t) or [], t
                 if not boxes:
@@ -956,7 +1010,7 @@ class RealFrameTiles:
                         boxes, geom = f["boxes"][other[0]], f"{other[0]}_for_{t}"
                     elif kind == "pos":
                         boxes, geom = [f["core_box"]], "core_box"
-                    elif kind in ("r6c", "r6cc"):   # p18: no region holds smoke -> a plume-centred scale uniformly
+                    elif kind in R6_POS or kind in R6_TWIN:   # p18: no region holds smoke -> a plume-centred scale
                         scales = sorted(f["fallback"])
                         sc = scales[int(rng.integers(len(scales)))]
                         boxes, geom = f["fallback"][sc], f"plume_{sc}"
@@ -967,6 +1021,20 @@ class RealFrameTiles:
                 out.append((kind, fi, crop, bool(rng.random() < 0.5), geom))
         order = rng.permutation(len(out))
         return [out[i] for i in order]
+
+    def _draw_anchor(self, rng: np.random.Generator) -> tuple:
+        w = np.cumsum([ANCHOR_ORIGIN_SHARES.get(o, 0.0) for o in self.anc_origins])
+        o = self.anc_origins[int(np.searchsorted(w / w[-1], rng.random(), side="right"))]
+        cands = self.anc_by_origin[o]
+        fi = cands[int(rng.integers(len(cands)))]
+        f = self.frames["anc"][fi]
+        box = f["crops"][int(rng.integers(len(f["crops"])))]
+        crop = _jitter(rng, box, f["shape"], self.jitter)
+        return ("anc", fi, crop, bool(rng.random() < 0.5), f"anc_{o}")
+
+    def group_of(self, index: int) -> int:
+        """The tile's group (``KIND_GROUP``: POS / CLEAN / ANC = 0 / 1 / 2) in the current epoch's draws."""
+        return KIND_GROUP[self._plan[int(index)][0]]
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -990,6 +1058,35 @@ class RealFrameTiles:
         c = Counter(str(self.frames["n8r"][fi].get("origin")) for kind, fi, *_r in self._plan if kind == "n8r")
         return dict(sorted(c.items()))
 
+    def anchor_origin_counts(self) -> dict[str, int]:
+        """b': anchor tiles per origin (``a1``: real stills, ``a2``: smoke_synth v2) in the current epoch's draws."""
+        c = Counter(str(self.frames["anc"][fi].get("origin")) for kind, fi, *_r in self._plan if kind == "anc")
+        return dict(sorted(c.items()))
+
+    def twin_draw_counts(self) -> dict[str, dict[str, int]]:
+        """b': twin tiles per kind cut from a twin-proposal box or the pair-exact box, in the current epoch's draws."""
+        out: dict[str, Counter] = {}
+        for kind, fi, _crop, _flip, geom in self._plan:
+            if kind in R6_TWIN and "proposals" in self.frames[kind][fi]:
+                out.setdefault(kind, Counter())["proposal" if geom.startswith("prop_") else "pair"] += 1
+        return {k: dict(sorted(v.items())) for k, v in sorted(out.items())}
+
+    def polarity_counts(self) -> dict[str, dict[str, dict[str, int]]]:
+        """b': fakes and twins per polarity (``frames`` of the split, ``tiles`` of the current epoch's draws)."""
+        kinds = [k for k in KINDS if (k in R6_POS or k in R6_TWIN) and self.frames[k]]
+        frames = {k: dict(sorted(Counter(str(f.get("polarity", "unknown")) for f in self.frames[k]).items()))
+                  for k in kinds}
+        tiles: dict[str, Counter] = {}
+        for kind, fi, *_r in self._plan:
+            if kind in R6_POS or kind in R6_TWIN:
+                tiles.setdefault(kind, Counter())[str(self.frames[kind][fi].get("polarity", "unknown"))] += 1
+        return {"frames": frames, "tiles": {k: dict(sorted(tiles[k].items())) for k in KINDS if k in tiles}}
+
+    def group_counts(self) -> dict[str, int]:
+        """b': tiles per group (POS / CLEAN / ANC) in the current epoch's draws."""
+        c = Counter(KIND_GROUP[kind] for kind, *_r in self._plan)
+        return {GROUP_NAMES[g]: int(c.get(g, 0)) for g in sorted(GROUP_NAMES)}
+
     def __len__(self) -> int:
         return self.length
 
@@ -1004,12 +1101,14 @@ class RealFrameTiles:
 
             img = enhance(img)
         tile = to_tile(img[y0:y1, x0:x1])
-        if kind == "pos":
+        if kind == "anc":   # b': an unlabelled anchor -- every pixel out of the GT terms (its target is the teacher)
+            mask = np.full((P7_TILE, P7_TILE), MASK_IGNORE, np.uint8)
+        elif kind == "pos":
             m = cv2.imread(f["mask"], cv2.IMREAD_GRAYSCALE)
             if m is None or list(m.shape) != list(f["shape"]):
                 raise OSError(f"{f['id']}: mask unreadable or not {f['shape']}")
             mask = cv2.resize(m[y0:y1, x0:x1], (P7_TILE, P7_TILE), interpolation=cv2.INTER_NEAREST)
-        elif kind == "r6c":   # p18: the label from the fake's visible plume alpha (frame-aligned)
+        elif kind in R6_POS:   # p18 / b': the label from the fake's visible plume alpha (frame-aligned)
             m = alpha_label(read_alpha(f["alpha"], f["shape"]))
             mask = cv2.resize(m[y0:y1, x0:x1], (P7_TILE, P7_TILE), interpolation=cv2.INTER_NEAREST)
         else:
@@ -1018,41 +1117,61 @@ class RealFrameTiles:
             tile, mask = np.ascontiguousarray(tile[:, ::-1]), np.ascontiguousarray(mask[:, ::-1])
         return tile, mask
 
-    def __getitem__(self, index: int):
+    def __getitem__(self, index: int, return_group: bool | None = None):
         """``(x, y)`` tensors exactly as every training dataset makes them (``SmokeSegDataset.__getitem__``:
-        ImageNet standardisation, the ignore band as ``IGNORE_INDEX``)."""
+        ImageNet standardisation, the ignore band as ``IGNORE_INDEX``); ``(x, y, group)`` with *return_group* (the
+        dataset's ``return_group`` when ``None``)."""
         from .train_unet import SmokeSegDataset  # noqa: PLC0415
 
-        return SmokeSegDataset.__getitem__(self, index)
+        x, y = SmokeSegDataset.__getitem__(self, index)
+        if self.return_group if return_group is None else return_group:
+            return x, y, self.group_of(index)
+        return x, y
 
     def manifest(self) -> dict[str, Any]:
         idx = json.loads(self.index_path.read_text())
-        return {"index": str(self.index_path), "index_sha256": RP._sha256(self.index_path),
-                "label_rule": idx.get("label_rule"), "split": self.split, "split_rule": idx.get("split"),
-                "n8": idx.get("n8"),
-                "kept": None if self.kept is None else len(self.kept),
-                "frames": {k: len(v) for k, v in self.frames.items()},
-                "sources": {k: len({f["source"] for f in v}) for k, v in self.frames.items()},
-                "tiles": self.length, "alloc": self.alloc, "shares": self.shares, "resample": self.resample,
-                "geometry": {"planned": [list(g) for g in GEOMETRY], "crop_jitter": self.jitter,
-                             "epoch": self.epoch, "drawn": self.geometry_counts()},
-                "pos_sampling": "source first (uniform over the sources), then frame (uniform inside the source)",
-                "pos_source_frames": {s: len(v) for s, v in sorted(self.pos_by_source.items())},
-                "pos_source_tiles": self.source_counts(),
-                "pos_source_shares": {s: round(n / max(1, self.alloc.get("pos", 0)), 4)
-                                      for s, n in self.source_counts().items()},
-                "draws_per_frame": {k: round(n / max(1, len(self.frames[k])), 2)
-                                    for k, n in self.alloc.items() if n},
-                "n8r_draws_per_vehicle": {o: round(n / max(1, len(self.n8r_by_origin[o])), 2)
-                                          for o, n in self.origin_counts().items()},
-                "n8r_sampling": "origin first (uniform over the origins present), then vehicle (uniform inside)",
-                "n8r_origin_vehicles": {o: len(v) for o, v in sorted(self.n8r_by_origin.items())},
-                "n8r_origin_tiles": self.origin_counts(),
-                "n8r_origin_shares": {o: round(n / max(1, self.alloc.get("n8r", 0)), 4)
-                                      for o, n in self.origin_counts().items()},
-                "base_index": idx.get("base_index"), "r6c": idx.get("r6c"),
-                "r6c_sampling": "uniform over the fakes of the split (r6c and r6cc alike)",
-                "enhance": self.do_enhance, "tile": P7_TILE}
+        kinds = [k for k in KINDS if k in P18_KINDS or self.frames[k]]
+        out = {"index": str(self.index_path), "index_sha256": RP._sha256(self.index_path),
+               "label_rule": idx.get("label_rule"), "split": self.split, "split_rule": idx.get("split"),
+               "n8": idx.get("n8"),
+               "kept": None if self.kept is None else len(self.kept),
+               "frames": {k: len(self.frames[k]) for k in kinds},
+               "sources": {k: len({f["source"] for f in self.frames[k]}) for k in kinds},
+               "tiles": self.length, "alloc": self.alloc, "shares": self.shares, "resample": self.resample,
+               "geometry": {"planned": [list(g) for g in GEOMETRY], "crop_jitter": self.jitter,
+                            "epoch": self.epoch, "drawn": self.geometry_counts()},
+               "pos_sampling": "source first (uniform over the sources), then frame (uniform inside the source)",
+               "pos_source_frames": {s: len(v) for s, v in sorted(self.pos_by_source.items())},
+               "pos_source_tiles": self.source_counts(),
+               "pos_source_shares": {s: round(n / max(1, self.alloc.get("pos", 0)), 4)
+                                     for s, n in self.source_counts().items()},
+               "draws_per_frame": {k: round(n / max(1, len(self.frames[k])), 2)
+                                   for k, n in self.alloc.items() if n},
+               "n8r_draws_per_vehicle": {o: round(n / max(1, len(self.n8r_by_origin[o])), 2)
+                                         for o, n in self.origin_counts().items()},
+               "n8r_sampling": "origin first (uniform over the origins present), then vehicle (uniform inside)",
+               "n8r_origin_vehicles": {o: len(v) for o, v in sorted(self.n8r_by_origin.items())},
+               "n8r_origin_tiles": self.origin_counts(),
+               "n8r_origin_shares": {o: round(n / max(1, self.alloc.get("n8r", 0)), 4)
+                                     for o, n in self.origin_counts().items()},
+               "base_index": idx.get("base_index"), "r6c": idx.get("r6c"),
+               "r6c_sampling": "uniform over the fakes of the split (r6c and r6cc alike)",
+               "enhance": self.do_enhance, "tile": P7_TILE}
+        if idx.get("bprime") is not None or self.return_group:   # b' only: p7 / p8 / p18 manifests are unchanged
+            out.update({
+                "bprime": idx.get("bprime"), "p18_index": idx.get("p18_index"), "return_group": self.return_group,
+                "groups": {"kinds": {GROUP_NAMES[g]: [k for k in KINDS if KIND_GROUP[k] == g] for g in GROUP_NAMES},
+                           "tiles": self.group_counts()},
+                "polarity": self.polarity_counts(),
+                "twin_sampling": f"uniform over the twins of the split, then a twin-proposal box with p "
+                                 f"{TWIN_PROPOSAL_SHARE} (the pair-exact box when the twin has none), else the "
+                                 f"pair-exact box",
+                "twin_draws": self.twin_draw_counts(),
+                "anc_sampling": f"origin first ({ANCHOR_ORIGIN_SHARES}, renormalised over the origins present), then "
+                                f"frame (uniform), then one of its crops (uniform)",
+                "anc_origin_frames": {o: len(v) for o, v in sorted(self.anc_by_origin.items())},
+                "anc_origin_tiles": self.anchor_origin_counts()})
+        return out
 
     @property
     def r6c_fakes(self) -> int:
@@ -1815,17 +1934,21 @@ def r6c_alignment(f: Mapping[str, Any]) -> dict[str, float]:
 
 
 def make_r6c_qa(index_path: str | Path, out_path: str | Path, *, n: int = R6C_QA_FAKES,
-                seed: int = R6C_QA_SEED) -> dict[str, Any]:
+                seed: int = R6C_QA_SEED, kind: str = "r6c") -> dict[str, Any]:
     """The prereg's alignment check before any training: *n* random fakes of a p18 index (seeded), one row each --
     the fake frame with its label's contours (GREEN smoke, YELLOW the ignore band's outer edge) and its first crop
     box (MAGENTA), that crop's r6c tile with the same contours, and the paired r6cc tile (the background, the same
     box).  Writes *out_path* (jpg) and ``<out_path>.json`` (the fakes shown, their boxes and :func:`r6c_alignment`
-    over every fake of the index)."""
+    over every fake of the index).  b': *kind* ``r6l`` / ``r6x`` makes the same sheet for that batch's fakes and
+    their twins (its json records ``kind``); ``r6c`` (the default) is p18's sheet, unchanged."""
+    if kind not in R6_POS:
+        raise ValueError(f"kind must be one of {sorted(R6_POS)}, got {kind!r}")
+    twin = TWIN_OF[kind]
     idx = json.loads(Path(index_path).read_text())
-    r6 = sorted((f for f in idx["frames"] if f["kind"] == "r6c"), key=lambda f: f["id"])
-    pair = {f["id"]: f for f in idx["frames"] if f["kind"] == "r6cc"}
+    r6 = sorted((f for f in idx["frames"] if f["kind"] == kind), key=lambda f: f["id"])
+    pair = {f["id"]: f for f in idx["frames"] if f["kind"] == twin}
     if not r6:
-        raise ValueError(f"{index_path}: no r6c fakes")
+        raise ValueError(f"{index_path}: no {kind} fakes")
     rng = np.random.default_rng(int(seed))
     pick = sorted(int(i) for i in rng.choice(len(r6), size=min(int(n), len(r6)), replace=False))
     vh, tile, gap, bar = 288, 256, 8, 24
@@ -1833,7 +1956,7 @@ def make_r6c_qa(index_path: str | Path, out_path: str | Path, *, n: int = R6C_QA
     for i in pick:
         f, c = r6[i], pair[r6[i]["id"]]
         if c["boxes"] != f["boxes"] or c["fallback"] != f["fallback"]:
-            raise ValueError(f"{f['id']}: r6c and r6cc boxes differ")
+            raise ValueError(f"{f['id']}: {kind} and {twin} boxes differ")
         img = cv2.imread(f["path"], cv2.IMREAD_COLOR)
         bg = cv2.imread(c["path"], cv2.IMREAD_COLOR)
         lab = alpha_label(read_alpha(f["alpha"], f["shape"]))
@@ -1856,7 +1979,7 @@ def make_r6c_qa(index_path: str | Path, out_path: str | Path, *, n: int = R6C_QA
         al = r6c_alignment(f)
         row = np.full((bar + max(vh, tile), vw + tile * 2 + gap * 2, 3), 24, np.uint8)
         RP._label(row, f"{f['id']} {f['split']} {f['source'][:22]}  {geom}  dL smoke {al['dL_smoke']:.1f} / "
-                       f"clean {al['dL_clean']:.1f}   | r6c tile | r6cc tile", (4, bar - 7), 0.5)
+                       f"clean {al['dL_clean']:.1f}   | {kind} tile | {twin} tile", (4, bar - 7), 0.5)
         row[bar:bar + vh, :vw] = view
         row[bar:bar + tile, vw + gap:vw + gap + tile] = t6
         row[bar:bar + tile, vw + 2 * gap + tile:vw + 2 * gap + 2 * tile] = tc
@@ -1870,8 +1993,9 @@ def make_r6c_qa(index_path: str | Path, out_path: str | Path, *, n: int = R6C_QA
         cols[1] = np.pad(cols[1], ((0, cols[0].shape[0] - cols[1].shape[0]), (0, 0), (0, 0)), constant_values=24)
     sheet = np.hstack([c for c in cols if c is not None])
     head = np.full((34, sheet.shape[1], 3), 24, np.uint8)
-    RP._label(head, f"p18 r6c label alignment: {len(rows)} random fakes (seed {seed}) of {len(r6)}.  GREEN = smoke "
-                    f"(alpha >= {R6C_SMOKE_ALPHA}), YELLOW = edge of the ignore band (alpha >= {R6C_IGNORE_ALPHA}), "
+    title = "p18" if kind == "r6c" else "b'"
+    RP._label(head, f"{title} {kind} label alignment: {len(rows)} random fakes (seed {seed}) of {len(r6)}.  "
+                    f"GREEN = smoke (alpha >= {R6C_SMOKE_ALPHA}), YELLOW = edge of the ignore band (alpha >= {R6C_IGNORE_ALPHA}), "
                     "MAGENTA = the crop", (6, 23), 0.6)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1883,8 +2007,615 @@ def make_r6c_qa(index_path: str | Path, out_path: str | Path, *, n: int = R6C_QA
            "alignment_summary": {k: round(float(np.median([a[k] for a in every.values()])), 2)
                                  for k in ("dL_smoke", "dL_clean")},
            "smoke_le_clean": sorted(i for i, a in every.items() if a["dL_smoke"] <= a["dL_clean"])}
+    if kind != "r6c":   # b' batches; p18's json is unchanged
+        doc["kind"] = kind
     Path(str(out) + ".json").write_text(json.dumps(doc, indent=1))
     return {k: v for k, v in doc.items() if k not in ("alignment_all", "shown")} | {"sheet": str(out)}
+
+
+# --------------------------------------------------------------------------- #
+# p20 b': twins, anchors, the b' index, the darkness audit, the gates (BPRIME_DESIGN §4, §8 T4)
+# --------------------------------------------------------------------------- #
+
+BPRIME_SCHEMA = "asg.p20_bprime/1"
+BPRIME_DESIGN_DOC = "p20/BPRIME_DESIGN.md"
+#: §4.3: a twin tile's box is a twin-proposal box with this probability (else the pair-exact box).
+TWIN_PROPOSAL_SHARE = 0.5
+#: The clean twin frames' DB-Net grids are keyed ``twin:<vehicle key>`` (one grid per background frame).
+TWIN_GRID_PREFIX = "twin:"
+#: §4.7, A1: seeded sample of real stills; boxes = every DB-Net region (``MIN_BLOCKS``) at 0.7 and 0.4 as a c_ver
+#: crop, at most ``ANCHOR_MAX_BOXES`` per frame (the largest crops first).
+ANCHOR_A1_N, ANCHOR_A1_SEED = 4000, 20261220
+ANCHOR_MAX_BOXES = 4
+#: §4.7: anchor tiles are drawn origin first -- A1 (real stills) : A2 (smoke_synth v2 train / val images) = 2 : 1.
+ANCHOR_ORIGIN_SHARES = {"a1": 2.0 / 3.0, "a2": 1.0 / 3.0}
+ANCHOR_A2_SOURCE = "smoke_synth_v2"
+ANCHOR_LABEL = "teacher"
+#: §3.4: the frozen anchor-val tiles every b' run scores (anchor drift; bpKD's val objective).
+ANCHOR_VAL_TILES = 250
+#: §4.8: darkness AUC bar, enforced only if p18A's own mix fails it; 2,000 seeded GT tiles of a mix's epoch-1 train
+#: draw (the train tiles of the stage-A seed 1337); smoothness = negated local std of the Laplacian (window in tile px).
+DARKNESS_BAR = (0.40, 0.60)
+DARKNESS_AUDIT_N, DARKNESS_AUDIT_SEED, DARKNESS_AUDIT_EPOCH, DARKNESS_TILES_SEED = 2000, 20261221, 1, 1337
+DARKNESS_AUDIT_TILES = {"p18A": 4000, "bpD": 4000, "bpKD": 5000}
+SMOOTH_WINDOW, SMOOTH_BIN, SMOOTH_BINS = 15, 0.25, 4096
+#: §4.6: a realism gate passes iff each grader passes >= REALISM_GATE_MIN of REALISM_GATE_N fakes (realism and
+#: placement); the new batches it covers (a kind absent from the index needs none).
+REALISM_GATE_N, REALISM_GATE_MIN = 40, 38
+REALISM_GATED = ("r6l", "r6x")
+#: §7.3: the gate files a b' training run needs, in its index's folder, made for that index (``index_sha256``).
+BPRIME_GATE_FILES = {"g7": "g7_bprime.json", "g7b": "g7b_sealed.json", "g7d": "g7d_dev.json", "g7e": "g7e_e2.json",
+                     "realism": "realism_gates.json", "audit": "darkness_audit.json"}
+#: The label-overlay sheet of each fake kind in the index (``real_frames bprime qa``), its json beside it.
+BPRIME_QA_SHEET = "qa_overlay_{kind}.jpg"
+
+
+class BPrimeGateError(RuntimeError):
+    """A b' pre-training gate (G7, G7b, G7d, G7e, a QA sheet, a realism gate, the darkness audit) is missing,
+    failed, or was made for another index."""
+
+
+def _xyxy(box: Sequence[float]) -> tuple[float, float, float, float]:
+    x, y, w, h = (float(v) for v in box)
+    return x, y, x + w, y + h
+
+
+def twin_proposals(grid_clean: np.ndarray, shape: Sequence[int], host_box: Sequence[float],
+                   other_boxes: Iterable[Sequence[float]] = ()) -> dict[str, list[list[int]]]:
+    """§4.3: a clean twin's twin-proposal boxes per geometry -- the DB-Net regions (:func:`frame_regions`,
+    ``MIN_BLOCKS``) of the clean frame that ``smoke_cver.assign_regions`` (``MLConfig``'s c_ver distances) gives to
+    the host vehicle, as c_ver crops.  Boxes are ``(x0, y0, x1, y1)``; *other_boxes* (the frame's other vehicles)
+    take part in the assignment, so a region they own is not the host's."""
+    from ..config import MLConfig  # noqa: PLC0415
+    from ..dbnet import REF_H, REF_W  # noqa: PLC0415
+    from ..smoke_cver import assign_regions  # noqa: PLC0415
+
+    boxes = [tuple(float(v) for v in host_box)] + [tuple(float(v) for v in b) for b in other_boxes]
+    cfg = MLConfig()
+    scale = math.sqrt(int(shape[0]) * int(shape[1]) / float(REF_W * REF_H))
+    out: dict[str, list[list[int]]] = {}
+    for tag, thr, _share in GEOMETRY:
+        regs = frame_regions(grid_clean, shape, thr)
+        owners = assign_regions([r for _b, _m, r in regs], boxes, cfg.cver_match_distance_px * scale,
+                                cfg.cver_above_rise, cfg.cver_above_side) if regs else []
+        out[tag] = _box_list(b for (b, _m, _r), o in zip(regs, owners) if o == 0)
+    return out
+
+
+def anchor_boxes(grid: np.ndarray, shape: Sequence[int]) -> list[list[int]]:
+    """§4.7, an A1 anchor's crops: every DB-Net region (``MIN_BLOCKS``) at 0.7 and at 0.4 as a c_ver crop (bbox +
+    10 %), duplicates once, crops under ``MIN_CROP_PX`` left out; the ``ANCHOR_MAX_BOXES`` largest (ties: 0.7 first,
+    then in region order).  No vehicle detector is involved."""
+    seen: list[list[int]] = []
+    for _tag, thr, _share in GEOMETRY:
+        for b, _inside, _r in frame_regions(grid, shape, thr):
+            box = [int(v) for v in b]
+            if box not in seen and box[2] - box[0] >= MIN_CROP_PX and box[3] - box[1] >= MIN_CROP_PX:
+                seen.append(box)
+    order = sorted(range(len(seen)), key=lambda i: (-(seen[i][2] - seen[i][0]) * (seen[i][3] - seen[i][1]), i))
+    return [seen[i] for i in order[:ANCHOR_MAX_BOXES]]
+
+
+def _still_source(s: Mapping[str, Any]) -> str:
+    if s.get("source"):
+        return RP.source_key(str(s["source"]))
+    if s.get("group"):
+        return negative_source(str(s["group"]))
+    raise ValueError(f"still {s.get('ref')}: neither source nor group")
+
+
+def _norm_path(p: str | Path) -> str:
+    import os  # noqa: PLC0415
+
+    return os.path.normpath(str(p))
+
+
+def anchor_frames(stills: Sequence[Mapping[str, Any]], exclusions: Mapping[str, Iterable[str]] | None = None,
+                  n: int = ANCHOR_A1_N, seed: int = ANCHOR_A1_SEED) -> dict[str, Any]:
+    """§4.7, A1: a seeded sample of *n* stills (``{"ref", "path", "source" or "group", ...}``; every one when fewer
+    are eligible) after *exclusions* -- ``refs``, ``paths``, ``sources`` (source keys) and ``sha256`` (any match
+    drops the still; the b' index adds every frame of the p18 index; DEV, sealed and E2 matches come in as refs or
+    sources).  The draw does not depend on the stills' order (sorted by ref).  Each frame carries its source and
+    :func:`p7_split` (A1 is split by video).  Returns the sample with its counts."""
+    ex = {k: set(str(v) for v in (exclusions or {}).get(k) or []) for k in ("refs", "paths", "sources", "sha256")}
+    ex["paths"] = {_norm_path(p) for p in ex["paths"]}
+    ex["sources"] = {RP.source_key(s) for s in ex["sources"]}
+    rows = sorted(stills, key=lambda s: str(s["ref"]))
+    dup = sorted({str(a["ref"]) for a, b in zip(rows, rows[1:]) if str(a["ref"]) == str(b["ref"])})
+    if dup:
+        raise ValueError(f"{len(dup)} stills are listed twice (e.g. {dup[:3]})")
+    counts: Counter = Counter()
+    keep = []
+    for s in rows:
+        src = _still_source(s)
+        if str(s["ref"]) in ex["refs"]:
+            counts["excluded_ref"] += 1
+        elif _norm_path(s["path"]) in ex["paths"]:
+            counts["excluded_path"] += 1
+        elif src in ex["sources"]:
+            counts["excluded_source"] += 1
+        elif s.get("sha256") and str(s["sha256"]) in ex["sha256"]:
+            counts["excluded_sha256"] += 1
+        else:
+            keep.append({**{k: s[k] for k in s if k in ("ref", "path", "shape", "sha256", "group", "dataset")},
+                         "source": src, "split": p7_split(src)})
+    rng = np.random.default_rng(int(seed))
+    k = min(int(n), len(keep))
+    pick = sorted(int(i) for i in rng.choice(len(keep), size=k, replace=False)) if k else []
+    return {"seed": int(seed), "requested": int(n), "pool": len(rows), "eligible": len(keep),
+            "exclusions": {k_: len(v) for k_, v in ex.items()}, "counts": dict(counts),
+            "frames": [keep[i] for i in pick]}
+
+
+def _load_json_arg(value: Any) -> Any:
+    """A mapping / list as given, or the json file it names."""
+    if isinstance(value, (str, Path)):
+        return json.loads(Path(value).read_text())
+    return value
+
+
+def _grid_shape(grids_dir: str | Path, ref: str) -> tuple[int, int]:
+    z = np.load(Path(grids_dir) / f"{_key_name(ref)}.npz")
+    return int(z["shape"][0]), int(z["shape"][1])
+
+
+def _fresh_grids(grids_dir: str | Path, frames: Mapping[str, Path], device: str | None) -> dict[str, str]:
+    """p18's grid custody for any frames keyed by ref (fakes, twins): refuse a grid not recorded for this very frame
+    (``R6C_GRID_RECORD``), compute the missing ones, record them; ``{ref: frame sha256}``."""
+    shas = _grid_provenance(Path(grids_dir), frames)
+    dbnet_grids([{"ref": ref, "path": str(p)} for ref, p in frames.items()], grids_dir, device=device)
+    rec_p = Path(grids_dir) / R6C_GRID_RECORD
+    rec = json.loads(rec_p.read_text()) if rec_p.is_file() else {}
+    rec.update(shas)
+    rec_p.write_text(json.dumps(rec, indent=1, sort_keys=True))
+    return shas
+
+
+def _twin_ref(v: Mapping[str, Any]) -> str:
+    return f"{TWIN_GRID_PREFIX}{v.get('key') or v['path']}"
+
+
+def _build_anchors(spec: Mapping[str, Any] | str | Path | None, exclude_frames: Sequence[Mapping[str, Any]],
+                   drop_ids: set[str], device: str | None,
+                   verify_sha: bool) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The ``anc`` entries of a b' index (§4.7) from *spec*: ``a1`` = ``{"stills": [...] or a json file (a list, or
+    ``{"stills" | "frames": [...]}``), "exclusions": {...} or a file, "n", "seed", "grids": dir}``; ``a2`` =
+    ``{"root": smoke_synth root}`` (``<root>/{train,val}/images/*.png``, used whole, split by folder)."""
+    spec = dict(_load_json_arg(spec) or {})
+    unknown_spec = sorted(set(spec) - {"a1", "a2"})
+    if unknown_spec:
+        raise ValueError(f"unknown anchor origins {unknown_spec} (a1, a2)")
+    out: list[dict[str, Any]] = []
+    counts: Counter = Counter()
+    meta: dict[str, Any] = {"origin_shares": dict(ANCHOR_ORIGIN_SHARES), "label": ANCHOR_LABEL,
+                            "max_boxes": ANCHOR_MAX_BOXES}
+    drop_a1 = {i[3:] for i in drop_ids if i.startswith("a1:")}
+    drop_a2 = {i for i in drop_ids if i.startswith("a2:")}
+    if spec.get("a1"):
+        a1 = dict(spec["a1"])
+        stills = _load_json_arg(a1["stills"])
+        if isinstance(stills, dict):
+            stills = stills.get("stills") or stills.get("frames") or []
+        unknown = sorted(drop_a1 - {str(s["ref"]) for s in stills})
+        if unknown:
+            raise ValueError(f"drop ids not among the anchors: {['a1:' + u for u in unknown][:5]}")
+        ex = {k: list(v) for k, v in (_load_json_arg(a1.get("exclusions")) or {}).items()}
+        ex["refs"] = list(ex.get("refs") or []) + [str(f["ref"]) for f in exclude_frames] + sorted(drop_a1)
+        ex["paths"] = list(ex.get("paths") or []) + [str(f["path"]) for f in exclude_frames]
+        sample = anchor_frames(stills, ex, int(a1.get("n", ANCHOR_A1_N)), int(a1.get("seed", ANCHOR_A1_SEED)))
+        grids = Path(a1["grids"])
+        dbnet_grids([{"ref": f["ref"], "path": f["path"]} for f in sample["frames"]], grids, device=device)
+        for f in sample["frames"]:
+            shape = _grid_shape(grids, f["ref"])
+            if f.get("shape") and tuple(int(v) for v in f["shape"]) != shape:
+                raise ValueError(f"{f['ref']}: still {f['shape']} but its DB-Net grid was made on {list(shape)}")
+            crops = anchor_boxes(load_grid(grids, f["ref"], shape), shape)
+            if not crops:
+                counts["a1_no_region"] += 1
+                continue
+            sha = RP._sha256(Path(f["path"]))
+            if verify_sha and f.get("sha256") and sha != f["sha256"]:
+                raise ValueError(f"{f['ref']} differs from its recorded sha256")
+            out.append({"kind": "anc", "id": f"a1:{f['ref']}", "origin": "a1", "ref": f["ref"], "path": f["path"],
+                        "sha256": sha, "shape": list(shape), "source": f["source"], "split": f["split"],
+                        "crops": crops, "label": ANCHOR_LABEL})
+            counts["a1"] += 1
+        from_file = isinstance(a1["stills"], (str, Path))
+        meta["a1"] = {k: sample[k] for k in ("seed", "requested", "pool", "eligible", "exclusions", "counts")} | {
+            "sampled": len(sample["frames"]), "grids": str(grids.resolve()), "split_rule": "p7_split(source)",
+            "stills_file": str(Path(a1["stills"]).resolve()) if from_file else None,
+            "stills_sha256": RP._sha256(Path(a1["stills"])) if from_file else None}
+    elif drop_a1:
+        raise ValueError(f"drop ids not among the anchors: {sorted(drop_a1)[:5]}")
+    if spec.get("a2"):
+        root = Path(spec["a2"]["root"])
+        seen_a2 = set()
+        for split in ("train", "val"):
+            for p in sorted((root / split / "images").glob("*.png")):
+                aid = f"a2:{split}/{p.name}"
+                seen_a2.add(aid)
+                if aid in drop_a2:
+                    counts["a2_dropped_sealed"] += 1
+                    continue
+                img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+                if img is None:
+                    raise OSError(f"{p} unreadable")
+                h, w = img.shape[:2]
+                out.append({"kind": "anc", "id": aid, "origin": "a2", "ref": f"{ANCHOR_A2_SOURCE}:{split}/{p.name}",
+                            "path": str(p), "sha256": RP._sha256(p), "shape": [h, w], "source": ANCHOR_A2_SOURCE,
+                            "split": split, "crops": [[0, 0, w, h]], "label": ANCHOR_LABEL})
+                counts[f"a2_{split}"] += 1
+        unknown = sorted(drop_a2 - seen_a2)
+        if unknown:
+            raise ValueError(f"drop ids not among the anchors: {unknown[:5]}")
+        meta["a2"] = {"root": str(root.resolve()), "split_rule": "the smoke_synth folder (train / val)",
+                      "use": "the whole image, as a 256 tile"}
+    elif drop_a2:
+        raise ValueError(f"drop ids not among the anchors: {sorted(drop_a2)[:5]}")
+    meta["counts"] = dict(counts)
+    meta["frames_by_origin_split"] = dict(sorted(Counter(f"{f['origin']}:{f['split']}" for f in out).items()))
+    return out, meta
+
+
+def build_bprime_index(p18_index: str | Path, fakes_paths_by_kind: Mapping[str, Sequence[str | Path]],
+                       pass_paths_by_kind: Mapping[str, Sequence[str | Path]], bg_grids_dir: str | Path,
+                       fake_grids_dir: str | Path, anchor_spec: Mapping[str, Any] | str | Path | None,
+                       out_path: str | Path, drop_path: str | Path | None = None, *, device: str | None = None,
+                       verify_sha: bool = True) -> dict[str, Any]:
+    """The b' tile index (BPRIME_DESIGN §4, §8 T4): the p18 index's non-r6 frames (pos, bgx, mined, n8, n8r) as they
+    are, plus per fake kind of *fakes_paths_by_kind* (``r6c``, ``r6l``, ``r6x``: manifests; consensus-pass ids in
+    *pass_paths_by_kind*):
+
+    * the fake (``r6c`` / ``r6l`` / ``r6x``), cut as p18's r6c: boxes = :func:`r6c_regions` on its DB-Net grid (in
+      *fake_grids_dir*, keyed ``<kind>:<id>``), else the plume-centred ``fallback``; label from its alpha;
+      ``polarity`` from its ``spec_soot`` (the render variant's);
+    * its clean twin (``r6cc`` / ``r6lc`` / ``r6xc``): the background frame, the fake's ``boxes`` and ``fallback``
+      (pair-exact) plus ``proposals`` = :func:`twin_proposals` on the clean frame's DB-Net grid (in *bg_grids_dir*,
+      keyed ``twin:<vehicle key>``; the host vehicle's ``box`` and, when the record has them, the frame's
+      ``other_boxes`` (``[x, y, w, h]``, e.g. every VehicleDetector box of a stock frame)); label all 0.
+
+    Both carry the background's source (:func:`negative_source` of ``vehicle.group``) and its :func:`p7_split`.  r6c
+    and r6cc are rebuilt from the r6c manifests (the p18 index's r6 entries are not copied).  Grids in either folder
+    must have been made on these very frames (``R6C_GRID_RECORD``); missing ones are computed.  The anchors
+    (``anc``, ``label: "teacher"``) come from *anchor_spec* (:func:`_build_anchors`); A1 never draws a frame of the
+    p18 index or a fake's background.  *drop_path* (:func:`load_drop_ids`, a G7b result): fakes (with their twins)
+    and anchors (``a1:<ref>``, ``a2:<split>/<name>``) left out."""
+    p18_path = Path(p18_index)
+    base = json.loads(p18_path.read_text())
+    if base.get("schema") != P7_INDEX_SCHEMA:
+        raise ValueError(f"{p18_index}: not a p7 index ({base.get('schema')})")
+    if base.get("bprime") is not None or any(f["kind"] not in P18_KINDS for f in base["frames"]):
+        raise ValueError(f"{p18_index} already holds b' tiles: give the p18 index")
+    if not base.get("r6c"):
+        raise ValueError(f"{p18_index}: not a p18 index (no r6c fakes)")
+    unknown = sorted((set(fakes_paths_by_kind) | set(pass_paths_by_kind)) - R6_POS)
+    if unknown:
+        raise ValueError(f"unknown fake kind(s) {unknown} (one of {sorted(R6_POS)})")
+    if set(fakes_paths_by_kind) != set(pass_paths_by_kind):
+        raise ValueError(f"fakes for {sorted(fakes_paths_by_kind)} but passed ids for {sorted(pass_paths_by_kind)}")
+    keep = [f for f in base["frames"] if f["kind"] not in R6_POS | R6_TWIN]
+    missing = [f["id"] for f in keep
+               if not Path(f["path"]).is_file() or (f["kind"] == "pos" and not Path(f["mask"]).is_file())]
+    if missing:
+        raise OSError(f"{len(missing)} frames (or masks) of {p18_path.name} are missing (e.g. {missing[:3]})")
+    kinds = [k for k in KINDS if k in fakes_paths_by_kind]
+    loaded: dict[str, tuple[dict[str, tuple[dict[str, Any], Path]], list[str], dict[str, Any]]] = {}
+    owner: dict[str, str] = {}
+    for kind in kinds:
+        fakes, use, meta = load_r6c(fakes_paths_by_kind[kind], pass_paths_by_kind[kind])
+        for fid in fakes:
+            if fid in owner:
+                raise ValueError(f"fake {fid} is in two manifests ({owner[fid]} and {kind})")
+            owner[fid] = kind
+        loaded[kind] = (fakes, use, meta)
+    counts: Counter = Counter()
+    sealed = load_drop_ids(drop_path) if drop_path else None
+    drop_ids = set(sealed["ids"]) if sealed else set()
+    drop_fakes = {i for i in drop_ids if not i.startswith(("a1:", "a2:"))}
+    unknown = sorted(i for i in drop_fakes if not any(i in loaded[k][1] for k in kinds))
+    if unknown:
+        raise ValueError(f"drop ids not among the consensus fakes: {unknown[:5]}")
+    use_by_kind = {k: [fid for fid in loaded[k][1] if fid not in drop_fakes] for k in kinds}
+    for k in kinds:
+        counts[f"{k}_manifest_fakes"] = len(loaded[k][0])
+        counts[f"{k}_pass_ids"] = len(loaded[k][1])
+        counts[f"{k}_dropped_sealed"] = len(loaded[k][1]) - len(use_by_kind[k])
+    fake_frames = {f"{k}:{fid}": loaded[k][0][fid][1] / "frames" / f"{fid}.jpg"
+                   for k in kinds for fid in use_by_kind[k]}
+    shas = _fresh_grids(fake_grids_dir, fake_frames, device)
+    twin_frames = {_twin_ref(loaded[k][0][fid][0]["vehicle"]): Path(loaded[k][0][fid][0]["vehicle"]["path"])
+                   for k in kinds for fid in use_by_kind[k]}
+    twin_shas = _fresh_grids(bg_grids_dir, twin_frames, device)
+    new: list[dict[str, Any]] = []
+    kind_meta: dict[str, Any] = {}
+    for kind in kinds:
+        fakes, _use, meta = loaded[kind]
+        twin = TWIN_OF[kind]
+        dropped: dict[str, str] = {}
+        fallback_ids: list[str] = []
+        for fid in use_by_kind[kind]:
+            rec, folder = fakes[fid]
+            v = rec["vehicle"]
+            frame_p, alpha_p, bg_p = folder / "frames" / f"{fid}.jpg", folder / "alpha" / f"{fid}.png", Path(v["path"])
+            img = cv2.imread(str(frame_p), cv2.IMREAD_COLOR)
+            bg = cv2.imread(str(bg_p), cv2.IMREAD_COLOR)
+            if img is None or bg is None:
+                raise OSError(f"{fid}: fake frame or background unreadable")
+            shape = tuple(int(s) for s in img.shape[:2])
+            if tuple(bg.shape[:2]) != shape or (v.get("shape") and tuple(int(s) for s in v["shape"]) != shape):
+                raise ValueError(f"{fid}: fake {shape} and background {tuple(bg.shape[:2])} / {v.get('shape')} differ")
+            if verify_sha and v.get("sha256") and twin_shas[_twin_ref(v)] != v["sha256"]:
+                raise ValueError(f"{fid}: background {v.get('key')} differs from its recorded sha256")
+            lab = alpha_label(read_alpha(alpha_p, shape))
+            smoke = lab == MASK_SMOKE
+            if not smoke.any():
+                dropped[fid] = "no pixel with alpha >= 0.10"
+                counts[f"{kind}_no_smoke_px"] += 1
+                continue
+            boxes = r6c_regions(load_grid(fake_grids_dir, f"{kind}:{fid}", shape), shape, smoke)
+            fallback = {} if any(boxes.values()) else plume_boxes(smoke, float(v["box"][2]))
+            if not any(boxes.values()) and not fallback:
+                dropped[fid] = "no region with smoke and every plume-centred crop under MIN_CROP_PX"
+                counts[f"{kind}_no_crop"] += 1
+                continue
+            if fallback:
+                fallback_ids.append(fid)
+            others = [_xyxy(b) for b in v.get("other_boxes") or []]
+            props = twin_proposals(load_grid(bg_grids_dir, _twin_ref(v), shape), shape, _xyxy(v["box"]), others)
+            src = negative_source(v.get("group") or v["key"])
+            split = p7_split(src)
+            veh = {k: v.get(k) for k in R6C_VEHICLE_FIELDS}
+            if "other_boxes" in v:
+                veh["other_boxes"] = [list(b) for b in v["other_boxes"]]
+            polarity = str((rec.get("spec_soot") or {}).get("polarity") or "unknown")
+
+            def common() -> dict[str, Any]:   # one copy per entry: the same boxes, no shared lists
+                return {"shape": list(shape), "source": src, "split": split,
+                        "boxes": {t: [list(b) for b in bs] for t, bs in boxes.items()},
+                        "fallback": {s: [list(b) for b in bs] for s, bs in fallback.items()}, "rear": []}
+
+            new.append({"kind": kind, "id": fid, "ref": f"{kind}:{fid}", "path": str(frame_p),
+                        "sha256": shas[f"{kind}:{fid}"], "alpha": str(alpha_p), "alpha_sha256": RP._sha256(alpha_p),
+                        **common(), "background": str(bg_p), "vehicle": veh, "sim_id": rec.get("sim_id"),
+                        "manifest": folder.name, "smoke_px": int(smoke.sum()),
+                        "ignore_px": int((lab == MASK_IGNORE).sum()), "polarity": polarity})
+            new.append({"kind": twin, "id": fid, "ref": str(v.get("key") or bg_p), "path": str(bg_p),
+                        "sha256": twin_shas[_twin_ref(v)], **common(),
+                        "proposals": {t: [list(b) for b in bs] for t, bs in props.items()},
+                        "twin_grid": _twin_ref(v), "fake": f"{kind}:{fid}", "vehicle": veh, "polarity": polarity})
+            counts[kind] += 1
+            counts[twin] += 1
+            counts[f"{kind}_fallback"] += int(bool(fallback))
+            counts[f"{kind}_no_0.7_region"] += int(not boxes["0.7"])
+            counts[f"{twin}_no_proposal"] += int(not any(props.values()))
+        made = [f for f in new if f["kind"] == kind]
+        meta.update(n_fakes=len(made), dropped=dropped, fallback_fakes=fallback_ids,
+                    polarity=dict(sorted(Counter(f["polarity"] for f in made).items())),
+                    fakes_by_split=dict(Counter(f["split"] for f in made)),
+                    sources_by_split={s: len({f["source"] for f in made if f["split"] == s}) for s in ("train", "val")},
+                    sims=len({f["sim_id"] for f in made}),
+                    twins_with_proposals=sum(1 for f in new if f["kind"] == twin and any(f["proposals"].values())))
+        kind_meta[kind] = meta
+    anchors, anc_meta = _build_anchors(anchor_spec, list(base["frames"]) + new, drop_ids, device, verify_sha)
+    frames = keep + new + anchors
+    by = Counter((f["kind"], f["split"]) for f in frames)
+    bprime = {"schema": BPRIME_SCHEMA, "design": BPRIME_DESIGN_DOC,
+              "n_fakes": {k: kind_meta[k]["n_fakes"] for k in kinds},
+              "polarity": {k: kind_meta[k]["polarity"] for k in kinds},
+              "kinds": kind_meta,
+              "label": {"smoke_alpha": R6C_SMOKE_ALPHA, "ignore_alpha": R6C_IGNORE_ALPHA, "mask_smoke": MASK_SMOKE,
+                        "mask_ignore": MASK_IGNORE, "alpha_encoding": "uint8 = round(alpha x 255)",
+                        "twins": "all 0", "anchors": "all MASK_IGNORE (the target is the teacher's output)"},
+              "fake_grids": str(Path(fake_grids_dir).resolve()),
+              "twins": {"proposal_share": TWIN_PROPOSAL_SHARE, "grids": str(Path(bg_grids_dir).resolve()),
+                        "grid_key": f"{TWIN_GRID_PREFIX}<vehicle key>",
+                        "proposals": "DB-Net regions (GEOMETRY, MIN_BLOCKS) of the clean frame that "
+                                     "smoke_cver.assign_regions gives to the host vehicle (vehicle.box; "
+                                     "vehicle.other_boxes take part when present)",
+                        "with_proposals": {TWIN_OF[k]: kind_meta[k]["twins_with_proposals"] for k in kinds}},
+              "anchors": anc_meta, "dropped_sealed": sealed,
+              "split_key": "negative_source(vehicle.group) for fakes and twins; p7_split(source) for A1 anchors; "
+                           "the folder for A2 anchors"}
+    res = {k: v for k, v in base.items() if k not in ("frames", "counts", "by_kind_split", "sources", "r6c")}
+    res.update(p18_index={"file": str(p18_path.resolve()), "sha256": RP._sha256(p18_path),
+                          "frames": len(base["frames"]), "by_kind_split": base.get("by_kind_split")},
+               bprime=bprime, counts={**base.get("counts", {}), **dict(counts)},
+               by_kind_split={f"{k}:{s}": n for (k, s), n in sorted(by.items())},
+               sources={f"{k}:{s}": len({f['source'] for f in frames if f['kind'] == k and f['split'] == s})
+                        for k, s in sorted(by)},
+               frames=frames)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def _hist_auc(pos: np.ndarray, neg: np.ndarray) -> float | None:
+    """P(score of a positive > score of a negative) + 0.5 P(tie), from histograms over the same ordered bins."""
+    pos, neg = np.asarray(pos, np.float64), np.asarray(neg, np.float64)
+    n_pos, n_neg = pos.sum(), neg.sum()
+    if n_pos <= 0 or n_neg <= 0:
+        return None
+    below = np.concatenate([[0.0], np.cumsum(neg)[:-1]])
+    return float((pos * (below + 0.5 * neg)).sum() / (n_pos * n_neg))
+
+
+def _smoothness_bins(img: np.ndarray) -> np.ndarray:
+    """Per pixel, the bin of the negated local std of the Laplacian (``SMOOTH_WINDOW`` px; higher bin = smoother)."""
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    lap = cv2.Laplacian(g, cv2.CV_32F, ksize=3)
+    m = cv2.blur(lap, (SMOOTH_WINDOW, SMOOTH_WINDOW))
+    m2 = cv2.blur(lap * lap, (SMOOTH_WINDOW, SMOOTH_WINDOW))
+    std = np.sqrt(np.maximum(m2 - m * m, 0.0))
+    return (SMOOTH_BINS - 1) - np.clip(np.round(std / SMOOTH_BIN), 0, SMOOTH_BINS - 1).astype(np.int64)
+
+
+def darkness_audit(tiles: Any, n: int = DARKNESS_AUDIT_N, seed: int = DARKNESS_AUDIT_SEED, *,
+                   epoch: int = DARKNESS_AUDIT_EPOCH) -> dict[str, Any]:
+    """§4.8: over *n* seeded GT tiles of *tiles*' draw of *epoch* (anchors left out; every GT tile when fewer), the
+    pixel AUC of darkness (255 - L*, OpenCV's 0-255 L*) and of smoothness (the negated local std of the Laplacian) as
+    predictors of smoke (label > 127) against clean (label 0; ignored pixels out).  *tiles*: a
+    :class:`RealFrameTiles` (or anything with ``__len__``, ``_read`` and optionally ``group_of`` / ``set_epoch``).
+    Exact on the 256 darkness levels; the smoothness is binned (``SMOOTH_BIN``)."""
+    if hasattr(tiles, "set_epoch"):
+        tiles.set_epoch(int(epoch))
+    group_of = getattr(tiles, "group_of", None)
+    cands = [i for i in range(len(tiles)) if group_of is None or group_of(i) != GROUP_ANC]
+    rng = np.random.default_rng(int(seed))
+    k = min(int(n), len(cands))
+    pick = sorted(int(cands[i]) for i in rng.choice(len(cands), size=k, replace=False)) if k else []
+    d_pos, d_neg = np.zeros(256, np.int64), np.zeros(256, np.int64)
+    s_pos, s_neg = np.zeros(SMOOTH_BINS, np.int64), np.zeros(SMOOTH_BINS, np.int64)
+    for i in pick:
+        img, mask = tiles._read(i)
+        dark = 255 - cv2.cvtColor(img, cv2.COLOR_BGR2LAB)[..., 0].astype(np.int64)
+        smooth = _smoothness_bins(img)
+        pos = mask > 127
+        neg = ~pos & (mask != MASK_IGNORE)
+        d_pos += np.bincount(dark[pos], minlength=256)
+        d_neg += np.bincount(dark[neg], minlength=256)
+        s_pos += np.bincount(smooth[pos], minlength=SMOOTH_BINS)
+        s_neg += np.bincount(smooth[neg], minlength=SMOOTH_BINS)
+    auc_d, auc_s = _hist_auc(d_pos, d_neg), _hist_auc(s_pos, s_neg)
+    return {"darkness_auc": None if auc_d is None else round(auc_d, 6),
+            "smoothness_auc": None if auc_s is None else round(auc_s, 6), "tiles": k, "seed": int(seed),
+            "epoch": int(epoch), "pixels": {"smoke": int(d_pos.sum()), "clean": int(d_neg.sum())},
+            "smoothness": {"window": SMOOTH_WINDOW, "bin": SMOOTH_BIN}}
+
+
+def darkness_audit_record(index_path: str | Path, p18_index: str | Path, kept_path: str | Path,
+                          out_path: str | Path, *, n: int = DARKNESS_AUDIT_N, seed: int = DARKNESS_AUDIT_SEED,
+                          tiles_seed: int = DARKNESS_TILES_SEED) -> dict[str, Any]:
+    """§4.8's record (the gate file ``darkness_audit.json``): :func:`darkness_audit` of p18A's mix on *p18_index*
+    first, then of bpD and bpKD on the b' index -- each on its train split's epoch-1 draw of
+    ``DARKNESS_AUDIT_TILES`` tiles (seed *tiles_seed*, the positives of *kept_path*).  The bar is enforced only if
+    p18A's own mix fails it."""
+    kept = json.loads(Path(kept_path).read_text())["kept"]
+    results: dict[str, Any] = {}
+    for name, ip, mix in (("p18A", p18_index, P7_MIXES["p18A"]), ("bpD", index_path, BPRIME_MIXES["bpD"]),
+                          ("bpKD", index_path, BPRIME_MIXES["bpKD"])):
+        shares = {k: v for k, v in mix.items() if k != "v2"}
+        tiles = RealFrameTiles(ip, "train", shares, DARKNESS_AUDIT_TILES[name], int(tiles_seed), kept=kept)
+        results[name] = {**darkness_audit(tiles, n, seed), "shares": dict(mix), "length": DARKNESS_AUDIT_TILES[name],
+                         "index_sha256": RP._sha256(Path(ip))}
+    lo, hi = DARKNESS_BAR
+    p18 = results["p18A"]["darkness_auc"]
+    enforced = p18 is None or not lo <= p18 <= hi
+    ok = (not enforced) or all(results[m]["darkness_auc"] is not None and lo <= results[m]["darkness_auc"] <= hi
+                               for m in ("bpD", "bpKD"))
+    doc = {"schema": "asg.p20_darkness_audit/1", "index": str(Path(index_path).resolve()),
+           "index_sha256": RP._sha256(Path(index_path)),
+           "p18_index": {"file": str(Path(p18_index).resolve()), "sha256": RP._sha256(Path(p18_index))},
+           "kept": {"file": str(Path(kept_path).resolve()), "sha256": RP._sha256(Path(kept_path))},
+           "n": int(n), "seed": int(seed), "tiles_seed": int(tiles_seed), "epoch": DARKNESS_AUDIT_EPOCH,
+           "bar": list(DARKNESS_BAR), "results": results, "enforced": bool(enforced), "pass": bool(ok),
+           "rule": "the bar is enforced only if p18A's own mix fails it (the audit then discriminates)"}
+    doc = json.loads(json.dumps(doc))
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(doc, indent=1))
+    return doc
+
+
+def _realism_failures(rec: Any) -> list[str]:
+    if not isinstance(rec, dict):
+        return ["no record"]
+    errs = [] if rec.get("pass") is True else ["not recorded as passed"]
+    graders = rec.get("graders") or {}
+    if len(graders) < 2:
+        errs.append(f"{len(graders)} graders, not 2")
+    for g, v in sorted(graders.items()):
+        v = v or {}
+        if v.get("n") != REALISM_GATE_N:
+            errs.append(f"{g} graded {v.get('n')} fakes, not {REALISM_GATE_N}")
+        for field in ("realism_pass", "placement_ok"):
+            if not isinstance(v.get(field), int) or v[field] < REALISM_GATE_MIN:
+                errs.append(f"{g} {field} {v.get(field)} < {REALISM_GATE_MIN}")
+    return errs
+
+
+def bprime_gates(index_path: str | Path) -> dict[str, Any]:
+    """§7.3, the pre-training gates of a b' index, from its folder (``BPRIME_GATE_FILES``) -- each made for this
+    index (its ``index_sha256``): G7, G7b (sealed), G7d (the DEV pool) and G7e (E2_EXCLUDE; its file records
+    ``e2_exclude: null`` when E2_EXCLUDE did not exist) passed with 0 matches; the label-overlay sheet of every fake
+    kind in the index (``BPRIME_QA_SHEET``, ``min(R6C_QA_FAKES, fakes)`` fakes, the sheet's sha256 in its json); the
+    §4.6 realism gate of every new batch in the index (``REALISM_GATED``: each grader >= ``REALISM_GATE_MIN`` of
+    ``REALISM_GATE_N`` on realism and placement); the §4.8 darkness audit (p18A, bpD, bpKD at the current shares; if
+    p18A's mix fails ``DARKNESS_BAR``, both b' mixes must meet it).  Raises :class:`BPrimeGateError`; returns the
+    gates' provenance."""
+    ip = Path(index_path)
+    sha = RP._sha256(ip)
+    d = ip.parent
+    idx = json.loads(ip.read_text())
+    if idx.get("bprime") is None:
+        raise BPrimeGateError(f"{ip.name}: not a b' index")
+    errs: list[str] = []
+    out: dict[str, Any] = {"index_sha256": sha}
+
+    def load(name: str) -> dict[str, Any] | None:
+        p = d / name
+        if not p.is_file():
+            errs.append(f"{name} missing")
+            return None
+        doc = json.loads(p.read_text())
+        if doc.get("index_sha256") != sha:
+            errs.append(f"{name} was made for another index ({str(doc.get('index_sha256'))[:12]})")
+        out[name] = {"file": str(p.resolve()), "sha256": RP._sha256(p)}
+        return doc
+
+    for key, label in (("g7", "G7"), ("g7b", "G7b"), ("g7d", "G7d"), ("g7e", "G7e")):
+        doc = load(BPRIME_GATE_FILES[key])
+        if doc is not None and not (doc.get("pass") is True and doc.get("matches") == 0):
+            errs.append(f"{label} did not pass with 0 matches ({doc.get('matches')} matches)")
+        if key == "g7e" and doc is not None:
+            out["g7e_e2_exclude"] = "absent at gate time" if doc.get("e2_exclude") is None else doc["e2_exclude"]
+    present = [k for k in KINDS if k in R6_POS and any(f["kind"] == k for f in idx["frames"])]
+    n_fakes = idx["bprime"].get("n_fakes") or {}
+    out["qa_sheets"] = {}
+    for k in present:
+        sheet = d / BPRIME_QA_SHEET.format(kind=k)
+        qa = load(sheet.name + ".json")
+        want = min(R6C_QA_FAKES, int(n_fakes.get(k, 0)))
+        if qa is None:
+            continue
+        if qa.get("kind", "r6c") != k:
+            errs.append(f"{sheet.name}.json is a {qa.get('kind', 'r6c')} sheet")
+        elif not sheet.is_file() or RP._sha256(sheet) != qa.get("sheet_sha256"):
+            errs.append(f"the {k} QA sheet ({sheet.name}) is missing or differs from its json")
+        elif qa.get("n") != want:
+            errs.append(f"the {k} QA sheet shows {qa.get('n')} fakes, not {want}")
+        else:
+            out["qa_sheets"][k] = {"file": str(sheet.resolve()), "sha256": RP._sha256(sheet)}
+    gated = [k for k in present if k in REALISM_GATED]
+    if gated:
+        rg = load(BPRIME_GATE_FILES["realism"])
+        if rg is not None:
+            for k in gated:
+                fails = _realism_failures((rg.get("batches") or {}).get(k))
+                if fails:
+                    errs.append(f"the {k} realism gate did not pass ({'; '.join(fails)})")
+            out["realism"] = {k: (rg.get("batches") or {}).get(k) for k in gated}
+    au = load(BPRIME_GATE_FILES["audit"])
+    if au is not None:
+        res = au.get("results") or {}
+        lacking = [m for m in ("p18A", "bpD", "bpKD")
+                   if not isinstance(res.get(m), dict) or res[m].get("darkness_auc") is None]
+        if lacking:
+            errs.append(f"the darkness audit lacks {lacking}")
+        else:
+            lo, hi = DARKNESS_BAR
+            enforced = not lo <= res["p18A"]["darkness_auc"] <= hi
+            if bool(au.get("enforced")) != enforced:
+                errs.append("the darkness audit's enforced flag contradicts p18A's AUC")
+            for m in ("bpD", "bpKD"):
+                if res[m].get("shares") != BPRIME_MIXES[m]:
+                    errs.append(f"the darkness audit of {m} was made on other shares than BPRIME_MIXES")
+            bad = [m for m in ("bpD", "bpKD") if not lo <= res[m]["darkness_auc"] <= hi]
+            if enforced and bad:
+                errs.append(f"the darkness AUC of {bad} is outside {list(DARKNESS_BAR)}, enforced because p18A's mix "
+                            f"fails it ({res['p18A']['darkness_auc']})")
+            out["darkness"] = {"enforced": enforced, **{m: res[m]["darkness_auc"] for m in ("p18A", "bpD", "bpKD")}}
+    if errs:
+        raise BPrimeGateError(f"{ip.name}: " + "; ".join(errs))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -1969,6 +2700,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--out", required=True)
     a.add_argument("--n", type=int, default=R6C_QA_FAKES)
     a.add_argument("--seed", type=int, default=R6C_QA_SEED)
+    bpp = sub.add_parser("bprime", help="p20 b': the b' tile index, its label-overlay sheets and the darkness audit")
+    bps = bpp.add_subparsers(dest="bpcmd", required=True)
+    a = bps.add_parser("index", help="the b' tile index: the p18 index's non-r6 frames, the fakes with their clean "
+                                     "twins, and the anchors")
+    a.add_argument("--p18", required=True, help="the p18 tile index")
+    a.add_argument("--fakes", nargs="+", action="append", required=True, metavar="KIND_OR_PATH",
+                   help="a fake kind (r6c, r6l, r6x) then its fakes manifests; once per kind")
+    a.add_argument("--passed", nargs="+", action="append", required=True, metavar="KIND_OR_PATH",
+                   help="a fake kind then its consensus-pass id files; once per kind")
+    a.add_argument("--bg-grids", required=True, help="DB-Net grids of the clean twin frames (twin:<vehicle key>)")
+    a.add_argument("--fake-grids", required=True, help="DB-Net grids of the fake frames (<kind>:<id>)")
+    a.add_argument("--anchors", required=True, help="the anchor spec (json: a1 {stills, exclusions, n, seed, grids}, "
+                                                    "a2 {root})")
+    a.add_argument("--out", required=True)
+    a.add_argument("--device", default=None)
+    a.add_argument("--drop-ids", default=None, help="a G7b result (or a list of ids): fakes (with their twins) and "
+                                                    "anchors left out")
+    a = bps.add_parser("qa", help="the label-overlay sheet of one fake kind of a b' index (+ <out>.json)")
+    a.add_argument("--index", required=True)
+    a.add_argument("--kind", required=True, choices=sorted(R6_POS))
+    a.add_argument("--out", default=None, help=f"default: the index's folder / {BPRIME_QA_SHEET}")
+    a.add_argument("--n", type=int, default=R6C_QA_FAKES)
+    a.add_argument("--seed", type=int, default=R6C_QA_SEED)
+    a = bps.add_parser("audit", help="the darkness audit (p18A on the p18 index, then bpD and bpKD)")
+    a.add_argument("--index", required=True, help="the b' tile index")
+    a.add_argument("--p18-index", required=True)
+    a.add_argument("--kept", required=True, help="the QA-kept positives (real_frames kept)")
+    a.add_argument("--out", default=None, help=f"default: the index's folder / {BPRIME_GATE_FILES['audit']}")
+    a.add_argument("--n", type=int, default=DARKNESS_AUDIT_N)
+    a.add_argument("--seed", type=int, default=DARKNESS_AUDIT_SEED)
+    a.add_argument("--tiles-seed", type=int, default=DARKNESS_TILES_SEED)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.cmd == "grids":
@@ -1992,6 +2754,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                                   drop_path=args.drop_ids)
         else:
             res = make_r6c_qa(args.index, args.out, n=args.n, seed=args.seed)
+    elif args.cmd == "bprime":
+        if args.bpcmd == "index":
+            def by_kind(groups: Sequence[Sequence[str]], flag: str) -> dict[str, list[str]]:
+                out: dict[str, list[str]] = {}
+                for grp in groups:
+                    if len(grp) < 2 or grp[0] in out:
+                        raise SystemExit(f"{flag}: give KIND PATH [PATH ...] once per kind, got {list(grp)}")
+                    out[grp[0]] = list(grp[1:])
+                return out
+
+            res = build_bprime_index(args.p18, by_kind(args.fakes, "--fakes"), by_kind(args.passed, "--passed"),
+                                     args.bg_grids, args.fake_grids, args.anchors, args.out, args.drop_ids,
+                                     device=args.device)
+        elif args.bpcmd == "qa":
+            out = args.out or str(Path(args.index).parent / BPRIME_QA_SHEET.format(kind=args.kind))
+            res = make_r6c_qa(args.index, out, n=args.n, seed=args.seed, kind=args.kind)
+        else:
+            out = args.out or str(Path(args.index).parent / BPRIME_GATE_FILES["audit"])
+            res = darkness_audit_record(args.index, args.p18_index, args.kept, out, n=args.n, seed=args.seed,
+                                        tiles_seed=args.tiles_seed)
     elif args.cmd == "n8":
         if args.n8cmd == "select":
             res = select_n8(args.spec, args.out)

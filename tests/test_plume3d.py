@@ -1060,3 +1060,184 @@ def test_kit_reads_an_alternate_manifest(tmp_path):
     assert sum(v["kind"] == "real" for v in key.values()) == 6
     assert len(list((out / "filter_kit_b2" / "tiles").iterdir())) == 9
     assert {v["id"] for v in K.cmd_kit(out, 5).values() if v["kind"] == "fake"} == {f"f{i:03d}" for i in range(6)}
+
+
+# --------------------------------------------------------------------------- #
+# p20 b' (T1): close-range specs, the lightgrey kind, named mixes, render variants
+# --------------------------------------------------------------------------- #
+
+FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures" / "plume3d"
+
+
+def test_mid_specs_reproduce_the_stored_r6c_specs_byte_for_byte(tmp_path):
+    """``range_="mid"`` (the default) and the ``r6c`` mix give r6c's specs s000-s023 (seed 2026123) exactly: three
+    stored files byte for byte, and the sha256 of all 24 stored files."""
+    import hashlib
+    import json
+    a, b = tmp_path / "a", tmp_path / "b"
+    K.cmd_specs(a, 24, 2026123)
+    K.cmd_specs(b, 24, 2026123, range_="mid", soot_mix="r6c")
+    for sid in ("s000", "s009", "s023"):
+        want = (FIXTURES / f"r6c_spec_{sid}.json").read_bytes()
+        assert (a / "specs" / f"{sid}.json").read_bytes() == want
+        assert (b / "specs" / f"{sid}.json").read_bytes() == want
+    shas = json.loads((FIXTURES / "r6c_specs_sha256.json").read_text())["specs"]
+    assert len(shas) == 24
+    for name, sha in shas.items():
+        assert hashlib.sha256((a / "specs" / name).read_bytes()).hexdigest() == sha, name
+        assert (b / "specs" / name).read_bytes() == (a / "specs" / name).read_bytes()
+    for i in (0, 5, 17):
+        assert P3.draw_sim_spec(i, 2026123, range_="mid") == P3.draw_sim_spec(i, 2026123)
+
+
+def test_named_soot_mixes():
+    assert set(P3.SOOT_MIXES) == {"r6c", "light", "close"}
+    assert P3.SOOT_MIXES["r6c"] == K.PILOT_MIX                      # the cycle r6c's specs were drawn with
+    light, close = P3.SOOT_MIXES["light"], P3.SOOT_MIXES["close"]
+    assert len(light) == len(close) == 8
+    assert [k for k, _ in light] == ["twostroke_bluewhite", "lightgrey"] * 4
+    assert [k for k, _ in close] == ["diesel_black", "lightgrey", "diesel_grey", "twostroke_bluewhite"] * 2
+    for mix in (light, close):
+        assert [c for _, c in mix].count("car") == 5 and [c for _, c in mix].count("van") == 3
+    for kind in P3.DIESEL_KINDS:                                    # each diesel kind (and its variant) in both classes
+        assert {c for k, c in close if k == kind} == {"car", "van"}
+    for mix in P3.SOOT_MIXES.values():
+        assert all(k in P3.SOOT_KINDS and c in P3.VEHICLE_CLASSES for k, c in mix)
+
+
+def test_lightgrey_kind_is_light_polarity():
+    k = P3.SOOT_KINDS["lightgrey"]
+    assert k["polarity"] == "light" and tuple(k["tint"]) == (1.03, 1.0, 0.97)
+    assert tuple(k["albedo"]) == (0.62, 0.82) and tuple(k["anisotropy"]) == (0.30, 0.55)
+    assert tuple(k["density_scale"]) == (1.2, 3.0)
+    for i in range(6):
+        for range_ in ("mid", "close"):
+            s = P3.draw_sim_spec(i, 3, soot="lightgrey", range_=range_)
+            assert s["soot"]["polarity"] == "light" and s["soot"]["tint"] == [1.03, 1.0, 0.97]
+            assert 0.62 <= s["soot"]["albedo"] <= 0.82 and 1.2 <= s["soot"]["density_scale"] <= 3.0
+            assert s["soot"]["albedo"] == P3.draw_sim_spec(i, 3, soot="lightgrey", range_=range_,
+                                                           profile="r6b")["soot"]["albedo"]   # not a diesel kind
+
+
+@pytest.mark.parametrize("i", range(100, 116))
+def test_close_views_lie_inside_their_ranges(i):
+    s = P3.draw_sim_spec(i, 2026124, range_="close")
+    assert s["range"] == "close"
+    W = s["vehicle"]["width"]
+    zp = min(p["z"] for p in s["pipes"])
+    views = {v["name"]: v for v in s["views"]}
+    assert set(views) == {"r_close", "qL_close", "qR_close"}
+    assert -6.0 <= views["r_close"]["az"] <= 6.0
+    assert 18.0 <= views["qL_close"]["az"] <= 35.0 and -35.0 <= views["qR_close"]["az"] <= -18.0
+    for v in views.values():
+        assert P3.CLOSE_DIST[0] <= v["dist"] <= P3.CLOSE_DIST[1] == 3.5 and P3.CLOSE_DIST[0] == 1.8
+        assert P3.CLOSE_CAM_H[0] <= v["height"] <= P3.CLOSE_CAM_H[1] and P3.CLOSE_CAM_H == (0.35, 1.0)
+        assert v["aim_back"] == 0.4
+        assert 0.05 - 1e-3 <= v["aim_z"] - zp <= 0.25 + 1e-3
+        assert 0.45 - 1e-3 <= W / v["span"] <= 0.85 + 1e-3            # the vehicle fills 45-85 % of the width
+        assert 2.8 <= v["dof"]["fstop"] <= 8.0                          # depth of field on the rear face
+        assert v["dof"]["focus_z"] == pytest.approx(s["vehicle"]["height"] / 2.0, abs=1e-3)
+    assert (s["render"]["w"], s["render"]["h"]) == P3.CLOSE_RENDER == (960, 720)
+    assert P3.CELL_M_CLOSE == 0.03 and s["domain"]["cell_m"] == 0.03
+    assert P3.CLOSE_PLUME_M == 2.5
+
+
+@pytest.mark.parametrize("i", range(100, 132))
+def test_close_domain_keeps_the_smoke_off_the_lens(i):
+    """The domain is fixed on the ground and the vehicle drives through it: its extent behind the rear face at a
+    render frame is ``behind + wind t``.  At every render frame that is under the nearest camera's distance - 0.5 m
+    (measured along the vehicle's axis too), at most the close plume length, and not less than 0.6 of its last-frame
+    value (no render of a plume cut just behind the bumper); the emitter is inside the domain by the first one."""
+    s = P3.draw_sim_spec(i, 2026124, range_="close")
+    dom, wind, fps = s["domain"], s["wind"], s["fps"]
+    near = min(v["dist"] for v in s["views"])
+    near_axis = min(v["dist"] * math.cos(math.radians(v["az"])) for v in s["views"])
+    ext = [dom["behind"] + wind * (f - 1) / fps for f in s["render_frames"]]
+    assert max(ext) == pytest.approx(dom["rear_extent"], abs=0.02)
+    assert max(ext) < near - 0.5 and max(ext) <= near_axis - 0.5 + 0.02
+    assert max(ext) <= P3.CLOSE_PLUME_M + 0.02
+    assert min(ext) >= 0.6 * max(ext) - 0.05
+    assert min(ext) > max(p["radius"] for p in s["pipes"]) + 0.06
+    t_last = (s["frames"] - 1) / fps
+    longest = max(dom["rear_extent"] + dom["ahead"], 2 * dom["half_width"] + abs(s["crosswind"]) * t_last,
+                  dom["height"])
+    assert dom["res"] == min(P3.MAX_RES, math.ceil(longest / P3.CELL_M_CLOSE - 1e-6))   # cells of 0.03 m
+    assert dom["half_width"] <= s["vehicle"]["width"] / 2 + P3.CLOSE_SIDE_M + P3.CLOSE_IDLE_SIDE_M + 0.01
+    assert all(1 <= f <= s["frames"] for f in s["render_frames"]) and len(set(s["render_frames"])) == 3
+
+
+def test_close_cells_are_0_03_m_but_in_the_rarest_draws():
+    """The domain's longest side passes MAX_RES cells of 0.03 m (the cell then grows) in under 1 % of draws."""
+    capped = sum(P3.draw_sim_spec(i, 2026124, range_="close")["domain"]["res"] == P3.MAX_RES for i in range(400))
+    assert capped / 400 < 0.01
+
+
+def test_close_wind_exit_speed_and_breeze():
+    specs = [P3.draw_sim_spec(i, 2026124, range_="close") for i in range(200)]
+    winds = np.array([s["wind"] for s in specs])
+    assert winds.min() >= 0.0 and winds.max() <= 2.0
+    assert np.mean(winds < 0.3) == pytest.approx(0.5, abs=0.1)        # idling half the time, else creeping
+    assert all(2.0 <= s["exit_speed"] <= 8.0 for s in specs)           # revving
+    cross = np.array([s["crosswind"] for s in specs])
+    assert abs(cross.std() - 0.4) < 0.08                               # an ambient breeze
+
+
+def test_close_variants_carry_albedo_tint_and_polarity():
+    for i, (kind, vc) in enumerate(P3.SOOT_MIXES["close"]):
+        s = P3.draw_sim_spec(100 + i, 2026124, soot=kind, vehicle_class=vc, range_="close")
+        var = s["render"]["variants"]
+        for v in var:
+            assert {"name", "albedo", "tint", "polarity"} <= set(v)
+        if kind in P3.DIESEL_KINDS:      # every diesel sim also renders the same smoke as light grey
+            assert var == [{"name": "lightgrey", "albedo": 0.72, "tint": [1.03, 1.0, 0.97], "polarity": "light"}]
+            assert s["soot"]["polarity"] == "dark"
+        else:
+            assert var == []
+    assert "variants" not in P3.draw_sim_spec(0, 2026123, soot="diesel_black")["render"]   # mid: none
+
+
+def test_close_draws_are_deterministic_for_seed_and_index():
+    a, b = P3.draw_sim_spec(103, 2026124, range_="close"), P3.draw_sim_spec(103, 2026124, range_="close")
+    assert a == b and P3.spec_sha256(a) == P3.spec_sha256(b)
+    assert P3.draw_sim_spec(104, 2026124, range_="close") != a
+    assert P3.draw_sim_spec(103, 7, range_="close") != a
+    assert P3.draw_sim_spec(103, 2026124) != a and "range" not in P3.draw_sim_spec(103, 2026124)
+    with pytest.raises(ValueError):
+        P3.draw_sim_spec(0, 1, range_="far")
+
+
+def test_close_profile_r6c_remaps_the_diesel_albedo_only():
+    old = P3.draw_sim_spec(100, 2026124, soot="diesel_grey", range_="close", profile="r6b")
+    new = P3.draw_sim_spec(100, 2026124, soot="diesel_grey", range_="close", profile="r6c")
+    lo, hi = P3.R6C_ALBEDO["diesel_grey"]
+    assert lo <= new["soot"]["albedo"] <= hi
+    assert new["views"] == old["views"] and new["domain"] == old["domain"]
+    assert new["render"]["variants"] == old["render"]["variants"]
+
+
+# --------------------------------------------------------------------------- #
+# p20 b' (T2): the Blender side's pure helpers (depth of field, variant material)
+# --------------------------------------------------------------------------- #
+
+def test_view_dof_focuses_on_the_rear_face_centre():
+    from mlcore.training import plume3d_blender as B
+    s = P3.draw_sim_spec(100, 2026124, range_="close")
+    for v in s["views"]:
+        d = B.view_dof(v)
+        want = math.sqrt(v["dist"] ** 2 + (v["height"] - v["dof"]["focus_z"]) ** 2)
+        assert d == {"use_dof": True, "focus_distance": pytest.approx(want), "aperture_fstop": v["dof"]["fstop"]}
+    for v in P3.draw_sim_spec(0, 2026123)["views"]:                    # mid views: no depth of field
+        assert B.view_dof(v) is None
+    assert B.view_dof({"name": "x", "az": 0.0, "dist": 2.0, "height": 0.5, "dof": None}) is None
+
+
+def test_variant_material_keeps_the_volume_grey_and_records_tint_and_polarity():
+    """The volume's colour stays grey (the render's R/G/B are the sky / road / sun components, so a tint in the
+    material would mix them); the variant's tint and polarity are recorded for the composite (relight)."""
+    from mlcore.training import plume3d_blender as B
+    s = P3.draw_sim_spec(100, 2026124, soot="diesel_black", range_="close")
+    m = B.variant_material(s, s["render"]["variants"][0])
+    assert m == {"name": "lightgrey", "albedo": 0.72, "color": (0.72, 0.72, 0.72, 1.0), "tint": [1.03, 1.0, 0.97],
+                 "polarity": "light"}
+    old = B.variant_material(s, {"name": "h1", "albedo": 0.3121})       # an r6c-spike variant: the spec's soot
+    assert old["tint"] == s["soot"]["tint"] and old["polarity"] == "dark" and old["color"] == (0.3121,) * 3 + (1.0,)

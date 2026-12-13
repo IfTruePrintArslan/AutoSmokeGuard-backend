@@ -1,0 +1,157 @@
+{
+ "schema": "asg.r6_sim_spec/1",
+ "sim_id": "s023",
+ "seed": 2026123023,
+ "soot_kind": "diesel_grey",
+ "vehicle_class": "van",
+ "fps": 25,
+ "frames": 41,
+ "render_frames": [
+  25,
+  33,
+  41
+ ],
+ "vehicle": {
+  "class": "van",
+  "width": 1.959,
+  "height": 2.385,
+  "length": 5.5,
+  "clearance": 0.3,
+  "bumper_z": 0.62,
+  "wheel_radius": 0.4
+ },
+ "pipes": [
+  {
+   "x": 0.44,
+   "y": -0.06,
+   "z": 0.36,
+   "radius": 0.125,
+   "dir": [
+    0.014,
+    -1.0,
+    -0.107
+   ]
+  }
+ ],
+ "exit_speed": 4.22,
+ "wind": 6.57,
+ "crosswind": -0.083,
+ "temperature": 2.383,
+ "density": 1.237,
+ "puff": null,
+ "soot": {
+  "kind": "diesel_grey",
+  "albedo": 0.3863,
+  "anisotropy": 0.333,
+  "density_scale": 4.062,
+  "tint": [
+   1.0,
+   1.0,
+   1.0
+  ],
+  "polarity": "dark"
+ },
+ "domain": {
+  "res": 215,
+  "behind": 2.0,
+  "ahead": 1.4,
+  "half_width": 2.18,
+  "height": 3.6
+ },
+ "alpha": 0.268,
+ "beta": 2.144,
+ "vorticity": 0.263,
+ "noise": {
+  "scale": 2,
+  "strength": 1.355,
+  "pos_scale": 1.793,
+  "time_anim": 0.229
+ },
+ "emit_noise_scale": 0.118,
+ "emit_noise_size": 1.463,
+ "dissolve": {
+  "speed": 43,
+  "log": true
+ },
+ "light": {
+  "sun_elev": 66.7,
+  "sun_az": 204.1,
+  "sun_angle": 6.0
+ },
+ "views": [
+  {
+   "name": "r_near",
+   "az": 4.92,
+   "dist": 5.99,
+   "height": 1.213,
+   "span": 7.18,
+   "aim_back": 1.5,
+   "aim_z": 0.35
+  },
+  {
+   "name": "r_far",
+   "az": 4.92,
+   "dist": 11.33,
+   "height": 1.213,
+   "span": 8.18,
+   "aim_back": 2.83,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qL_near",
+   "az": 28.49,
+   "dist": 6.28,
+   "height": 1.213,
+   "span": 7.18,
+   "aim_back": 1.57,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qL_far",
+   "az": 28.49,
+   "dist": 13.73,
+   "height": 1.213,
+   "span": 8.18,
+   "aim_back": 3.43,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qR_near",
+   "az": -32.75,
+   "dist": 6.26,
+   "height": 1.213,
+   "span": 7.18,
+   "aim_back": 1.56,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qR_far",
+   "az": -32.75,
+   "dist": 10.23,
+   "height": 1.213,
+   "span": 8.18,
+   "aim_back": 2.56,
+   "aim_z": 0.35
+  }
+ ],
+ "render": {
+  "w": 720,
+  "h": 640,
+  "samples": 96,
+  "device": "METAL",
+  "volume_step_rate": 1.0,
+  "volume_biased": false,
+  "layers": [
+   "full",
+   "near"
+  ],
+  "density_probe": {
+   "target": 0.42,
+   "sat_max": 0.1,
+   "res_pct": 25,
+   "samples": 16,
+   "iterations": 3
+  }
+ },
+ "profile": "r6c"
+}

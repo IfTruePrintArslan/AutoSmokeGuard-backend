@@ -62,8 +62,26 @@ SOOT_KINDS: dict[str, dict[str, Any]] = {
                     "tint": (1.0, 1.0, 1.0), "polarity": "dark"},
     "twostroke_bluewhite": {"albedo": (0.82, 0.94), "anisotropy": (0.40, 0.65), "density_scale": (1.8, 4.0),
                             "tint": (1.08, 1.0, 0.95), "polarity": "light"},
+    # p20 b': light grey oil smoke, the faint light plumes the fine-tunes lost (a faint blue cast)
+    "lightgrey": {"albedo": (0.62, 0.82), "anisotropy": (0.30, 0.55), "density_scale": (1.2, 3.0),
+                  "tint": (1.03, 1.0, 0.97), "polarity": "light"},
 }
 SOOT_MIX = (("diesel_black", 0.40), ("diesel_grey", 0.30), ("twostroke_bluewhite", 0.30))
+#: Named spec mixes: cycles of ``(soot kind, vehicle class)`` over the sim index (``plume3d_kit.cmd_specs``; index
+#: ``i`` takes entry ``i % 8``).  ``r6c``: the cycle r6c's specs were drawn with (the kit's PILOT_MIX); ``light``
+#: (p20 b', the r6l batch): two-stroke and lightgrey alternating; ``close`` (p20 b', the r6x batch): black, lightgrey,
+#: grey, two-stroke, twice.  Car : van is 5 : 3 in each.  (SOOT_MIX, the weights above, is the draw of a spec
+#: without a soot override.)
+SOOT_MIXES: dict[str, tuple[tuple[str, str], ...]] = {
+    "r6c": (("diesel_black", "car"), ("twostroke_bluewhite", "car"), ("diesel_grey", "van"),
+            ("diesel_black", "van"), ("diesel_grey", "car"), ("twostroke_bluewhite", "car"),
+            ("diesel_black", "car"), ("diesel_grey", "van")),
+    "light": (("twostroke_bluewhite", "car"), ("lightgrey", "car"), ("twostroke_bluewhite", "van"),
+              ("lightgrey", "car"), ("twostroke_bluewhite", "car"), ("lightgrey", "van"),
+              ("twostroke_bluewhite", "car"), ("lightgrey", "van")),
+    "close": (("diesel_black", "car"), ("lightgrey", "car"), ("diesel_grey", "van"), ("twostroke_bluewhite", "car"),
+              ("diesel_black", "van"), ("lightgrey", "car"), ("diesel_grey", "car"), ("twostroke_bluewhite", "van")),
+}
 #: Vehicle classes the sims are built around (m): body width / height / length, ground clearance, the bumper's
 #: lower edge, the tailpipe's height range.  ``car`` serves cars, SUVs and rickshaws; ``van`` vans, trucks, buses.
 VEHICLE_CLASSES: dict[str, dict[str, Any]] = {
@@ -84,6 +102,51 @@ PLUME_LENGTH_M = 7.0
 #: The sim's cell (m) and the most cells along the domain's longest side (Mantaflow's ``resolution_max``).
 CELL_M = 0.065
 MAX_RES = 256
+
+#: Spec ranges: ``mid`` (r6c: rear / three-quarter views at 5.5-14 m) and ``close`` (p20 b': 1.8-3.5 m, the stock
+#: close-up rears the fine-tunes false-alarmed on).
+RANGES = ("mid", "close")
+#: close: the camera's distance from the rear face's centre (m) and its height; three views, rear (az within
+#: CLOSE_AZ_R deg) and both rear three-quarters (az within CLOSE_AZ_Q, either side), each aimed CLOSE_AIM_BACK m
+#: behind the rear face at the tailpipe's height + CLOSE_AIM_DZ, its field spanning the vehicle's width over a fill
+#: of CLOSE_FILL (the vehicle fills 45-85 % of the render's width); Cycles' depth of field focused on the rear face's
+#: centre at an f-stop in CLOSE_FSTOP (the smoke near the camera blurs as in a stock close-up).
+CLOSE_DIST = (1.8, 3.5)
+CLOSE_CAM_H = (0.35, 1.0)
+CLOSE_AZ_R = (-6.0, 6.0)
+CLOSE_AZ_Q = (18.0, 35.0)
+CLOSE_AIM_BACK = 0.4
+CLOSE_AIM_DZ = (0.05, 0.25)
+CLOSE_FILL = (0.45, 0.85)
+CLOSE_FSTOP = (2.8, 8.0)
+#: close: the vehicle idles (speed in CLOSE_IDLE m/s) with probability CLOSE_P_IDLE, else creeps (CLOSE_CREEP); an
+#: ambient breeze (crosswind sd CLOSE_CROSS_SD m/s); a revving exit speed (CLOSE_EXIT m/s).
+CLOSE_IDLE = (0.0, 0.3)
+CLOSE_CREEP = (0.3, 2.0)
+CLOSE_P_IDLE = 0.5
+CLOSE_CROSS_SD = 0.4
+CLOSE_EXIT = (2.0, 8.0)
+#: close: the plume length (m) the timesteps are sized for, the sim's cell (m; noise upres 2 -> 0.015 m), the render
+#: size, and the clearance (m) the smoke keeps from the nearest camera: the domain (fixed on the ground; the vehicle
+#: drives through it) reaches at most CLOSE_PLUME_M, and at most the nearest camera's distance behind the rear face
+#: less CLOSE_LENS_CLEAR, behind the rear face at the last render frame -- so the smoke never reaches the lens.
+CLOSE_PLUME_M = 2.5
+CELL_M_CLOSE = 0.03
+CLOSE_RENDER = (960, 720)
+CLOSE_LENS_CLEAR = 0.5
+#: close: the render frames spread over the developed part as mid's (CLOSE_RENDER_Q of the sim's length), but none
+#: before the domain's rear wall stands at CLOSE_WALL_SHARE of its last-frame distance behind the rear face (a
+#: creeping vehicle leaves the wall behind: earlier, the plume would be cut just behind the bumper).
+CLOSE_RENDER_Q = (0.62, 0.81, 1.0)
+CLOSE_WALL_SHARE = (0.6, 0.8, 1.0)
+#: close: the domain's margin (m) beside the body (more when idling: the smoke pools) -- a 2.5 m plume spreads less
+#: than mid's 7 m one (mid: 1.2 + 0.4).  Its height is mid's (room for the plume to lift above the view).
+CLOSE_SIDE_M = 0.7
+CLOSE_IDLE_SIDE_M = 0.3
+#: close: every diesel sim also renders its smoke as light grey (the same sim, another material: dark sims give light
+#: renders cheaply).
+CLOSE_LIGHT_VARIANT = {"name": "lightgrey", "albedo": 0.72, "tint": list(SOOT_KINDS["lightgrey"]["tint"]),
+                       "polarity": "light"}
 
 
 def _u(rng: np.random.Generator, lo_hi: Sequence[float]) -> float:
@@ -168,26 +231,86 @@ def apply_profile(spec: Mapping[str, Any], profile: str, index: int, seed: int) 
 
 
 def draw_sim_spec(index: int, seed: int, *, soot: str | None = None, vehicle_class: str | None = None,
-                  wind: float | None = None, profile: str = "r6c") -> dict[str, Any]:
-    """The seeded spec of sim *index* (a function of ``(seed, index)``, the overrides and the *profile* only; the
-    r6b profile reproduces rounds 6 and 6b)."""
-    return apply_profile(_draw_sim_spec_r6b(index, seed, soot=soot, vehicle_class=vehicle_class, wind=wind),
-                         profile, index, seed)
+                  wind: float | None = None, profile: str = "r6c", range_: str = "mid") -> dict[str, Any]:
+    """The seeded spec of sim *index* (a function of ``(seed, index)``, the overrides, the *profile* and the
+    *range_* only; the r6b profile reproduces rounds 6 and 6b).  ``range_="mid"``: r6c's specs, unchanged;
+    ``"close"``: p20 b''s close-range specs (:data:`RANGES`; views, wind, exit speed, domain, cell, render size and
+    variants as the CLOSE_* constants say)."""
+    return apply_profile(_draw_sim_spec_r6b(index, seed, soot=soot, vehicle_class=vehicle_class, wind=wind,
+                                            range_=range_), profile, index, seed)
+
+
+def _close_views(rng: np.random.Generator, W: float, pipe_z: float, H: float) -> list[dict[str, Any]]:
+    """The close range's three views (rear, rear three-quarter left and right), each with its own distance, height,
+    aim, field and depth of field (CLOSE_* constants); the focus is the rear face's centre (height *H* / 2)."""
+    views = []
+    for name, sign, az_range in (("r", 1.0, CLOSE_AZ_R), ("qL", 1.0, CLOSE_AZ_Q), ("qR", -1.0, CLOSE_AZ_Q)):
+        az = sign * _u(rng, az_range)
+        dist = _u(rng, CLOSE_DIST)
+        cam_h = _u(rng, CLOSE_CAM_H)
+        aim_z = pipe_z + _u(rng, CLOSE_AIM_DZ)
+        fill = _u(rng, CLOSE_FILL)
+        fstop = _u(rng, CLOSE_FSTOP)
+        views.append({"name": f"{name}_close", "az": round(az, 2), "dist": round(dist, 2), "height": round(cam_h, 3),
+                      "span": round(W / fill, 3), "aim_back": CLOSE_AIM_BACK, "aim_z": round(aim_z, 3),
+                      "dof": {"fstop": round(fstop, 2), "focus_z": round(H / 2.0, 3)}})
+    return views
+
+
+def _close_domain(views: Sequence[Mapping[str, Any]], wind: float, cross: float, frames: int, vc: str,
+                  W: float) -> tuple[dict[str, Any], list[int]]:
+    """The close range's domain and render frames.
+
+    The domain is fixed on the ground and the vehicle drives through it at *wind* m/s, so its extent behind the rear
+    face grows as ``behind + wind t``.  At the last frame that is ``rear_extent`` = the smaller of CLOSE_PLUME_M and
+    the nearest camera's distance behind the rear face (along the vehicle's axis, ``dist cos az``) less
+    CLOSE_LENS_CLEAR; ``behind`` follows (negative for a creeping vehicle: the domain then starts ahead of its start
+    and the plume is younger).  The render frames are mid's spread (CLOSE_RENDER_Q), each moved no earlier than where
+    the rear wall stands at CLOSE_WALL_SHARE of ``rear_extent``.  Cells of CELL_M_CLOSE m (unless the longest side
+    would pass MAX_RES cells)."""
+    t_last = (frames - 1) / float(FPS)
+    d_axis = min(float(v["dist"]) * math.cos(math.radians(float(v["az"]))) for v in views)
+    rear = min(CLOSE_PLUME_M, d_axis - CLOSE_LENS_CLEAR)
+    behind = math.floor((rear - wind * t_last) * 1000.0 - 1.0) / 1000.0   # inside the cap, at mm steps
+    rear_ext = round(behind + wind * t_last, 3)
+    fr = []
+    for q, share in zip(CLOSE_RENDER_Q, CLOSE_WALL_SHARE):
+        t = q * t_last
+        if wind > 1e-6:
+            t = max(t, t_last - (1.0 - share) * rear_ext / wind)
+        fr.append(int(min(frames, 1 + math.ceil(t * FPS - 1e-9))))
+    for j in range(len(fr) - 2, -1, -1):  # three distinct frames
+        fr[j] = min(fr[j], fr[j + 1] - 1)
+    height = round((2.8 if vc == "car" else 3.6) + (0.5 if wind < 1.0 else 0.0), 2)
+    hw = round(W / 2 + CLOSE_SIDE_M + (CLOSE_IDLE_SIDE_M if wind < 1.0 else 0.0), 2)
+    ahead = 1.4
+    # the domain Blender builds from these (rounded) values: its longest side in cells of CELL_M_CLOSE
+    longest = max(rear_ext + ahead, 2.0 * hw + abs(cross) * t_last, height)
+    dom = {"res": int(min(MAX_RES, math.ceil(longest / CELL_M_CLOSE - 1e-6))), "behind": behind, "ahead": ahead,
+           "half_width": hw, "height": height, "rear_extent": rear_ext, "cell_m": CELL_M_CLOSE}
+    return dom, fr
 
 
 def _draw_sim_spec_r6b(index: int, seed: int, *, soot: str | None = None, vehicle_class: str | None = None,
-                       wind: float | None = None) -> dict[str, Any]:
+                       wind: float | None = None, range_: str = "mid") -> dict[str, Any]:
+    if range_ not in RANGES:
+        raise ValueError(f"range {range_!r}: not one of {RANGES}")
+    close = range_ == "close"
     rng = np.random.default_rng([int(seed), 0x3D, int(index)])
     kind = soot or _pick(rng, SOOT_MIX)
     vc = vehicle_class or ("car" if rng.random() < 0.6 else "van")
     k, c = SOOT_KINDS[kind], VEHICLE_CLASSES[vc]
     W, H = _u(rng, c["width"]), _u(rng, c["height"])
     # vehicle speed = the relative wind: crawling / urban / faster traffic (a standing vehicle's plume pools round
-    # its rear -- inside its box, where no real plume of p6diag lies -- so the pilot leaves idling out)
+    # its rear -- inside its box, where no real plume of p6diag lies -- so the pilot leaves idling out); close range:
+    # idling or creeping (a parked or barely moving car filmed from close by)
     if wind is None:
-        wind = _u(rng, WIND_SLOW) if rng.random() < P_SLOW else _u(rng, WIND_FAST)
+        if close:
+            wind = _u(rng, CLOSE_IDLE) if rng.random() < CLOSE_P_IDLE else _u(rng, CLOSE_CREEP)
+        else:
+            wind = _u(rng, WIND_SLOW) if rng.random() < P_SLOW else _u(rng, WIND_FAST)
     wind = float(wind)
-    cross = float(rng.normal(0.0, 0.5))
+    cross = float(rng.normal(0.0, CLOSE_CROSS_SD if close else 0.5))
     # the tailpipe(s): one at a side (most), dual (some), central (few); under the bumper, just behind the rear face
     r = rng.random()
     side = 1.0 if rng.random() < 0.5 else -1.0
@@ -209,34 +332,42 @@ def _draw_sim_spec_r6b(index: int, seed: int, *, soot: str | None = None, vehicl
                 "peaks": [round(_u(rng, (0.7, 1.35)), 3) for _ in range(n_peaks)],
                 "phase": round(float(rng.random()), 3)}
     # timesteps: long enough for the plume to reach PLUME_LENGTH_M at this speed (idling: a rising, spreading
-    # cloud), three render times spread over the developed part
-    t_dev = PLUME_LENGTH_M / max(wind, 1.0) if wind > 0.3 else 2.6
+    # cloud), three render times spread over the developed part (close range: CLOSE_PLUME_M, the jet carrying it)
+    if close:
+        t_dev = CLOSE_PLUME_M / max(wind, 1.0)
+    else:
+        t_dev = PLUME_LENGTH_M / max(wind, 1.0) if wind > 0.3 else 2.6
     t_end = float(np.clip(t_dev + _u(rng, (0.4, 1.0)), 1.6, 4.4))
     frames = int(round(t_end * FPS)) + 1
     rf = sorted({int(round(frames * q)) for q in (0.62, 0.81, 1.0)})
     # dissolve: the plume dilutes as it ages; at speed the age maps to distance behind the vehicle
     dissolve = int(round(_u(rng, (22, 60)) if wind > 3.0 else _u(rng, (35, 80))))
-    height = (2.8 if vc == "car" else 3.6) + (0.5 if wind < 1.0 else 0.0)  # room for the plume to lift
-    behind = 2.0 if wind > 0.3 else 4.5
-    hw = W / 2 + 1.2 + (0.4 if wind < 1.0 else 0.0)
-    t_last = (frames - 1) / float(FPS)
-    longest = max(behind + 1.4 + wind * t_last, 2.0 * hw + abs(cross) * t_last, height)
-    dom = {"res": int(min(MAX_RES, math.ceil(longest / CELL_M))), "behind": behind, "ahead": 1.4,
-           "half_width": round(hw, 2), "height": round(height, 2)}
-    cam_h = _u(rng, (1.15, 1.55))
-    views = []
-    for name, az in (("r", _u(rng, (-5.0, 5.0))), ("qL", _u(rng, (22.0, 38.0))), ("qR", -_u(rng, (22.0, 38.0)))):
-        for dname, dist in (("near", _u(rng, (5.5, 7.5))), ("far", _u(rng, (10.0, 14.0)))):
-            span = 2.9 * W + (1.5 if dname == "near" else 2.5)
-            views.append({"name": f"{name}_{dname}", "az": round(az, 2), "dist": round(dist, 2),
-                          "height": round(cam_h, 3), "span": round(span, 2), "aim_back": round(0.25 * dist, 2),
-                          "aim_z": 0.35})
-    return {
+    if close:  # the domain and the render frames follow the views (the smoke must not reach the nearest camera)
+        views = _close_views(rng, W, zp, H)
+        dom, rf = _close_domain(views, round(wind, 3), round(cross, 3), frames, vc, W)
+    else:
+        height = (2.8 if vc == "car" else 3.6) + (0.5 if wind < 1.0 else 0.0)  # room for the plume to lift
+        behind = 2.0 if wind > 0.3 else 4.5
+        hw = W / 2 + 1.2 + (0.4 if wind < 1.0 else 0.0)
+        t_last = (frames - 1) / float(FPS)
+        longest = max(behind + 1.4 + wind * t_last, 2.0 * hw + abs(cross) * t_last, height)
+        dom = {"res": int(min(MAX_RES, math.ceil(longest / CELL_M))), "behind": behind, "ahead": 1.4,
+               "half_width": round(hw, 2), "height": round(height, 2)}
+        cam_h = _u(rng, (1.15, 1.55))
+        views = []
+        for name, az in (("r", _u(rng, (-5.0, 5.0))), ("qL", _u(rng, (22.0, 38.0))),
+                         ("qR", -_u(rng, (22.0, 38.0)))):
+            for dname, dist in (("near", _u(rng, (5.5, 7.5))), ("far", _u(rng, (10.0, 14.0)))):
+                span = 2.9 * W + (1.5 if dname == "near" else 2.5)
+                views.append({"name": f"{name}_{dname}", "az": round(az, 2), "dist": round(dist, 2),
+                              "height": round(cam_h, 3), "span": round(span, 2), "aim_back": round(0.25 * dist, 2),
+                              "aim_z": 0.35})
+    spec = {
         "schema": SPEC_SCHEMA, "sim_id": f"s{int(index):03d}", "seed": int(seed) * 1000 + int(index),
         "soot_kind": kind, "vehicle_class": vc, "fps": FPS, "frames": frames, "render_frames": rf,
         "vehicle": {"class": vc, "width": round(W, 3), "height": round(H, 3), "length": c["length"],
                     "clearance": c["clearance"], "bumper_z": c["bumper_z"], "wheel_radius": c["wheel_radius"]},
-        "pipes": pipes, "exit_speed": round(_u(rng, (1.5, 7.0)), 3), "wind": round(wind, 3),
+        "pipes": pipes, "exit_speed": round(_u(rng, CLOSE_EXIT if close else (1.5, 7.0)), 3), "wind": round(wind, 3),
         "crosswind": round(cross, 3), "temperature": round(_u(rng, (2.0, 3.5)), 3),
         "density": round(_u(rng, (0.7, 1.4)), 3), "puff": puff,
         "soot": {"kind": kind, "albedo": round(_u(rng, k["albedo"]), 4),
@@ -268,6 +399,11 @@ def _draw_sim_spec_r6b(index: int, seed: int, *, soot: str | None = None, vehicl
                    "density_probe": {"target": 0.42, "sat_max": 0.10, "res_pct": 25, "samples": 16,
                                      "iterations": 3}},
     }
+    if close:  # 960 x 720 (the render-to-frame upscale stays <= 1.5 on 854 x 480 close-ups); the variants
+        spec["range"] = "close"
+        spec["render"]["w"], spec["render"]["h"] = CLOSE_RENDER
+        spec["render"]["variants"] = [json.loads(json.dumps(CLOSE_LIGHT_VARIANT))] if kind in DIESEL_KINDS else []
+    return spec
 
 
 def spec_sha256(spec: Mapping[str, Any]) -> str:

@@ -12,6 +12,20 @@ NOT training data -- a grading kit.  Steps (each writes under ``--out``, the r6 
     python -m mlcore.training.plume3d_kit reals    --out R6 --rows R6/reals/candidates_final.json --seed 2026121
     python -m mlcore.training.plume3d_kit kit      --out R6 --seed 2026121
 
+p20 b' (close-range and light-polarity plumes; every default above is unchanged)::
+
+    python -m mlcore.training.plume3d_kit specs --out R6X --n 16 --start 100 --seed 2026124 --range close
+                                                --soot-mix close            (s100-s115; light: --start 60 --n 12
+                                                                             --soot-mix light, mid range)
+    python -m mlcore.training.plume3d_kit vehicles_stock --out R6X --backgrounds BACKGROUNDS.json --sam CHECKPOINT
+    python -m mlcore.training.plume3d_kit fakes --out R6X --n 200 --seed 2026124 --range close --per-vehicle 2
+                                                --polarity-pair --id-offset 300 --fakes-json fakes_close.json
+    python -m mlcore.training.plume3d_kit fakes --out R6 ... --id-offset 200 --fakes-json fakes_light.json
+                                                --exclude-from ... --min-dl-light 6 [--light-opacity]
+    python -m mlcore.training.plume3d_kit reals_close --out R6X --rows ROWS.json --dev-rows DEV_ROWS.json
+    python -m mlcore.training.plume3d_kit kit --out R6X --fakes-json fakes_close.json --rubric close
+                                              --decoys reals_close
+
 Layout of ``R6``: ``specs/<sim>.json``, ``sims/<sim>/`` (renders + ``<sim>_renders.json``), ``vehicles.json``,
 ``masks/<vid>.png``, ``fakes/`` (full frames, tiles, ``fakes.json``), ``reals/`` (``reals.json``), ``pilot_kit/``
 (the blind kit), ``_key/pilot_key.json`` (outside the kit), ``owner_preview.jpg``.
@@ -73,18 +87,30 @@ def _write_json(path: Path, doc: Any) -> None:
 # --------------------------------------------------------------------------- #
 
 #: The pilot's sims: a fixed mix (soot kind, vehicle class) cycled over the indices so every kind and class is
-#: covered; everything else is drawn by :func:`plume3d.draw_sim_spec`.
-PILOT_MIX = (("diesel_black", "car"), ("twostroke_bluewhite", "car"), ("diesel_grey", "van"),
-             ("diesel_black", "van"), ("diesel_grey", "car"), ("twostroke_bluewhite", "car"),
-             ("diesel_black", "car"), ("diesel_grey", "van"))
+#: covered; everything else is drawn by :func:`plume3d.draw_sim_spec`.  (``plume3d.SOOT_MIXES["r6c"]``; the other
+#: named mixes are p20's ``light`` and ``close``.)
+PILOT_MIX = P3.SOOT_MIXES["r6c"]
 
 
-def cmd_specs(out: Path, n: int, seed: int, start: int = 0, profile: str = "r6c") -> list[Path]:
-    paths = []
+def cmd_specs(out: Path, n: int, seed: int, start: int = 0, profile: str = "r6c", *, range_: str = "mid",
+              soot_mix: str = "r6c") -> list[Path]:
+    """Specs ``s<start>`` .. ``s<start + n - 1>``: sim *i* takes entry ``i % 8`` of the named *soot_mix*
+    (:data:`plume3d.SOOT_MIXES`) and the *range_*.  A spec file already there with other content is never
+    overwritten (:class:`FileExistsError`, nothing written); the same content is written again."""
+    if soot_mix not in P3.SOOT_MIXES:
+        raise ValueError(f"soot mix {soot_mix!r}: not one of {sorted(P3.SOOT_MIXES)}")
+    mix = P3.SOOT_MIXES[soot_mix]
+    specs = []
     for i in range(start, start + n):
-        soot, vc = PILOT_MIX[i % len(PILOT_MIX)]
-        spec = P3.draw_sim_spec(i, seed, soot=soot, vehicle_class=vc, profile=profile)
-        p = out / "specs" / f"{spec['sim_id']}.json"
+        soot, vc = mix[i % len(mix)]
+        spec = P3.draw_sim_spec(i, seed, soot=soot, vehicle_class=vc, profile=profile, range_=range_)
+        specs.append((out / "specs" / f"{spec['sim_id']}.json", spec))
+    clash = [p for p, s in specs if p.is_file() and json.loads(p.read_text()) != s]
+    if clash:
+        raise FileExistsError(f"{len(clash)} spec file(s) of other content already exist, nothing written: "
+                              + ", ".join(str(p) for p in clash[:6]))
+    paths = []
+    for p, spec in specs:
         _write_json(p, spec)
         paths.append(p)
     return paths
@@ -189,9 +215,27 @@ def load_renders(out: Path, only: Iterable[str] | None = None) -> list[dict[str,
             if not r.get("near_file"):
                 logger.warning("%s: no near layer (an old single-layer render); skipped", r["file"])
                 continue
-            recs.append({**r, "path": str(f.parent / r["file"]), "near_path": str(f.parent / r["near_file"]),
-                         "spec": doc["spec"]})
+            rec = {**r, "path": str(f.parent / r["file"]), "near_path": str(f.parent / r["near_file"]),
+                   "spec": doc["spec"]}
+            recs.append(rec)
+            recs.extend(variant_records(rec, f.parent))
     return recs
+
+
+def variant_records(rec: Mapping[str, Any], folder: Path) -> list[dict[str, Any]]:
+    """A render record's variants (the same smoke rendered with another material) as render records of their own:
+    the variant's two files, ``variant`` its name, and its spec's soot with the variant's albedo, tint and polarity
+    (an old variant without them keeps the soot's) -- so the rules and ``spec_soot`` use the variant's polarity and
+    the relight its tint."""
+    out = []
+    for name, var in (rec.get("variants") or {}).items():
+        spec = json.loads(json.dumps(rec["spec"]))
+        soot = spec["soot"]
+        soot.update({"albedo": var["albedo"], "tint": list(var.get("tint", soot["tint"])),
+                     "polarity": var.get("polarity", soot.get("polarity", "dark")), "variant": name})
+        out.append({**rec, "file": var["file"], "near_file": var["near_file"], "path": str(folder / var["file"]),
+                    "near_path": str(folder / var["near_file"]), "variant": name, "variants": {}, "spec": spec})
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -403,6 +447,124 @@ def cmd_masks(out: Path, sam_checkpoint: Path) -> dict[str, str]:
 
 
 # --------------------------------------------------------------------------- #
+# p20 b': close-up vehicles from QA'd stock frames
+# --------------------------------------------------------------------------- #
+
+#: A close-up source vehicle (p20 b', the r6x batch): its box covers at least CLOSE_MIN_BOX_SHARE of the frame, its
+#: bottom edge is at least CLOSE_BOTTOM_MARGIN of the frame's height above the frame's bottom (the exhaust area is
+#: in view); its left, right and top edges may touch the frame.  For close range MAX_BOX_W_SHARE is
+#: CLOSE_MAX_BOX_W_SHARE and ROOM_BELOW is CLOSE_ROOM_BELOW (a near plume may leave through the frame's bottom, as
+#: real ones do).  The frame's mean luma is at least CLOSE_MIN_LUMA, not MIN_FRAME_LUMA: dusk, garage and indoor
+#: close-ups are where several NC_ false alarms live.  The mask-quality gate is unchanged (at the fakes step).
+CLOSE_MIN_BOX_SHARE = 0.30
+CLOSE_MIN_LUMA = 40
+CLOSE_BOTTOM_MARGIN = 0.01
+CLOSE_MAX_BOX_W_SHARE = 1.0
+CLOSE_ROOM_BELOW = 0.0
+
+
+def box_share(box: Sequence[float], shape: Sequence[int]) -> float:
+    """A vehicle box's (``x, y, w, h``) area over the frame's (*shape* ``h, w``)."""
+    return float(box[2]) * float(box[3]) / max(float(shape[0]) * float(shape[1]), 1.0)
+
+
+def is_close(v: Mapping[str, Any]) -> bool:
+    """Whether a source vehicle is a close-up (its box covers at least CLOSE_MIN_BOX_SHARE of its frame)."""
+    return box_share(v["box"], v["shape"]) >= CLOSE_MIN_BOX_SHARE - 1e-12
+
+
+def stock_reject(box: Sequence[float], shape: Sequence[int], luma: float) -> str | None:
+    """Why a stock frame's vehicle *box* (``x, y, w, h``) is no close-up source (``None``: it is one); *shape* is
+    the frame's ``(h, w)``, *luma* its mean grey level."""
+    bx, by, bw, bh = (float(v) for v in box)
+    fh, fw = float(shape[0]), float(shape[1])
+    if bw > CLOSE_MAX_BOX_W_SHARE * fw + 1e-6:
+        return f"box_wider_than_frame(w={bw:.0f})"
+    share = box_share(box, shape)
+    if share < CLOSE_MIN_BOX_SHARE - 1e-12:
+        return f"small_box(share={share:.3f})"
+    below = fh - (by + bh)
+    if below < CLOSE_BOTTOM_MARGIN * fh - 1e-9 or below < CLOSE_ROOM_BELOW * bh - 1e-9:
+        return f"bottom_margin(below={below:.1f})"
+    if float(luma) < CLOSE_MIN_LUMA:
+        return f"dark_frame(luma={float(luma):.1f})"
+    return None
+
+
+def cmd_vehicles_stock(out: Path, backgrounds_json: Path, sam: Path | None = None, *, detect_fn: Any = None,
+                       device: str | None = None) -> list[dict[str, Any]]:
+    """``vehicles.json`` from QA'd stock close-up frames (p20 b', BPRIME_DESIGN 4.4): one row a frame, its host the
+    largest road-vehicle box of the product's VehicleDetector (on the ``enhance()``d frame, as the composite cache's
+    rows), accepted by :func:`stock_reject`; the view is the graders' (the composite cache and its view probe are
+    gone), the ego line none.  Every vehicle detection is kept on the row (``detections``: the twin proposals'
+    assignment).  Then the masks (:func:`cmd_masks`, SAM ViT-B) when a *sam* checkpoint is given.
+
+    *backgrounds_json*: ``{"frames": [...]}`` (or a list), a frame ``{"key", "path" (absolute or relative to the
+    file), "clip", "uploader", "sha256", "view" (the graders' agreed view), "kept" (the QA consensus: both graders
+    clean and exhaust area visible, one view)}``; ``view`` and ``kept`` may sit in a ``qa`` dict instead.  The clip
+    is the row's group (the spread over source videos)."""
+    if detect_fn is None:
+        from .composite_dataset import _product_detect_fn  # noqa: PLC0415
+
+        detect_fn = _product_detect_fn(device)
+    backgrounds_json = Path(backgrounds_json)
+    doc = json.loads(backgrounds_json.read_text())
+    frames = doc["frames"] if isinstance(doc, dict) else doc
+    rows, rejects = [], []
+    for fr in frames:
+        qa = fr.get("qa") or {}
+        key = str(fr["key"])
+        kept = fr.get("kept", qa.get("kept"))
+        view = fr.get("view", qa.get("view"))
+        if kept is not True:
+            rejects.append({"key": key, "reject": "not_kept"})
+            continue
+        if view not in REAR_LABELS:
+            rejects.append({"key": key, "reject": f"view:{view}"})
+            continue
+        path = Path(str(fr["path"]))
+        if not path.is_absolute():
+            path = backgrounds_json.parent / path
+        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if img is None:
+            rejects.append({"key": key, "reject": "unreadable"})
+            continue
+        fh, fw = img.shape[:2]
+        luma = float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean())
+        dets = [d for d in detect_fn(img) if str(d.get("vehicle_type")) in VEHICLE_TYPES]
+        boxes = [[float(d["bbox"][k]) for k in ("x", "y", "w", "h")] for d in dets]
+        if not dets:
+            rejects.append({"key": key, "reject": "no_vehicle"})
+            continue
+        host = max(range(len(dets)), key=lambda i: (boxes[i][2] * boxes[i][3], -i))
+        why = stock_reject(boxes[host], (fh, fw), luma)
+        if why:
+            rejects.append({"key": key, "reject": why, "box": boxes[host]})
+            continue
+        rows.append({"vid": f"{key}#{host}", "key": key, "detection": host, "path": str(path),
+                     "group": str(fr.get("clip") or key), "dataset": "stock", "sha256": fr.get("sha256"),
+                     "shape": [int(fh), int(fw)], "box": boxes[host], "view": view,
+                     "vehicle_type": str(dets[host]["vehicle_type"]), "ego_line": None, "range": "close",
+                     "clip": fr.get("clip"), "uploader": fr.get("uploader"), "luma": round(luma, 1),
+                     "box_share": round(box_share(boxes[host], (fh, fw)), 4),
+                     "detections": [{"box": b, "vehicle_type": str(d["vehicle_type"]),
+                                     "confidence": round(float(d.get("confidence", 0.0)), 4)}
+                                    for b, d in zip(boxes, dets)]})
+    _write_json(out / "vehicles.json", {"source": "stock", "backgrounds": backgrounds_json.name,
+                                        "n_frames": len(frames), "n_candidates": len(rows),
+                                        "detector": "product VehicleDetector on enhance(frame)",
+                                        "acceptance": {"min_box_share": CLOSE_MIN_BOX_SHARE,
+                                                       "bottom_margin": CLOSE_BOTTOM_MARGIN,
+                                                       "min_luma": CLOSE_MIN_LUMA,
+                                                       "max_box_w_share": CLOSE_MAX_BOX_W_SHARE,
+                                                       "room_below": CLOSE_ROOM_BELOW},
+                                        "vehicles": rows, "rejects": rejects})
+    if sam is not None:
+        cmd_masks(out, Path(sam))
+    return rows
+
+
+# --------------------------------------------------------------------------- #
 # fakes
 # --------------------------------------------------------------------------- #
 
@@ -414,6 +576,9 @@ EXPOSURE_S = (1.0 / 1000.0, 1.0 / 120.0)
 #: Most fakes from one sim (r6c: 6, so 120 fakes need about 20-24 sims); within a sim the fakes are spread over its
 #: renders, views and render frames (:func:`_spread_key`).
 SIM_CAP = 6
+#: p20 b': with polarity pairs the cap's default is SIM_CAP_PAIR, counted per (sim, variant) -- a diesel sim's
+#: lightgrey renders are capped apart from its own (:func:`_sim_key`).
+SIM_CAP_PAIR = 8
 #: A fake's plume must be at least this visible: this many visible px (frame) and a mean |dL*| of at least MIN_DL.
 MIN_VISIBLE_PX = 120
 MIN_DL = 3.0
@@ -421,6 +586,10 @@ MIN_DL = 3.0
 STATS_SLACK = 0.10
 #: The visible plume's mean opacity, drawn per fake: the real plumes' alpha_mean (p6diag, item-weighted p25-p75).
 OPACITY_TARGET = (0.35, 0.49)
+#: p20 b' (the r6l batch, ``--light-opacity``): a light plume's target is drawn from here instead -- faint light
+#: plumes, the ones the fine-tunes lost.  Set by eye from p18's DEV crops of the lost light items (development use of
+#: DEV, disclosed in BPRIME_DESIGN 4.2).
+OPACITY_TARGET_LIGHT = (0.20, 0.40)
 #: A placement is rejected when this share of its in-frame alpha (above the ego line) lies in the render's fading
 #: border: the plume would visibly end at the render's edge.
 MAX_BORDER_MASS = 0.04
@@ -436,23 +605,42 @@ INSIDE_MAX = 0.12
 KIT_STAT_KEYS = ("width_over_box", "area_over_box", "bottom_rel")
 
 
-def kit_ranges(real_stats: Path) -> dict[str, tuple[float, float]]:
+#: p20 b': the close range's acceptance ranges are physical, not fitted (the r6c ranges came from DEV's smoky items
+#: and describe mid-distance plumes; fitting close ones to DEV close-ups would bake one more DEV look into the
+#: generator): the plume's width and area outside the box against the box's; its bottom is free (a near plume may
+#: leave through the frame's bottom).
+CLOSE_RANGES: dict[str, tuple[float, float]] = {"width_over_box": (0.05, 1.5), "area_over_box": (0.01, 1.2)}
+
+
+def kit_ranges(real_stats: Path | None, range_: str = "mid") -> dict[str, tuple[float, float]]:
     """The real stats' p10-p90 ranges the fakes must fall in (:func:`plume3d.real_ranges` over
-    :data:`KIT_STAT_KEYS`)."""
+    :data:`KIT_STAT_KEYS`); for the close range :data:`CLOSE_RANGES` (no real stats read)."""
+    if range_ == "close":
+        return dict(CLOSE_RANGES)
+    if range_ != "mid":
+        raise ValueError(f"range {range_!r}: not one of {P3.RANGES}")
     return P3.real_ranges(json.loads(Path(real_stats).read_text()), KIT_STAT_KEYS)
 
 
-def distance_class(box_w: float, frame_w: float, vehicle_w: float) -> str:
+def distance_class(box_w: float, frame_w: float, vehicle_w: float, box_h: float | None = None,
+                   frame_h: float | None = None) -> str:
+    """The render distance a vehicle takes: ``close`` when its box (given *box_h* and *frame_h*) covers at least
+    CLOSE_MIN_BOX_SHARE of the frame (p20 b'), else ``near`` / ``far`` by its distance under DASHCAM_HFOV."""
+    if box_h is not None and frame_h is not None and \
+            float(box_w) * float(box_h) >= CLOSE_MIN_BOX_SHARE * float(frame_w) * float(frame_h) - 1e-9:
+        return "close"
     f_px = 0.5 * float(frame_w) / math.tan(math.radians(DASHCAM_HFOV / 2.0))
     return "near" if vehicle_w * f_px / max(float(box_w), 1.0) < 9.0 else "far"
 
 
 def _render_ok_for(rec: Mapping[str, Any], v: Mapping[str, Any]) -> bool:
+    """A render fits a vehicle: the same sim class and view label, and the vehicle's distance class (a close-up
+    vehicle takes only ``*_close`` renders; a mid vehicle never does)."""
     spec = rec["spec"]
     vc = P3.CLASS_OF_TYPE.get(v["vehicle_type"], "car")
     if spec["vehicle_class"] != vc or rec["view"] != v["view"]:
         return False
-    want = distance_class(v["box"][2], v["shape"][1], spec["vehicle"]["width"])
+    want = distance_class(v["box"][2], v["shape"][1], spec["vehicle"]["width"], v["box"][3], v["shape"][0])
     return rec["view_name"].endswith(want)
 
 
@@ -491,13 +679,17 @@ LIFT3D_MIN_P90_RISE = 0.0
 QUALITY_RULES = ("upscale", "faint", "saturated", "wake_rectangle", "aura", "no_structure", "no_lift3d")
 
 
-def quality_fails(q: Mapping[str, Any], polarity: str) -> list[str]:
+def quality_fails(q: Mapping[str, Any], polarity: str, min_dl_light: float | None = None) -> list[str]:
     """The round-6b quality rules *q* (the measures :func:`make_fake` records) fails, in :data:`QUALITY_RULES`
-    order."""
+    order.  *min_dl_light*: the ``faint`` floor for light plumes in place of MIN_DL_BY_POLARITY's (p20 b''s light
+    batch: 6)."""
     out = []
     if q["crop_upscale"] > MAX_UPSCALE:
         out.append("upscale")
-    if q["mean_abs_dL"] < MIN_DL_BY_POLARITY.get(polarity, MIN_DL_BY_POLARITY["dark"]):
+    min_dl = MIN_DL_BY_POLARITY.get(polarity, MIN_DL_BY_POLARITY["dark"])
+    if polarity == "light" and min_dl_light is not None:
+        min_dl = float(min_dl_light)
+    if q["mean_abs_dL"] < min_dl:
         out.append("faint")
     if q["saturated_share"] > SAT_SHARE_MAX:
         out.append("saturated")
@@ -551,13 +743,53 @@ def anchor_line(rec: Mapping[str, Any], fit: Sequence[float], box: Sequence[floa
     return y
 
 
+def fit_close(render_box: Sequence[float], box: Sequence[float], shape: Sequence[int],
+              max_stretch: float = P3.MAX_ASPECT_STRETCH) -> tuple[tuple[float, float, float, float] | None, str | None]:
+    """The fit (:func:`.plume3d.fit_render`'s ``(sx, sy, tx, ty)``) of a render's vehicle box onto a close-up
+    vehicle's *box*, whose left, right and top edges may be cut by the frame (*shape* ``h, w``; an edge within
+    EDGE_PX of the frame's counts as cut).  ``(fit, None)`` or ``(None, why)``.
+
+    No edge cut: :func:`.plume3d.fit_render`.  The top cut: one scale from the width, the bottom (ground contact) and
+    the left edge kept.  A side cut: one scale from the height, the other side kept (both sides cut: the centres
+    aligned).  The top and a side cut: ``truncated_box`` (no extent left to scale by).  The visible part of the box
+    larger than the scaled render box allows (by more than *max_stretch*): ``aspect_mismatch``."""
+    rx, ry, rw, rh = (float(x) for x in render_box)
+    bx, by, bw, bh = (float(x) for x in box)
+    fh, fw = float(shape[0]), float(shape[1])
+    left, right, top = bx <= EDGE_PX, bx + bw >= fw - EDGE_PX, by <= EDGE_PX
+    if not (left or right or top):
+        fit = P3.fit_render(render_box, box, max_stretch)
+        return fit, (None if fit is not None else "aspect_mismatch")
+    if top and (left or right):
+        return None, "truncated_box"
+    if top:  # width known: the visible height is at most the vehicle's (the frame cut the rest)
+        s = bw / max(rw, 1e-6)
+        if bh > s * rh * max_stretch:
+            return None, "aspect_mismatch"
+        return (s, s, bx - s * rx, (by + bh) - s * (ry + rh)), None
+    s = bh / max(rh, 1e-6)  # height known: the visible width is at most the vehicle's
+    if bw > s * rw * max_stretch:
+        return None, "aspect_mismatch"
+    if left and right:
+        tx = (bx + 0.5 * bw) - s * (rx + 0.5 * rw)
+    elif left:
+        tx = (bx + bw) - s * (rx + rw)
+    else:
+        tx = bx - s * rx
+    return (s, s, tx, (by + bh) - s * (ry + rh)), None
+
+
 def make_fake(v: Mapping[str, Any], mask: np.ndarray, rec: Mapping[str, Any], rng: np.random.Generator,
-              ranges: Mapping[str, tuple[float, float]], frame: np.ndarray | None = None,
+              ranges: Mapping[str, tuple[float, float]], frame: np.ndarray | None = None, *,
+              min_dl_light: float | None = None, light_opacity: bool = False,
               ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """One fake: render *rec* placed on vehicle *v* (its instance *mask*), relit, occluded by depth (the near smoke
     over the body, the far smoke behind it: :func:`.plume3d.depth_composite`), camera-matched and JPEG'd.
-    ``(result, info)`` -- result ``None`` with ``info["reject"]`` when a rule fails."""
+    ``(result, info)`` -- result ``None`` with ``info["reject"]`` when a rule fails.  p20 b': a close-up vehicle
+    (:func:`is_close`) is fitted by :func:`fit_close` (its box may be cut by the frame); *light_opacity* draws a
+    light plume's opacity target from OPACITY_TARGET_LIGHT; *min_dl_light* is the light ``faint`` floor."""
     info: dict[str, Any] = {"render": rec["file"], "render_near": rec.get("near_file"), "sim_id": rec["sim_id"]}
+    polarity = str(rec["spec"]["soot"].get("polarity", "dark"))
     img = frame if frame is not None else cv2.imread(v["path"], cv2.IMREAD_COLOR)
     fh, fw = img.shape[:2]
     light, alpha = P3.load_render(rec["path"])            # all the smoke
@@ -566,7 +798,7 @@ def make_fake(v: Mapping[str, Any], mask: np.ndarray, rec: Mapping[str, Any], rn
     # gain on both layers (the same smoke made k times as dense)
     # gain; the render's density is set at render time (its probes), so the gain only spreads the opacity -- within
     # GAIN_RANGE, and capped where more of the plume would saturate than SAT_SHARE_MAX
-    target = float(rng.uniform(*OPACITY_TARGET))
+    target = float(rng.uniform(*(OPACITY_TARGET_LIGHT if light_opacity and polarity == "light" else OPACITY_TARGET)))
     k_cap = P3.saturation_cap(alpha, SAT_SHARE_MAX)
     k = min(P3.opacity_gain(alpha, target, lo=GAIN_RANGE[0], hi=GAIN_RANGE[1]), k_cap)
     info.update({"opacity_target": round(target, 3), "opacity_gain": round(k, 3), "saturation_cap": round(k_cap, 3),
@@ -581,9 +813,14 @@ def make_fake(v: Mapping[str, Any], mask: np.ndarray, rec: Mapping[str, Any], rn
     alpha, light = alpha * fade, light * fade[..., None]
     alpha_n, light_n = alpha_n * fade, light_n * fade[..., None]
     box = [float(x) for x in v["box"]]
-    fit = P3.fit_render(rec["vehicle_box"], box)
-    if fit is None:
-        return None, {**info, "reject": "aspect_mismatch"}
+    if is_close(v):
+        fit, why = fit_close(rec["vehicle_box"], box, (fh, fw))
+        if fit is None:
+            return None, {**info, "reject": str(why)}
+    else:
+        fit = P3.fit_render(rec["vehicle_box"], box)
+        if fit is None:
+            return None, {**info, "reject": "aspect_mismatch"}
     pipe = rec["pipes"][0] if len(rec["pipes"]) == 1 else min(rec["pipes"], key=lambda p: p["depth"])
     q = P3.map_point(pipe["px"], fit)
     bx, by, bw, bh = box
@@ -692,7 +929,7 @@ def make_fake(v: Mapping[str, Any], mask: np.ndarray, rec: Mapping[str, Any], rn
           "bandpass": struct["bandpass"], "solidity": struct["solidity"],
           "edge_irregularity": struct["edge_irregularity"], "extent": lift["extent"],
           "dispersion": P3.dispersion(vis, q, pipe["trail_dir"])}
-    fails = quality_fails(qm, str(rec["spec"]["soot"].get("polarity", "dark")))
+    fails = quality_fails(qm, polarity) if min_dl_light is None else quality_fails(qm, polarity, min_dl_light)
     info["quality"] = {k_: (round(float(x), 4) if x is not None else None) for k_, x in qm.items()}
     info["quality_fails"] = fails
     if fails:
@@ -700,11 +937,17 @@ def make_fake(v: Mapping[str, Any], mask: np.ndarray, rec: Mapping[str, Any], rn
     return {"frame_jpg": jpg, "frame": dec, "alpha": a_full, "tile": P3.tile_of(dec, crop)}, info
 
 
+def _sim_key(rec: Mapping[str, Any]) -> str:
+    """The cap's counter of a render: its sim, or ``<sim>:<variant>`` for a variant's render (p20 b')."""
+    var = rec.get("variant")
+    return f"{rec['sim_id']}:{var}" if var else rec["sim_id"]
+
+
 def _use_keys(rec: Mapping[str, Any], v: Mapping[str, Any]) -> list[Any]:
-    """The use counters one fake from render *rec* on vehicle *v* bumps: its sim (the cap), and within the sim the
-    source video, the render, the view and the render frame."""
+    """The use counters one fake from render *rec* on vehicle *v* bumps: its sim (the cap; per variant), and within
+    the sim the source video, the render, the view and the render frame."""
     sid = rec["sim_id"]
-    return [sid, (sid, "group", v.get("group")), (sid, "render", rec["view_name"], rec["frame"]),
+    return [_sim_key(rec), (sid, "group", v.get("group")), (sid, "render", rec["view_name"], rec["frame"]),
             (sid, "view", rec["view_name"]), (sid, "frame", rec["frame"])]
 
 
@@ -715,8 +958,10 @@ def _spread_key(rec: Mapping[str, Any], v: Mapping[str, Any], uses: Mapping[Any,
 
 
 def _combo(rec: Mapping[str, Any], v: Mapping[str, Any]) -> tuple[Any, ...]:
-    """One fake's exact combination: its sim, view, render frame and vehicle."""
-    return rec["sim_id"], rec["view_name"], rec["frame"], v["vid"]
+    """One fake's exact combination: its sim, view, render frame and vehicle (and variant, for a variant's
+    render)."""
+    base = (rec["sim_id"], rec["view_name"], rec["frame"], v["vid"])
+    return base + (rec["variant"],) if rec.get("variant") else base
 
 
 def _prior_fakes(manifests: Iterable[Path]) -> tuple[set[tuple[Any, ...]], Counter]:
@@ -725,17 +970,20 @@ def _prior_fakes(manifests: Iterable[Path]) -> tuple[set[tuple[Any, ...]], Count
     uses: Counter = Counter()
     for p in manifests:
         for f in json.loads(Path(p).read_text())["fakes"]:
-            rec = {"sim_id": f["sim_id"], "view_name": f["view_name"], "frame": f["frame_no"]}
+            rec = {"sim_id": f["sim_id"], "view_name": f["view_name"], "frame": f["frame_no"],
+                   "variant": f.get("variant")}
             combos.add(_combo(rec, f["vehicle"]))
             for k in _use_keys(rec, f["vehicle"]):
                 uses[k] += 1
     return combos, uses
 
 
-def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
+def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path | None, tries: int = 12,
               min_free_gb: float | None = None, only: Sequence[str] | None = None, *, sim_cap: int | None = None,
               id_offset: int = 0, fakes_json: str = "fakes.json",
-              exclude_from: Sequence[Path] = ()) -> list[dict[str, Any]]:
+              exclude_from: Sequence[Path] = (), per_vehicle: int = 1, polarity_pair: bool = False,
+              range_: str = "mid", min_dl_light: float | None = None,
+              light_opacity: bool = False) -> list[dict[str, Any]]:
     """*n* fakes, one per vehicle (in ``vehicles.json`` order), at most *sim_cap* (default :data:`SIM_CAP`) per sim
     in this run, each sim's soot colour and views mixed; every fake's render, placement and camera match recorded.
     *only*: the sims to draw from (a batch; default every finished sim).
@@ -743,8 +991,19 @@ def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
     A later batch in the same ``fakes/``: ids from ``f<id_offset>``, its own manifest *fakes_json*, and
     *exclude_from* (earlier batches' manifests): a combo (:func:`_combo`) already made there is skipped, and their
     uses count in the spread order (:func:`_spread_key`) but not toward *sim_cap*.  Nothing is written if a file of
-    an id this run could write, or the manifest, already exists (:class:`FileExistsError`)."""
-    cap = SIM_CAP if sim_cap is None else int(sim_cap)
+    an id this run could write, or the manifest, already exists (:class:`FileExistsError`).
+
+    p20 b' (every default above keeps r6c's fakes byte for byte): *per_vehicle* fakes a vehicle (each a combo of
+    its own); *polarity_pair* (needs ``per_vehicle=2``): the two are of opposite polarities -- first the polarity
+    with fewer fakes so far (a tie: dark on even vehicle indices), then the other -- and the cap defaults to
+    :data:`SIM_CAP_PAIR`; the cap counts per (sim, variant) (:func:`_sim_key`).  *range_* ``close``: the ranges are
+    :data:`CLOSE_RANGES` (*real_stats* unused).  *min_dl_light* and *light_opacity*: :func:`make_fake`'s."""
+    pair = bool(polarity_pair)
+    if pair and int(per_vehicle) != 2:
+        raise ValueError(f"polarity_pair needs per_vehicle=2, not {per_vehicle}")
+    if int(per_vehicle) < 1 or range_ not in P3.RANGES:
+        raise ValueError(f"per_vehicle must be >= 1 and range one of {P3.RANGES}: {per_vehicle}, {range_!r}")
+    cap = (SIM_CAP_PAIR if pair else SIM_CAP) if sim_cap is None else int(sim_cap)
     if id_offset < 0 or not fakes_json or Path(fakes_json).name != fakes_json:
         raise ValueError(f"id_offset must be >= 0 and fakes_json a bare file name: {id_offset}, {fakes_json!r}")
     fdir = out / "fakes"
@@ -757,11 +1016,18 @@ def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
                               f"--id-offset and --fakes-json): " + ", ".join(str(p) for p in clash[:6]))
     prior_combos, spread = _prior_fakes(exclude_from)
     vdoc = json.loads((out / "vehicles.json").read_text())
-    ranges = kit_ranges(real_stats)
+    ranges = kit_ranges(real_stats) if range_ == "mid" else kit_ranges(real_stats, range_)
     recs = load_renders(out, only)
     for sub in ("frames", "tiles", "alpha"):
         (fdir / sub).mkdir(parents=True, exist_ok=True)
+    mf_kw: dict[str, Any] = {}  # make_fake's p20 options, passed only when set
+    if min_dl_light is not None:
+        mf_kw["min_dl_light"] = float(min_dl_light)
+    if light_opacity:
+        mf_kw["light_opacity"] = True
     uses: Counter = Counter()
+    n_pol: Counter = Counter()
+    made: set = set()
     rows, rejects = [], []
     vetted_out = vdoc.get("vetted_out", {})  # by-eye vetting: night frames, an ego vehicle's parts in the plume zone
     for vi, v in enumerate(vdoc["vehicles"]):
@@ -779,44 +1045,65 @@ def cmd_fakes(out: Path, n: int, seed: int, real_stats: Path, tries: int = 12,
                                                        f"edge={mq['straight_edge']:.2f})"})
             continue
         img = cv2.imread(v["path"], cv2.IMREAD_COLOR)
-        cands = [r for r in recs if _render_ok_for(r, v) and uses[r["sim_id"]] < cap
-                 and _combo(r, v) not in prior_combos]
-        if not cands:
-            rejects.append({"vid": v["vid"], "reject": "no_render_for_view"})
-            continue
-        # least-used sims first, and within a sim its least-used render, view and frame, and a source video it has
-        # not been placed on (spread, counting the earlier batches' uses); then a seeded order
-        order = rng.permutation(len(cands))
-        cands = sorted((cands[i] for i in order), key=lambda r: _spread_key(r, v, spread))
-        done = False
-        for rec in cands[:tries]:
-            res, info = make_fake(v, mask, rec, rng, ranges, frame=img)
-            if res is None:
-                rejects.append({"vid": v["vid"], **{k: info.get(k) for k in ("render", "reject", "stats", "quality",
-                                                                             "quality_fails")}})
+        if pair:
+            first = ("light" if n_pol["light"] < n_pol["dark"] else "dark" if n_pol["dark"] < n_pol["light"]
+                     else ("dark" if vi % 2 == 0 else "light"))
+            slots: list[str | None] = [first, "light" if first == "dark" else "dark"]
+        else:
+            slots = [None] * int(per_vehicle)
+        for pol in slots:
+            if len(rows) >= n:
+                break
+            cands = [r for r in recs if _render_ok_for(r, v) and uses[_sim_key(r)] < cap
+                     and _combo(r, v) not in prior_combos and _combo(r, v) not in made
+                     and (pol is None or _polarity(r) == pol)]
+            if not cands:
+                rejects.append({"vid": v["vid"], "reject": "no_render_for_view" + (f":{pol}" if pol else "")})
                 continue
-            fid = ids[len(rows)]
-            (fdir / "frames" / f"{fid}.jpg").write_bytes(res["frame_jpg"])
-            cv2.imwrite(str(fdir / "tiles" / f"{fid}.png"), res["tile"])
-            cv2.imwrite(str(fdir / "alpha" / f"{fid}.png"), np.round(res["alpha"] * 255).astype(np.uint8))
-            for k_ in _use_keys(rec, v):
-                uses[k_] += 1
-                spread[k_] += 1
-            rows.append({"id": fid, "vehicle": v, "mask": vdoc["masks"][v["vid"]], "mask_quality": mq,
-                         "spec_soot": rec["spec"]["soot"],
-                         "wind": rec["spec"]["wind"], "puff": bool(rec["spec"]["puff"]), "view_name": rec["view_name"],
-                         "frame_no": rec["frame"], "t_s": rec["t_s"], **info})
-            done = True
-            break
-        if not done:
-            logger.info("vehicle %s: no render passed", v["vid"])
-    _write_json(fdir / fakes_json, {"n": len(rows), "seed": seed, "sim_cap": cap, "id_offset": id_offset,
-                                    "exclude_from": [Path(p).name for p in exclude_from],
-                                    "sims": sorted({r["sim_id"] for r in recs}),
-                                    "sim_uses": {k: c for k, c in uses.items() if isinstance(k, str)}, "fakes": rows,
-                                    "rejects": rejects, "ranges": ranges,
-                                    "filter_stats": filter_stats(rejects, rows)})
+            # least-used sims first, and within a sim its least-used render, view and frame, and a source video it
+            # has not been placed on (spread, counting the earlier batches' uses); then a seeded order
+            order = rng.permutation(len(cands))
+            cands = sorted((cands[i] for i in order), key=lambda r: _spread_key(r, v, spread))
+            done = False
+            for rec in cands[:tries]:
+                res, info = make_fake(v, mask, rec, rng, ranges, frame=img, **mf_kw)
+                if res is None:
+                    rejects.append({"vid": v["vid"], **{k: info.get(k) for k in ("render", "reject", "stats",
+                                                                                 "quality", "quality_fails")}})
+                    continue
+                fid = ids[len(rows)]
+                (fdir / "frames" / f"{fid}.jpg").write_bytes(res["frame_jpg"])
+                cv2.imwrite(str(fdir / "tiles" / f"{fid}.png"), res["tile"])
+                cv2.imwrite(str(fdir / "alpha" / f"{fid}.png"), np.round(res["alpha"] * 255).astype(np.uint8))
+                for k_ in _use_keys(rec, v):
+                    uses[k_] += 1
+                    spread[k_] += 1
+                made.add(_combo(rec, v))
+                n_pol[_polarity(rec)] += 1
+                rows.append({"id": fid, "vehicle": v, "mask": vdoc["masks"][v["vid"]], "mask_quality": mq,
+                             "spec_soot": rec["spec"]["soot"],
+                             "wind": rec["spec"]["wind"], "puff": bool(rec["spec"]["puff"]),
+                             "view_name": rec["view_name"], "frame_no": rec["frame"], "t_s": rec["t_s"],
+                             **({"variant": rec["variant"]} if rec.get("variant") else {}), **info})
+                done = True
+                break
+            if not done:
+                logger.info("vehicle %s: no render passed%s", v["vid"], f" ({pol})" if pol else "")
+    doc = {"n": len(rows), "seed": seed, "sim_cap": cap, "id_offset": id_offset,
+           "exclude_from": [Path(p).name for p in exclude_from], "sims": sorted({r["sim_id"] for r in recs}),
+           "sim_uses": {k: c for k, c in uses.items() if isinstance(k, str)}, "fakes": rows, "rejects": rejects,
+           "ranges": ranges, "filter_stats": filter_stats(rejects, rows)}
+    if int(per_vehicle) != 1 or pair or range_ != "mid" or min_dl_light is not None or light_opacity:
+        doc.update({"per_vehicle": int(per_vehicle), "polarity_pair": pair, "range": range_,
+                    "min_dl_light": None if min_dl_light is None else float(min_dl_light),
+                    "light_opacity": bool(light_opacity), "polarity_counts": dict(sorted(n_pol.items()))})
+    _write_json(fdir / fakes_json, doc)
     return rows
+
+
+def _polarity(rec: Mapping[str, Any]) -> str:
+    """A render record's smoke polarity (a variant's own, :func:`variant_records`)."""
+    return str(rec["spec"]["soot"].get("polarity", "dark"))
 
 
 def filter_stats(rejects: Sequence[Mapping[str, Any]], rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -918,12 +1205,8 @@ def cmd_dbnet_regions(frames: Sequence[Mapping[str, Any]], grids_dir: Path, thre
     return out
 
 
-def cmd_reals(out: Path, rows: Sequence[Mapping[str, Any]], n: int, seed: int) -> list[dict[str, Any]]:
-    """*n* real tiles (one per frame, sources spread): each frame's c_ver crop resized to 256 as the segmenter does,
-    the frame itself re-encoded (no metadata) for its context view."""
-    rdir = out / "reals"
-    for sub in ("frames", "tiles"):
-        (rdir / sub).mkdir(parents=True, exist_ok=True)
+def _spread_sources(rows: Sequence[Mapping[str, Any]], n: int, seed: int) -> list[Mapping[str, Any]]:
+    """Up to *n* rows, one a source then a second, ... (round-robin over the sources in a seeded order)."""
     rng = np.random.default_rng([int(seed), 0x4EA1])
     by_src: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for r in rows:
@@ -938,6 +1221,13 @@ def cmd_reals(out: Path, rows: Sequence[Mapping[str, Any]], n: int, seed: int) -
                 lst = sorted(by_src[s], key=lambda r: (not r.get("label_qa_kept", True), str(r["rid"])))
                 picked.append(lst[depth])
         depth += 1
+    return picked
+
+
+def _write_reals(rdir: Path, picked: Sequence[Mapping[str, Any]], seed: int,
+                 extra: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    for sub in ("frames", "tiles"):
+        (rdir / sub).mkdir(parents=True, exist_ok=True)
     res = []
     for i, r in enumerate(picked):
         img = cv2.imread(str(r["path"]), cv2.IMREAD_COLOR)
@@ -948,8 +1238,58 @@ def cmd_reals(out: Path, rows: Sequence[Mapping[str, Any]], n: int, seed: int) -
         (rdir / "frames" / f"{rid}.jpg").write_bytes(P3.encode_jpeg(img, q))
         cv2.imwrite(str(rdir / "tiles" / f"{rid}.png"), P3.tile_of(img, r["crop"]))
         res.append({"id": rid, **dict(r), "jpeg_quality": q, "crop_upscale": round(P3.crop_upscale(r["crop"]), 3)})
-    _write_json(rdir / "reals.json", {"n": len(res), "seed": seed, "reals": res})
+    _write_json(rdir / "reals.json", {"n": len(res), "seed": seed, "reals": res, **(extra or {})})
     return res
+
+
+def cmd_reals(out: Path, rows: Sequence[Mapping[str, Any]], n: int, seed: int) -> list[dict[str, Any]]:
+    """*n* real tiles (one per frame, sources spread): each frame's c_ver crop resized to 256 as the segmenter does,
+    the frame itself re-encoded (no metadata) for its context view."""
+    rdir = out / "reals"
+    for sub in ("frames", "tiles"):
+        (rdir / sub).mkdir(parents=True, exist_ok=True)
+    return _write_reals(rdir, _spread_sources(rows, n, seed), seed)
+
+
+#: p20 b': the DEV close-up smoky items that top up the close decoys (BPRIME_DESIGN 4.6; showing DEV frames to
+#: graders is development use of DEV).  The caller supplies their rows (``--dev-rows``), in this order.
+CLOSE_DECOY_DEV_ITEMS = ("A_pexels_tailpipe_whitesmoke", "C100", "C101", "C102", "A_pexels_dodge_coldstart",
+                         "ia smoketypes close-ups")
+
+
+def cmd_reals_close(out: Path, rows: Sequence[Mapping[str, Any]], dev_rows: Sequence[Mapping[str, Any]],
+                    n: int = 40, seed: int = 2026125, *, detect_fn: Any = None, device: str | None = None,
+                    sub: str = "reals_close") -> list[dict[str, Any]]:
+    """The close kit's decoys (``<sub>/``, laid out as ``reals/``): first the p7 kept positives (*rows* as
+    :func:`cmd_reals` takes them, ``label_qa_kept`` true) whose largest road-vehicle box (the product's
+    VehicleDetector) covers at least CLOSE_MIN_BOX_SHARE of the frame -- training material, no DEV exposure --
+    sources spread; then *dev_rows* (the DEV close-up smoky items, CLOSE_DECOY_DEV_ITEMS) in their order, up to *n*.
+    Each decoy records its ``origin`` (``p7_kept`` / ``dev``)."""
+    if detect_fn is None:
+        from .composite_dataset import _product_detect_fn  # noqa: PLC0415
+
+        detect_fn = _product_detect_fn(device)
+    close_rows = []
+    for r in rows:
+        if r.get("label_qa_kept") is not True:
+            continue
+        img = cv2.imread(str(r["path"]), cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"{r['rid']}: unreadable")
+        boxes = [[float(d["bbox"][k]) for k in ("x", "y", "w", "h")] for d in detect_fn(img)
+                 if str(d.get("vehicle_type")) in VEHICLE_TYPES]
+        if not boxes:
+            continue
+        host = max(boxes, key=lambda b: b[2] * b[3])
+        share = box_share(host, img.shape[:2])
+        if share >= CLOSE_MIN_BOX_SHARE - 1e-12:
+            close_rows.append({**dict(r), "origin": "p7_kept", "vehicle_box": host, "box_share": round(share, 4)})
+    picked = list(_spread_sources(close_rows, n, seed))
+    picked += [{**dict(r), "origin": "dev"} for r in list(dev_rows)[:max(0, n - len(picked))]]
+    origins = Counter(str(r["origin"]) for r in picked)
+    return _write_reals(out / sub, picked, seed, {"origins": {k: origins[k] for k in ("p7_kept", "dev")},
+                                                  "p7_close_candidates": len(close_rows),
+                                                  "dev_items": list(CLOSE_DECOY_DEV_ITEMS)})
 
 
 # --------------------------------------------------------------------------- #
@@ -988,6 +1328,29 @@ front of the body or behind it) and the tile for texture and shape.
 Write your answers into a copy of `answers_template.json` (one object per tile id; every field filled) and name it
 `answers_<grader>.json`.
 """
+
+
+#: p20 b': the close batch's README -- the r6c rubric above, unchanged, plus the close-up rubric (BPRIME_DESIGN 4.6).
+CLOSE_RUBRIC = (
+    "texture at full resolution: filaments and turbulent wisps, not a soft smear",
+    "the smoke starts at a visible tailpipe outlet",
+    "focus consistent with the bumper (smoke at the pipe as sharp as the bumper, smoke near the camera softer, "
+    "never sharper than the frame)",
+    "lighting consistent with the paint (sun side, shade side)",
+    "in front of the body where it trails toward the camera, never seen through it",
+    "no edge where the render ends",
+)
+KIT_README_CLOSE = KIT_README + """
+## Close-up additions (this kit: vehicles filmed from close by)
+
+On top of the rubric above, a close-up plume passes `realism` and `placement` only with all of these (name the one
+that fails in your `note`):
+
+""" + "".join(f"* {line};\n" for line in CLOSE_RUBRIC) + """
+The real tiles in this kit are close-up exhaust crops too.
+"""
+#: The kits' READMEs by rubric.
+KIT_READMES = {"mid": KIT_README, "close": KIT_README_CLOSE}
 
 
 #: The pilot's pass rule (coordinator ruling): on the fakes, from each grader.  ``real_or_fake`` accuracy is a
@@ -1035,11 +1398,17 @@ def sample_fakes(ids: Sequence[str], n: int | None, sample_seed: int) -> list[st
 
 def cmd_kit(out: Path, seed: int, *, allow: Sequence[str] | None = None, n_fakes: int | None = None,
             sample_seed: int | None = None, name: str = "pilot_kit", key_name: str = "pilot_key.json",
-            fakes_json: str = "fakes.json") -> dict[str, Any]:
+            fakes_json: str = "fakes.json", rubric: str = "mid", decoys: str = "reals") -> dict[str, Any]:
     """The blind kit (``<name>/``: tiles, frames, panels, README, answers template) and its key outside it
     (``_key/<key_name>``).  The fakes: all of ``fakes/<fakes_json>`` (a batch's manifest), or those on the *allow*
     list (a filter grader's passes), and of them a seeded random *n_fakes* (*sample_seed*; the gate kit: 40 of the
-    filter-passed fakes); the reals: all.  *seed* orders the items."""
+    filter-passed fakes); the reals: all.  *seed* orders the items.  p20 b': *rubric* ``close`` writes
+    :data:`KIT_README_CLOSE`; *decoys* is the folder under *out* the reals come from (``reals_close``:
+    :func:`cmd_reals_close`)."""
+    if rubric not in KIT_READMES:
+        raise ValueError(f"rubric {rubric!r}: not one of {sorted(KIT_READMES)}")
+    if not decoys or Path(decoys).name != decoys:
+        raise ValueError(f"decoys must be a folder name under --out: {decoys!r}")
     fakes_all = json.loads((out / "fakes" / fakes_json).read_text())["fakes"]
     known = {f["id"] for f in fakes_all}
     pool = sorted(known) if allow is None else [i for i in allow if i in known]
@@ -1048,7 +1417,7 @@ def cmd_kit(out: Path, seed: int, *, allow: Sequence[str] | None = None, n_fakes
         raise ValueError(f"allow-list ids not among the fakes: {missing[:10]}")
     chosen = set(sample_fakes(pool, n_fakes, seed if sample_seed is None else sample_seed))
     fakes = [f for f in fakes_all if f["id"] in chosen]
-    reals = json.loads((out / "reals" / "reals.json").read_text())["reals"]
+    reals = json.loads((out / decoys / "reals.json").read_text())["reals"]
     items = [("fake", f["id"]) for f in fakes] + [("real", r["id"]) for r in reals]
     rng = np.random.default_rng([int(seed), 0xB11D])
     order = [items[i] for i in rng.permutation(len(items))]
@@ -1062,7 +1431,7 @@ def cmd_kit(out: Path, seed: int, *, allow: Sequence[str] | None = None, n_fakes
     key, template = {}, {}
     for k, (kind, iid) in enumerate(order, start=1):
         tid = f"t{k:03d}"
-        src = out / ("fakes" if kind == "fake" else "reals")
+        src = out / ("fakes" if kind == "fake" else decoys)
         tile = cv2.imread(str(src / "tiles" / f"{iid}.png"), cv2.IMREAD_COLOR)
         fjpg = (src / "frames" / f"{iid}.jpg").read_bytes()
         frame = cv2.imdecode(np.frombuffer(fjpg, np.uint8), cv2.IMREAD_COLOR)
@@ -1081,14 +1450,16 @@ def cmd_kit(out: Path, seed: int, *, allow: Sequence[str] | None = None, n_fakes
                         "family": rec.get("family"), "crop": rec["crop"], "crop_from": rec["crop_from"],
                         "crop_upscale": rec["crop_upscale"]}
         template[tid] = {"real_or_fake": "", "realism": "", "placement": "", "shape": "", "note": ""}
-    (kit / "README.md").write_text(KIT_README.format(n=len(order)))
+    (kit / "README.md").write_text(KIT_READMES[rubric].format(n=len(order)))
     _write_json(kit / "answers_template.json", template)
-    _write_json(out / "_key" / key_name, {"schema": "asg.r6_pilot_key/1", "seed": seed, "n": len(order),
-                                          "kit": name, "counts": dict(Counter(v["kind"] for v in key.values())),
-                                          "fakes_from": {"allow_list": allow is not None, "pool": len(pool),
-                                                         "n_fakes": n_fakes, "sample_seed": sample_seed,
-                                                         "chosen": sorted(chosen)},
-                                          "gate": PILOT_GATE, "items": key})
+    kdoc = {"schema": "asg.r6_pilot_key/1", "seed": seed, "n": len(order), "kit": name,
+            "counts": dict(Counter(v["kind"] for v in key.values())),
+            "fakes_from": {"allow_list": allow is not None, "pool": len(pool), "n_fakes": n_fakes,
+                           "sample_seed": sample_seed, "chosen": sorted(chosen)},
+            "gate": PILOT_GATE, "items": key}
+    if rubric != "mid" or decoys != "reals":
+        kdoc.update({"rubric": rubric, "decoys": decoys})
+    _write_json(out / "_key" / key_name, kdoc)
     return key
 
 
@@ -1135,7 +1506,8 @@ def cmd_owner_preview(out: Path, n: int = 12, seed: int = 0, width: int = 640) -
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    p.add_argument("step", choices=("specs", "sims", "vehicles", "masks", "fakes", "reals", "kit", "preview"))
+    p.add_argument("step", choices=("specs", "sims", "vehicles", "masks", "fakes", "reals", "kit", "preview",
+                                    "vehicles_stock", "reals_close"))
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--n", type=int, default=None)
     p.add_argument("--start", type=int, default=0)
@@ -1168,6 +1540,22 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--sam", type=Path)
     p.add_argument("--real-stats", type=Path)
     p.add_argument("--rows", type=Path, help="reals: the chosen real crops ({'rows': [...]}, each crop and its origin)")
+    # p20 b'
+    p.add_argument("--range", default="mid", choices=P3.RANGES, help="specs / fakes: mid (r6c) or close (p20 b')")
+    p.add_argument("--soot-mix", default="r6c", choices=sorted(P3.SOOT_MIXES),
+                   help="specs: the (soot, class) cycle (plume3d.SOOT_MIXES)")
+    p.add_argument("--backgrounds", type=Path, help="vehicles_stock: the QA'd stock frames (backgrounds.json)")
+    p.add_argument("--device", default=None, help="vehicles_stock / reals_close: the vehicle detector's device")
+    p.add_argument("--per-vehicle", type=int, default=1, help="fakes: fakes a vehicle (default 1)")
+    p.add_argument("--polarity-pair", action="store_true",
+                   help="fakes: two a vehicle of opposite polarities (needs --per-vehicle 2)")
+    p.add_argument("--min-dl-light", type=float, default=None,
+                   help=f"fakes: the faint floor for light plumes (default {MIN_DL_BY_POLARITY['light']})")
+    p.add_argument("--light-opacity", action="store_true",
+                   help=f"fakes: light plumes' opacity target from {OPACITY_TARGET_LIGHT}")
+    p.add_argument("--rubric", default="mid", choices=sorted(KIT_READMES), help="kit: the README's rubric")
+    p.add_argument("--decoys", default="reals", help="kit: the reals' folder under --out (reals_close for close)")
+    p.add_argument("--dev-rows", type=Path, help="reals_close: the DEV close-up items' rows ({'rows': [...]})")
     return p
 
 
@@ -1177,7 +1565,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
     if a.step == "specs":
-        cmd_specs(out, a.n or 16, a.seed, a.start, profile=a.profile)
+        try:
+            cmd_specs(out, a.n or 16, a.seed, a.start, profile=a.profile, range_=a.range, soot_mix=a.soot_mix)
+        except FileExistsError as e:
+            print(f"specs: {e}", file=sys.stderr)
+            return 2
     elif a.step == "sims":
         cmd_sims(out, a.blender, a.only.split(",") if a.only else None, threads=a.threads,
                  mem_cap_gb=a.mem_cap_gb)
@@ -1190,7 +1582,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             cmd_fakes(out, a.n or 40, a.seed, a.real_stats, tries=a.tries, min_free_gb=a.min_free_gb,
                       only=a.only.split(",") if a.only else None, sim_cap=a.sim_cap, id_offset=a.id_offset,
-                      fakes_json=a.fakes_json, exclude_from=a.exclude_from or ())
+                      fakes_json=a.fakes_json, exclude_from=a.exclude_from or (), per_vehicle=a.per_vehicle,
+                      polarity_pair=a.polarity_pair, range_=a.range, min_dl_light=a.min_dl_light,
+                      light_opacity=a.light_opacity)
         except FileExistsError as e:
             print(f"fakes: {e}", file=sys.stderr)
             return 2
@@ -1200,9 +1594,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif a.step == "kit":
         cmd_kit(out, a.seed, allow=load_allow(a.allow), n_fakes=a.n_fakes, sample_seed=a.sample_seed,
                 name=a.kit_name, key_name=a.key_name if a.key_name.endswith(".json") else a.key_name + ".json",
-                fakes_json=a.fakes_json)
+                fakes_json=a.fakes_json, rubric=a.rubric, decoys=a.decoys)
     elif a.step == "preview":
         print(cmd_owner_preview(out, a.n or 12, a.seed))
+    elif a.step == "vehicles_stock":
+        cmd_vehicles_stock(out, a.backgrounds, a.sam, device=a.device)
+    elif a.step == "reals_close":
+        rows = json.loads(a.rows.read_text())
+        dev = json.loads(a.dev_rows.read_text()) if a.dev_rows else []
+        cmd_reals_close(out, rows["rows"] if isinstance(rows, dict) else rows,
+                        dev["rows"] if isinstance(dev, dict) else dev, a.n or 40, a.seed, device=a.device)
     return 0
 
 

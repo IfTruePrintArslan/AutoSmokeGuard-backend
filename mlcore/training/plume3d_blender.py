@@ -571,10 +571,38 @@ def _setup_render(spec: dict) -> None:
     scene.render.use_motion_blur = False
 
 
+def view_dof(view: dict) -> dict | None:
+    """The camera's depth of field for a *view* (pure Python; ``None`` when the view has no ``dof``, as mid views
+    have none): focused on the rear face's centre -- the point ``(0, 0, dof.focus_z)`` of the rig, the camera
+    standing *dist* m from the rear face's centre at azimuth *az* and *height* m up -- at f-stop ``dof.fstop``."""
+    dof = view.get("dof")
+    if not dof:
+        return None
+    az = math.radians(float(view["az"]))
+    d, h = float(view["dist"]), float(view["height"])
+    cam = (d * math.sin(az), -d * math.cos(az), h)
+    focus = (0.0, 0.0, float(dof["focus_z"]))
+    return {"use_dof": True, "focus_distance": math.dist(cam, focus), "aperture_fstop": float(dof["fstop"])}
+
+
+def variant_material(spec: dict, var: dict) -> dict:
+    """A render variant's material (pure Python): the same smoke with another single-scattering albedo, so the
+    volume's colour is grey (``color``) -- the render's R / G / B are the sky / road / sun components (channel-
+    separated light), and a coloured volume would mix them.  The variant's ``tint`` and ``polarity`` (the spec's
+    soot's when the variant has none, as r6c-spike variants) are recorded for the composite, which applies the tint
+    when it relights the render (:func:`.plume3d.relight`), as it does the soot's own tint."""
+    soot = spec["soot"]
+    alb = float(var["albedo"])
+    return {"name": var["name"], "albedo": alb, "color": (alb, alb, alb, 1.0),
+            "tint": [float(t) for t in var.get("tint", soot["tint"])],
+            "polarity": str(var.get("polarity", soot.get("polarity", "dark")))}
+
+
 def _camera(view: dict, rig: bpy.types.Object) -> bpy.types.Object:
     """A camera on the rig (it follows the vehicle, as a dashcam following it does): *dist* m behind the rear face's
     centre at azimuth *az* (deg; + = to the vehicle's right), *height* m up, aimed at a point *aim_back* m behind the
-    rear face at *aim_z* m; its horizontal field spans *span* m at the aim point."""
+    rear face at *aim_z* m; its horizontal field spans *span* m at the aim point.  Depth of field when the view
+    carries ``dof`` (:func:`view_dof`)."""
     az = math.radians(float(view["az"]))
     d, h = float(view["dist"]), float(view["height"])
     pos = Vector((d * math.sin(az), -d * math.cos(az), h))
@@ -587,6 +615,11 @@ def _camera(view: dict, rig: bpy.types.Object) -> bpy.types.Object:
     cam_data.lens = cam_data.sensor_width * dist_aim / span
     cam_data.clip_start = 0.5
     cam_data.clip_end = 200.0
+    dof = view_dof(view)
+    if dof is not None:  # p20 close range: focused on the rear face, the smoke near the camera blurred
+        cam_data.dof.use_dof = True
+        cam_data.dof.focus_distance = dof["focus_distance"]
+        cam_data.dof.aperture_fstop = dof["aperture_fstop"]
     cam = bpy.data.objects.new(f"cam_{view['name']}", cam_data)
     bpy.context.scene.collection.objects.link(cam)
     cam.parent = rig
@@ -759,12 +792,14 @@ def main() -> int:
                 times[layer] = time.time() - tr
                 t_render += times[layer]
             # variants: the same smoke (the same sim, the same density) rendered with another material -- an A/B
-            # of the soot's albedo without a second, not bitwise-equal sim
+            # of the soot's albedo without a second, not bitwise-equal sim; p20: each with its own tint and
+            # polarity (recorded: the composite applies the tint, :func:`variant_material`)
             variants = {}
             for var in spec["render"].get("variants") or []:
                 keep_col = tuple(pv.inputs["Color"].default_value)
-                alb = float(var["albedo"])
-                pv.inputs["Color"].default_value = (alb, alb, alb, 1.0)
+                vm = variant_material(spec, var)
+                alb = vm["albedo"]
+                pv.inputs["Color"].default_value = vm["color"]
                 vn = {}
                 for layer in LAYERS:
                     rear_plane.hide_render = layer != "near"
@@ -775,18 +810,21 @@ def main() -> int:
                     times[f"{var['name']}_{layer}"] = time.time() - tr
                     t_render += times[f"{var['name']}_{layer}"]
                 pv.inputs["Color"].default_value = keep_col
-                variants[var["name"]] = {"file": vn["full"], "near_file": vn["near"], "albedo": alb}
+                variants[var["name"]] = {"file": vn["full"], "near_file": vn["near"], "albedo": alb,
+                                         "tint": vm["tint"], "polarity": vm["polarity"]}
             rear_plane.hide_render = True
             pv.inputs["Density"].default_value = base_density
             geo = _geometry(scene, cam, rig, spec, v)
+            camera = {**v, "lens_mm": cam.data.lens, "sensor_mm": cam.data.sensor_width,
+                      "resolution": [scene.render.resolution_x, scene.render.resolution_y]}
+            if cam.data.dof.use_dof:  # as set on the camera (view_dof)
+                camera["dof_applied"] = {"focus_distance": round(float(cam.data.dof.focus_distance), 4),
+                                         "aperture_fstop": round(float(cam.data.dof.aperture_fstop), 3)}
             records.append({"file": names["full"], "near_file": names["near"], "density_factor": round(factor, 4),
                             "density_probe": probe, "variants": variants, "height_profile": hp,
                             "sim_id": spec["sim_id"], "frame": f,
                             "t_s": round((f - 1) / float(spec["fps"]), 3),
-                            "view_name": v["name"], "camera": {**v, "lens_mm": cam.data.lens,
-                                                               "sensor_mm": cam.data.sensor_width,
-                                                               "resolution": [scene.render.resolution_x,
-                                                                              scene.render.resolution_y]},
+                            "view_name": v["name"], "camera": camera,
                             "render_s": round(sum(times.values()), 2), **geo})
             print(f"[plume3d] {base} " + " ".join(f"{k} {t:.1f}s" for k, t in times.items()), flush=True)
         t_step = time.time()

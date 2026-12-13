@@ -1,0 +1,172 @@
+{
+ "schema": "asg.r6_sim_spec/1",
+ "sim_id": "s009",
+ "seed": 2026123009,
+ "soot_kind": "twostroke_bluewhite",
+ "vehicle_class": "car",
+ "fps": 25,
+ "frames": 50,
+ "render_frames": [
+  31,
+  40,
+  50
+ ],
+ "vehicle": {
+  "class": "car",
+  "width": 1.783,
+  "height": 1.565,
+  "length": 4.4,
+  "clearance": 0.18,
+  "bumper_z": 0.38,
+  "wheel_radius": 0.31
+ },
+ "pipes": [
+  {
+   "x": 0.134,
+   "y": -0.06,
+   "z": 0.3,
+   "radius": 0.115,
+   "dir": [
+    -0.142,
+    -1.0,
+    -0.05
+   ]
+  }
+ ],
+ "exit_speed": 2.43,
+ "wind": 5.695,
+ "crosswind": 0.328,
+ "temperature": 3.316,
+ "density": 1.388,
+ "puff": {
+  "period_s": 0.715,
+  "duty": 0.363,
+  "base": 0.336,
+  "peaks": [
+   0.784,
+   0.984,
+   1.331,
+   1.043,
+   1.128,
+   1.007,
+   0.87,
+   0.751
+  ],
+  "phase": 0.02
+ },
+ "soot": {
+  "kind": "twostroke_bluewhite",
+  "albedo": 0.9329,
+  "anisotropy": 0.406,
+  "density_scale": 2.233,
+  "tint": [
+   1.08,
+   1.0,
+   0.95
+  ],
+  "polarity": "light"
+ },
+ "domain": {
+  "res": 225,
+  "behind": 2.0,
+  "ahead": 1.4,
+  "half_width": 2.09,
+  "height": 2.8
+ },
+ "alpha": 0.346,
+ "beta": 3.413,
+ "vorticity": 0.291,
+ "noise": {
+  "scale": 2,
+  "strength": 0.869,
+  "pos_scale": 2.709,
+  "time_anim": 0.237
+ },
+ "emit_noise_scale": 0.101,
+ "emit_noise_size": 0.764,
+ "dissolve": {
+  "speed": 57,
+  "log": true
+ },
+ "light": {
+  "sun_elev": 52.2,
+  "sun_az": 104.9,
+  "sun_angle": 6.0
+ },
+ "views": [
+  {
+   "name": "r_near",
+   "az": 2.39,
+   "dist": 7.11,
+   "height": 1.377,
+   "span": 6.67,
+   "aim_back": 1.78,
+   "aim_z": 0.35
+  },
+  {
+   "name": "r_far",
+   "az": 2.39,
+   "dist": 12.27,
+   "height": 1.377,
+   "span": 7.67,
+   "aim_back": 3.07,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qL_near",
+   "az": 30.09,
+   "dist": 5.79,
+   "height": 1.377,
+   "span": 6.67,
+   "aim_back": 1.45,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qL_far",
+   "az": 30.09,
+   "dist": 12.97,
+   "height": 1.377,
+   "span": 7.67,
+   "aim_back": 3.24,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qR_near",
+   "az": -28.49,
+   "dist": 6.13,
+   "height": 1.377,
+   "span": 6.67,
+   "aim_back": 1.53,
+   "aim_z": 0.35
+  },
+  {
+   "name": "qR_far",
+   "az": -28.49,
+   "dist": 13.59,
+   "height": 1.377,
+   "span": 7.67,
+   "aim_back": 3.4,
+   "aim_z": 0.35
+  }
+ ],
+ "render": {
+  "w": 720,
+  "h": 640,
+  "samples": 96,
+  "device": "METAL",
+  "volume_step_rate": 1.0,
+  "volume_biased": false,
+  "layers": [
+   "full",
+   "near"
+  ],
+  "density_probe": {
+   "target": 0.42,
+   "sat_max": 0.1,
+   "res_pct": 25,
+   "samples": 16,
+   "iterations": 3
+  }
+ },
+ "profile": "r6c"
+}

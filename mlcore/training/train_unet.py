@@ -42,6 +42,14 @@ same checkpoint protections as ``composite`` apply, and each epoch's geometry
 draws and positive tiles per source (positives are drawn by source first, then
 by frame: ruling 82) are recorded in the history.
 
+``--real-mix bpD|bpKD`` (p20 b', BPRIME_DESIGN §3) trains on a ``real_frames bprime index`` with the
+anti-churn objective :class:`DistillLoss` against a frozen teacher (shipped, ``--distill-teacher`` with its
+``--distill-sha``): bpKD with soft clean targets, a two-sided KL on unlabelled anchors (``--lam-anchor``) and an
+up-only KL on the plume pixels shipped confirms (``--lam-pos``); bpD (the ablation) with ``--hard-targets
+--lam-anchor 0 --lam-pos 0``, the same code path.  Both select by ``--select val_objective`` and log the anchor drift
+on frozen anchor-val tiles every epoch; the gates (``real_frames.bprime_gates``) are never waived, and
+``--bprime-test-mode`` (tests, toy runs) refuses an ``--out`` under ``p20/models``.
+
 Ignore band (composite round 4): a composite mask may mark pixels the smoke
 touched too faintly to call either way with :data:`MASK_IGNORE`.  A dataset
 that declares ``ignore_value`` turns them into :data:`IGNORE_INDEX` in the
@@ -97,6 +105,14 @@ COMPOSITE_MP_CONTEXT = "forkserver"
 MASK_IGNORE = 100
 #: Target-tensor value of an ignored pixel: no loss, not counted in any metric.
 IGNORE_INDEX = 255.0
+#: p20 b' tile groups (= ``real_frames.GROUP_*``): GT positives, GT clean, unlabelled anchors.
+GROUP_POS, GROUP_CLEAN, GROUP_ANC = 0, 1, 2
+#: p20 b' (BPRIME_DESIGN §3.3): the clean-target cap, the anchor and up-only KL weights, the teacher-logit clamp, and
+#: shipped's p* (a POS tile shipped confirms; the drift's thresholds).
+TAU_CLEAN, LAM_ANCHOR, LAM_POS, TEACHER_CLAMP = 0.1, 1.0, 0.5, 9.0
+CONFIRM_P, QUIET_P = 0.5, 0.1
+#: The shipped segmenter (``ml_assets/smoke_unet.pt``): every b' arm's teacher and init outside --bprime-test-mode.
+SHIPPED_SHA256 = "1d2b1de19102d8d66584bf7440839cfb04d7a8ffb449d5f1fdfce9c0692a354f"
 
 
 # --------------------------------------------------------------------------- #
@@ -337,13 +353,18 @@ class FrozenTiles(SmokeSegDataset):
     """
 
     def __init__(self, images: np.ndarray, masks_packed: np.ndarray, size: int,
-                 ignore_packed: np.ndarray | None = None) -> None:
+                 ignore_packed: np.ndarray | None = None, groups: np.ndarray | None = None) -> None:
         # Deliberately not calling SmokeSegDataset.__init__: no directory.
         # ``ignore_packed`` (optional, same layout as the masks) is the ignore
         # band of a dataset that has one; it is decoded as ``__getitem__`` does.
+        # ``groups`` (optional, p20 b'): each tile's group; ``__getitem__`` then
+        # returns ``(x, y, group)`` and the digest covers them.
         self.images = images
         self.masks_packed = masks_packed
         self.ignore_packed = ignore_packed
+        self.groups = None if groups is None else np.asarray(groups, np.uint8)
+        if self.groups is not None and len(self.groups) != len(images):
+            raise ValueError(f"{len(self.groups)} groups for {len(images)} tiles")
         self.ignore_value = MASK_IGNORE if ignore_packed is not None else None
         self.size = int(size)
         self.augment = False
@@ -361,6 +382,12 @@ class FrozenTiles(SmokeSegDataset):
             mask[ignore & (mask == 0)] = MASK_IGNORE
         return self.images[index], mask
 
+    def __getitem__(self, index: int):
+        x, y = SmokeSegDataset.__getitem__(self, index)
+        if self.groups is not None:
+            return x, y, int(self.groups[int(index)])
+        return x, y
+
     def digest(self) -> str:
         """sha256 over the images and masks: equal digests mean identical validation tiles.
 
@@ -375,6 +402,9 @@ class FrozenTiles(SmokeSegDataset):
         if self.ignore_packed is not None and self.ignore_packed.any():
             h.update(b"ignore-band")
             h.update(np.ascontiguousarray(self.ignore_packed).tobytes())
+        if self.groups is not None:
+            h.update(b"groups")
+            h.update(np.ascontiguousarray(self.groups).tobytes())
         return h.hexdigest()
 
 
@@ -421,7 +451,10 @@ def freeze_tiles(dataset: SmokeSegDataset, size: int, num_workers: int = 0, batc
     if at != n:
         raise RuntimeError(f"froze {at} of {n} tiles")
     has_band = getattr(dataset, "ignore_value", None) is not None
-    return FrozenTiles(images, masks, size, ignore_packed=ignore if has_band else None)
+    groups = None
+    if getattr(dataset, "return_group", False):   # p20 b': each tile's group (POS / CLEAN / ANC)
+        groups = np.array([int(dataset.group_of(i)) for i in range(n)], np.uint8)
+    return FrozenTiles(images, masks, size, ignore_packed=ignore if has_band else None, groups=groups)
 
 
 class MixedStream(Dataset):
@@ -570,11 +603,15 @@ class BCEDiceLoss(nn.Module):
             return self._forward_with_ignore(logits, target, ~ignore)
         bce = self.bce(logits, target)
         probs = torch.sigmoid(logits)
-        intersection = (probs * target).sum()
-        denominator = probs.sum() + target.sum()
-        dice = (2.0 * intersection + self.smooth) / (denominator + self.smooth)
+        dice = self.dice(probs, target)
         dice_loss = 1.0 - dice
         return self.bce_weight * bce + (1.0 - self.bce_weight) * dice_loss
+
+    def dice(self, probs: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """The batch-aggregated soft Dice of *probs* (already zero where a pixel is out) against a binary *target*."""
+        intersection = (probs * target).sum()
+        denominator = probs.sum() + target.sum()
+        return (2.0 * intersection + self.smooth) / (denominator + self.smooth)
 
     def _forward_with_ignore(self, logits: torch.Tensor, target: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         weight = valid.to(logits.dtype)
@@ -582,10 +619,151 @@ class BCEDiceLoss(nn.Module):
         per_px = nn.functional.binary_cross_entropy_with_logits(logits, clean, reduction="none")
         bce = (per_px * weight).sum() / weight.sum().clamp(min=1.0)
         probs = torch.sigmoid(logits) * weight
-        intersection = (probs * clean).sum()
-        denominator = probs.sum() + clean.sum()
-        dice = (2.0 * intersection + self.smooth) / (denominator + self.smooth)
+        dice = self.dice(probs, clean)
         return self.bce_weight * bce + (1.0 - self.bce_weight) * (1.0 - dice)
+
+
+class DistillLoss(nn.Module):
+    """p20 b''s anti-churn objective (BPRIME_DESIGN §3.1-§3.2) against a frozen teacher (shipped).
+
+    With z the student's logits, u the teacher's (clamped to ``[-teacher_clamp, teacher_clamp]``), p_t = sigmoid(u),
+    y the stored label (0 / 1 / ``IGNORE_INDEX``) and each tile's group (``GROUP_POS`` / ``GROUP_CLEAN`` /
+    ``GROUP_ANC``)::
+
+        KL(u, z) = BCEWithLogits(z, p_t) - BCEWithLogits(u, p_t)          # Bernoulli KL(p_t || p_s) >= 0, per pixel
+        V        = (y != IGN) & (group != ANC)
+        y_hat    = 1 where y = 1;  min(p_t, tau_clean) where y = 0        # soft_clean=False: y_hat = y
+        L_gt     = bce_w * mean_V BCEWithLogits(z, y_hat) + (1 - bce_w) * (1 - Dice_V(sigmoid(z), y))
+        L_anc    = mean over the ANC tiles' pixels of KL(u, z)
+        S        = POS tiles with max p_t >= 0.5 over their y in {1, IGN} pixels; there the pixels with
+                   y in {1, IGN}, p_t >= 0.5 and z < u
+        L_pos    = mean over S of KL(u, z)                                 # 0 when S is empty
+        L        = L_gt + lam_anchor * L_anc + lam_pos * L_pos
+
+    Dice is :class:`BCEDiceLoss`'s (batch-aggregated, on the hard label).  With ``soft_clean=False`` L_gt *is*
+    :class:`BCEDiceLoss` (anchors' pixels ignored), so bpD (hard targets, both weights 0) trains exactly p18's loss;
+    a weight of 0 adds nothing (its term is still computed for the logs when a teacher is given).
+    """
+
+    def __init__(self, tau_clean: float = TAU_CLEAN, lam_anchor: float = LAM_ANCHOR, lam_pos: float = LAM_POS,
+                 soft_clean: bool = True, teacher_clamp: float = TEACHER_CLAMP, smooth: float = 1.0,
+                 bce_weight: float = 0.5) -> None:
+        super().__init__()
+        if not 0.0 < float(tau_clean) < 1.0:
+            raise ValueError(f"tau_clean must be in (0, 1), got {tau_clean}")
+        if float(lam_anchor) < 0 or float(lam_pos) < 0:
+            raise ValueError(f"the KL weights must be >= 0, got {lam_anchor}, {lam_pos}")
+        self.base = BCEDiceLoss(smooth, bce_weight)
+        self.tau_clean, self.lam_anchor, self.lam_pos = float(tau_clean), float(lam_anchor), float(lam_pos)
+        self.soft_clean, self.teacher_clamp = bool(soft_clean), float(teacher_clamp)
+
+    @property
+    def needs_teacher(self) -> bool:
+        """Whether the training loss depends on the teacher (bpD's does not; its drift is still scored)."""
+        return self.soft_clean or self.lam_anchor > 0 or self.lam_pos > 0
+
+    def config(self) -> dict[str, Any]:
+        return {"tau_clean": self.tau_clean, "lam_anchor": self.lam_anchor, "lam_pos": self.lam_pos,
+                "soft_clean": self.soft_clean, "hard_targets": not self.soft_clean,
+                "teacher_clamp": self.teacher_clamp, "temperature": 1.0, "confirm_p": CONFIRM_P,
+                "bce_weight": self.base.bce_weight, "smooth": self.base.smooth}
+
+    @staticmethod
+    def kl(u: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        """Per-pixel Bernoulli KL(sigmoid(u) || sigmoid(z)) from logits (the teacher's *u*, the student's *z*)."""
+        p = torch.sigmoid(u)
+        bce = nn.functional.binary_cross_entropy_with_logits
+        return bce(z, p, reduction="none") - bce(u, p, reduction="none")
+
+    def terms(self, logits: torch.Tensor, target: torch.Tensor, group: torch.Tensor,
+              teacher_logits: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        """``{"loss", "gt", "anchor_kl", "pos_kl"}`` of one batch (*group*: one group per tile)."""
+        if teacher_logits is None and self.needs_teacher:
+            raise ValueError("this objective needs the teacher's logits")
+        g = torch.as_tensor(group, device=logits.device).view(-1, *([1] * (logits.dim() - 1)))
+        anc = (g == GROUP_ANC).expand_as(target)
+        ign = target == IGNORE_INDEX
+        u = None if teacher_logits is None else teacher_logits.detach().clamp(-self.teacher_clamp, self.teacher_clamp)
+        if not self.soft_clean:
+            l_gt = self.base(logits, torch.where(anc, torch.full_like(target, IGNORE_INDEX), target)
+                             if bool(anc.any()) else target)
+        else:
+            valid = ~ign & ~anc
+            w = valid.to(logits.dtype)
+            y = torch.where(valid, target, torch.zeros_like(target))
+            y_hat = torch.where(y >= 0.5, torch.ones_like(y), torch.clamp(torch.sigmoid(u), max=self.tau_clean))
+            per_px = nn.functional.binary_cross_entropy_with_logits(logits, y_hat, reduction="none")
+            bce = (per_px * w).sum() / w.sum().clamp(min=1.0)
+            dice = self.base.dice(torch.sigmoid(logits) * w, y)
+            l_gt = self.base.bce_weight * bce + (1.0 - self.base.bce_weight) * (1.0 - dice)
+        zero = logits.new_zeros(())
+        l_anc = l_pos = zero
+        if u is not None:
+            kl = self.kl(u, logits)
+            if bool(anc.any()):
+                l_anc = kl[anc].mean()
+            pt = torch.sigmoid(u)
+            cand = (g == GROUP_POS).expand_as(target) & ((target == 1.0) | ign)
+            conf = cand & (pt >= CONFIRM_P)
+            tile_ok = conf.flatten(1).any(dim=1).view(-1, *([1] * (logits.dim() - 1)))
+            sel = conf & tile_ok & (logits.detach() < u)
+            if bool(sel.any()):
+                l_pos = kl[sel].mean()
+        loss = l_gt
+        if self.lam_anchor:
+            loss = loss + self.lam_anchor * l_anc
+        if self.lam_pos:
+            loss = loss + self.lam_pos * l_pos
+        return {"loss": loss, "gt": l_gt, "anchor_kl": l_anc, "pos_kl": l_pos}
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor, group: torch.Tensor,  # noqa: D102
+                teacher_logits: torch.Tensor | None = None) -> torch.Tensor:
+        return self.terms(logits, target, group, teacher_logits)["loss"]
+
+
+def load_teacher(path: Path, base: int, expected_sha: str) -> tuple[nn.Module, dict[str, Any]]:
+    """p20 b': the frozen teacher (a SmokeUNet checkpoint, read only) -- refused unless its file's sha256 is exactly
+    *expected_sha* (the full 64 hex digits); ``eval()`` with every parameter frozen.  Returns it and its provenance."""
+    path = Path(path)
+    sha = _sha256(path)
+    if not expected_sha or sha != str(expected_sha).strip().lower():
+        raise ValueError(f"the teacher {path.name} has sha256 {sha}, not the expected {expected_sha!r}")
+    model = SmokeUNet(in_ch=3, base=base)
+    rec = load_init_weights(model, path, base)
+    model.eval()
+    for prm in model.parameters():
+        prm.requires_grad_(False)
+    return model, rec
+
+
+def _ranks(x: np.ndarray) -> np.ndarray:
+    _u, inv, counts = np.unique(x, return_inverse=True, return_counts=True)
+    start = np.cumsum(counts) - counts
+    return (start + (counts - 1) / 2.0)[inv]
+
+
+def anchor_drift(p_student: Sequence[float], p_teacher: Sequence[float], p_star: float = CONFIRM_P,
+                 quiet: float = QUIET_P, confirm: float = CONFIRM_P) -> dict[str, Any]:
+    """BPRIME_DESIGN §3.4: drift of the student from the teacher on anchor regions (per region: the max p over the
+    tile).  ``new_fire``: share of regions with p_s >= *p_star* and p_t < *quiet* (confident new fires on
+    teacher-quiet regions; ``new_fire_of_quiet`` the same among the quiet ones); ``lost_conf``: share with p_t >=
+    *confirm* and p_s < *p_star*; ``spearman``: rank correlation of the maxima (``None`` when one side is constant)."""
+    s, t = np.asarray(p_student, np.float64), np.asarray(p_teacher, np.float64)
+    n = int(len(s))
+    if n == 0:
+        return {"n": 0, "new_fire": None, "quiet": 0, "new_fire_of_quiet": None, "lost_conf": None,
+                "spearman": None, "mean_abs_diff": None}
+    is_quiet = t < quiet
+    new = (s >= p_star) & is_quiet
+    rs, rt = _ranks(s), _ranks(t)
+    sd = float(rs.std() * rt.std())
+    rho = float(((rs - rs.mean()) * (rt - rt.mean())).mean() / sd) if sd > 0 else None
+    return {"n": n, "new_fire": round(float(new.mean()), 6), "quiet": int(is_quiet.sum()),
+            "new_fire_of_quiet": round(float(new.sum() / is_quiet.sum()), 6) if is_quiet.any() else None,
+            "lost_conf": round(float(((t >= confirm) & (s < p_star)).mean()), 6),
+            "spearman": None if rho is None else round(rho, 6),
+            "mean_abs_diff": round(float(np.abs(s - t).mean()), 6),
+            "thresholds": {"p_star": p_star, "quiet": quiet, "confirm": confirm}}
 
 
 @dataclass
@@ -682,8 +860,19 @@ def evaluate_split(
     criterion: nn.Module,
     device: torch.device,
     threshold: float = 0.5,
+    *,
+    teacher: nn.Module | None = None,
+    anchor_loader: DataLoader | None = None,
 ) -> tuple[float, dict[str, float]]:
-    """Run one validation pass. Returns ``(mean_loss, metrics)``."""
+    """Run one validation pass. Returns ``(mean_loss, metrics)``.
+
+    p20 b' (*criterion* a :class:`DistillLoss`; *loader* and *anchor_loader* yield ``(x, y, group)``): returns
+    ``(val objective, metrics)`` -- the objective (BPRIME_DESIGN §3.4) is the mean over *loader*'s batches of L_gt +
+    lam_pos * L_pos plus lam_anchor x the mean over *anchor_loader*'s batches of L_anc (a weight of 0 adds nothing,
+    so bpD's objective is p18's val loss); *metrics* adds ``loss_gt``, ``kl_pos``, ``kl_anchor``, ``objective`` and
+    ``anchor_drift`` (:func:`anchor_drift` of the anchor tiles' maxima, student against *teacher*)."""
+    if isinstance(criterion, DistillLoss):
+        return _evaluate_distill(model, loader, criterion, device, threshold, teacher, anchor_loader)
     model.eval()
     accumulator = ConfusionAccumulator()
     total_loss, batches = 0.0, 0
@@ -695,6 +884,51 @@ def evaluate_split(
         batches += 1
         accumulator.update(torch.sigmoid(logits).float().cpu(), targets.float().cpu(), threshold)
     return (total_loss / max(batches, 1)), accumulator.metrics()
+
+
+@torch.no_grad()
+def _evaluate_distill(model: nn.Module, loader: DataLoader, criterion: DistillLoss, device: torch.device,
+                      threshold: float, teacher: nn.Module | None,
+                      anchor_loader: DataLoader | None) -> tuple[float, dict[str, Any]]:
+    model.eval()
+    accumulator = ConfusionAccumulator()
+    gt, pos_kl, batches = 0.0, 0.0, 0
+    for images, targets, groups in loader:
+        images = images.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
+        groups = groups.to(device)
+        u = teacher(images) if teacher is not None else None
+        logits = model(images)
+        t = criterion.terms(logits, targets, groups, u)
+        gt += float(t["gt"])
+        pos_kl += float(t["pos_kl"])
+        batches += 1
+        accumulator.update(torch.sigmoid(logits).float().cpu(), targets.float().cpu(), threshold)
+    anc_kl, anc_batches = 0.0, 0
+    p_s: list[np.ndarray] = []
+    p_t: list[np.ndarray] = []
+    if anchor_loader is not None and teacher is not None:
+        for images, targets, groups in anchor_loader:
+            images = images.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            groups = groups.to(device)
+            u = teacher(images)
+            logits = model(images)
+            anc_kl += float(criterion.terms(logits, targets, groups, u)["anchor_kl"])
+            anc_batches += 1
+            p_s.append(torch.sigmoid(logits).flatten(1).amax(dim=1).float().cpu().numpy())
+            p_t.append(torch.sigmoid(u).flatten(1).amax(dim=1).float().cpu().numpy())
+    val_gt, val_pos = gt / max(batches, 1), pos_kl / max(batches, 1)
+    val_anc = anc_kl / max(anc_batches, 1)
+    objective = val_gt
+    if criterion.lam_pos:
+        objective = objective + criterion.lam_pos * val_pos
+    if criterion.lam_anchor:
+        objective = objective + criterion.lam_anchor * val_anc
+    metrics: dict[str, Any] = dict(accumulator.metrics())
+    metrics.update(loss_gt=val_gt, kl_pos=val_pos, kl_anchor=val_anc, objective=objective,
+                   anchor_drift=anchor_drift(np.concatenate(p_s) if p_s else [], np.concatenate(p_t) if p_t else []))
+    return objective, metrics
 
 
 def plot_curves(history: list[dict[str, Any]], path: Path) -> None:
@@ -763,6 +997,8 @@ def train(
     select: str = "dice",
     synth_mix: float = 0.0,
     p18_test_mode: bool = False,
+    distill: dict[str, Any] | None = None,
+    bprime_test_mode: bool = False,
 ) -> dict[str, Any]:
     """Train the segmenter and save the best checkpoint.
 
@@ -809,6 +1045,17 @@ def train(
             candidate, and is recorded in the checkpoint (p18.py's chain of
             custody refuses such a checkpoint).  The pre-training gates
             (``real_frames.p18_gates``) are never waived.
+        distill: real_frames with a b' mix (bpD / bpKD) only, and required
+            there: ``teacher`` (checkpoint path), ``teacher_sha`` (its full
+            sha256), ``lam_anchor``, ``lam_pos``, ``tau_clean``,
+            ``hard_targets`` -- :class:`DistillLoss`'s settings.  bpD requires
+            hard targets and both weights 0; bpKD soft clean targets and
+            ``lam_anchor > 0``.  The b' gates (``real_frames.bprime_gates``) are
+            never waived; ``select`` must be ``"val_objective"``.
+        bprime_test_mode: b' mixes only (tests, toy runs): waives that the
+            teacher and the init are shipped (``SHIPPED_SHA256``); refuses an
+            ``out_path`` under a ``p20/models`` folder or named as a b'
+            candidate; recorded in the checkpoint.
 
     Returns:
         A summary dict with the best metrics, the history and timings.
@@ -817,14 +1064,19 @@ def train(
         raise ValueError(f"data_source must be 'synth', 'composite', 'composite_shards' or 'real_frames', "
                          f"got {data_source!r}")
     composite_like = data_source in {"composite", "composite_shards", "real_frames"}
-    if select not in {"dice", "val_loss"}:
-        raise ValueError(f"select must be 'dice' or 'val_loss', got {select!r}")
+    if select not in {"dice", "val_loss", "val_objective"}:
+        raise ValueError(f"select must be 'dice', 'val_loss' or 'val_objective', got {select!r}")
     if not 0.0 <= float(synth_mix) < 1.0:
         raise ValueError(f"synth_mix must be in [0, 1), got {synth_mix}")
     if not composite_like and (init_weights is not None or synth_mix):
         raise ValueError("init_weights and synth_mix are composite-run options")
     if p18_test_mode and data_source != "real_frames":
         raise ValueError("p18_test_mode is a real_frames (p18 mix) option")
+    if (bprime_test_mode or distill is not None or select == "val_objective") and data_source != "real_frames":
+        raise ValueError("distill, bprime_test_mode and select='val_objective' are real_frames (b' mix) options")
+    bprime = False
+    teacher = teacher_record = None
+    real_anc_val = anc_val_ds = anc_val_loader = None
     curve_path = Path(TRAINING_CURVE_PATH)
     if composite_like:
         out_path = Path(out_path)
@@ -888,7 +1140,16 @@ def train(
     elif data_source == "real_frames":
         # p7 (rulings 80 / 81): real exhaust frames, tiles cut as c_ver cuts them; the prereg's mix.  p18: plus the
         # r6c fakes and their r6cc backgrounds (v2 share 0, so only --synth-mix 0 agrees with it).
-        from .real_frames import P7_MIXES, P7_TILE, P18_MIN_FAKES, RealFrameTiles, p18_gates  # noqa: PLC0415
+        from .real_frames import (  # noqa: PLC0415
+            ANCHOR_VAL_TILES,
+            BPRIME_MIXES,
+            P7_MIXES,
+            P7_TILE,
+            P18_MIN_FAKES,
+            RealFrameTiles,
+            bprime_gates,
+            p18_gates,
+        )
 
         opts = dict(composite or {})
         mix_name = str(opts["mix"])
@@ -907,7 +1168,48 @@ def train(
             n_train, n_val = min(n_train, int(limit)), min(n_val, max(4, int(limit) // 4))
         n_synth, n_val_synth = int(round(n_train * v2)), int(round(n_val * v2))
         shares = {k: v for k, v in mix.items() if k != "v2"}
-        is_p18 = bool(shares.get("r6c") or shares.get("r6cc"))
+        bprime = mix_name in BPRIME_MIXES
+        bprime_record = None
+        if not bprime:
+            if distill is not None:
+                raise ValueError("distill is for the b' mixes only (bpD, bpKD)")
+            if bprime_test_mode:
+                raise ValueError("--bprime-test-mode is for the b' mixes only (bpD, bpKD)")
+            if select == "val_objective":
+                raise ValueError("select='val_objective' is the b' mixes' selection (bpD, bpKD)")
+        else:   # p20 b' (BPRIME_DESIGN §3, §8 T5)
+            if distill is None:
+                raise ValueError(f"the b' mixes need distill={{teacher, teacher_sha, lam_anchor, lam_pos, tau_clean, "
+                                 f"hard_targets}} (--distill-teacher, --distill-sha, ...) for {mix_name}")
+            hard = bool(distill.get("hard_targets"))
+            lam_a = float(distill.get("lam_anchor", LAM_ANCHOR))
+            lam_p = float(distill.get("lam_pos", LAM_POS))
+            tau = float(distill.get("tau_clean", TAU_CLEAN))
+            if mix_name == "bpD" and not (hard and lam_a == 0.0 and lam_p == 0.0):
+                raise ValueError(f"bpD requires --hard-targets --lam-anchor 0 --lam-pos 0 (got hard_targets={hard}, "
+                                 f"lam_anchor={lam_a}, lam_pos={lam_p})")
+            if mix_name == "bpKD" and (hard or lam_a <= 0.0):
+                raise ValueError(f"bpKD trains with soft clean targets and lam_anchor > 0 (got hard_targets={hard}, "
+                                 f"lam_anchor={lam_a})")
+            if select != "val_objective":
+                raise ValueError(f"the b' mixes select by val_objective (--select val_objective), not {select!r}")
+            out_parts = Path(out_path).resolve().parts
+            if bprime_test_mode and (any(a == "p20" and b == "models" for a, b in zip(out_parts, out_parts[1:]))
+                                     or Path(out_path).name.startswith("smoke_unet.candidate_bp")):
+                raise ValueError(f"--bprime-test-mode refuses to write a b' candidate: {out_path}")
+            gates = bprime_gates(opts["index"])   # §7.3: G7, G7b, G7d, G7e, QA sheets, realism gates, darkness audit
+            teacher, teacher_record = load_teacher(Path(distill["teacher"]), base, str(distill.get("teacher_sha")))
+            init_sha = _sha256(Path(init_weights)) if init_weights is not None else None
+            if not bprime_test_mode and (teacher_record["sha256"] != SHIPPED_SHA256 or init_sha != SHIPPED_SHA256):
+                raise ValueError(f"b' arms distil from and start at shipped (sha256 {SHIPPED_SHA256[:12]}...): teacher "
+                                 f"{teacher_record['sha256'][:12]}, init {str(init_sha)[:12]} (only "
+                                 f"--bprime-test-mode waives it)")
+            criterion_kwargs = {"tau_clean": tau, "lam_anchor": lam_a, "lam_pos": lam_p, "soft_clean": not hard}
+            n_anc_val = min(ANCHOR_VAL_TILES, max(4, int(limit) // 4)) if limit else ANCHOR_VAL_TILES
+            bprime_record = {"gates": gates, "test_mode": bool(bprime_test_mode), "mix": mix_name,
+                             "teacher_sha256": teacher_record["sha256"], "init_sha256": init_sha,
+                             "anchor_val_tiles": n_anc_val, "design": "p20/BPRIME_DESIGN.md"}
+        is_p18 = not bprime and bool(shares.get("r6c") or shares.get("r6cc"))
         p18_record = None
         if p18_test_mode and not is_p18:
             raise ValueError("--p18-test-mode is for the p18 mixes only")
@@ -923,14 +1225,25 @@ def train(
                                  f"at least {P18_MIN_FAKES}")
             p18_record = {"gates": gates, "n_fakes": n_fakes, "min_fakes": P18_MIN_FAKES,
                           "test_mode": bool(p18_test_mode)}
-        real_train = RealFrameTiles(opts["index"], "train", shares, n_train - n_synth, seed, kept=kept_doc["kept"])
-        real_val = RealFrameTiles(opts["index"], "val", shares, n_val - n_val_synth, seed + 1, kept=kept_doc["kept"],
-                                  resample=False)
+        if bprime:
+            real_train = RealFrameTiles(opts["index"], "train", shares, n_train, seed, kept=kept_doc["kept"],
+                                        return_group=True)
+            gt_shares = {k: v for k, v in shares.items() if k != "anc"}   # §3.4: the arm's GT shares, val sources
+            real_val = RealFrameTiles(opts["index"], "val", gt_shares, n_val, seed + 1, kept=kept_doc["kept"],
+                                      resample=False, return_group=True)
+            real_anc_val = RealFrameTiles(opts["index"], "val", {"anc": 1.0}, n_anc_val, seed + 2,
+                                          kept=kept_doc["kept"], resample=False, return_group=True)
+        else:
+            real_train = RealFrameTiles(opts["index"], "train", shares, n_train - n_synth, seed, kept=kept_doc["kept"])
+            real_val = RealFrameTiles(opts["index"], "val", shares, n_val - n_val_synth, seed + 1,
+                                      kept=kept_doc["kept"], resample=False)
         worker_init = _loader_worker_init if num_workers else None
         composite_train_manifest = {**real_train.manifest(), "mix": mix_name, "mix_shares": dict(mix),
                                     "kept_file": {"path": str(opts["kept"]), "sha256": _sha256(Path(opts["kept"])),
                                                   "n_kept": kept_doc.get("n_kept"), "toy": bool(kept_doc.get("toy"))},
                                     "p18": p18_record}
+        if bprime:
+            composite_train_manifest["bprime"] = bprime_record
         train_ds = real_train
         if n_synth:
             train_ds = MixedStream(real_train, SmokeSegDataset(dataset_root, "train", augment=True, cache=False,
@@ -946,6 +1259,10 @@ def train(
         val_digest = val_ds.digest()
         real_val_manifest = {**real_val.manifest(), "frozen_sha256": val_digest, "v2_tiles": n_val_synth,
                              "real_tiles": len(real_val)}
+        if bprime:   # §3.4: the frozen anchor-val tiles (bpKD's objective; both arms' drift)
+            anc_val_ds = freeze_tiles(real_anc_val, P7_TILE, num_workers,
+                                      multiprocessing_context=COMPOSITE_MP_CONTEXT if num_workers else None)
+            real_val_manifest["anchor_val"] = {**real_anc_val.manifest(), "frozen_sha256": anc_val_ds.digest()}
         logger.info("Froze %d p7 val tiles (%d v2) in %.1fs (sha256 %s).", len(val_ds), n_val_synth, val_seconds,
                     val_digest[:16])
     else:
@@ -964,6 +1281,8 @@ def train(
                                   drop_last=len(train_ds) > batch_size, worker_init_fn=worker_init,
                                   multiprocessing_context=COMPOSITE_MP_CONTEXT if num_workers else None)
         val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)   # in RAM
+        anc_val_loader = (DataLoader(anc_val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
+                          if anc_val_ds is not None else None)
     else:
         train_loader = DataLoader(
             train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers,
@@ -979,7 +1298,13 @@ def train(
     model = model.to(device)
     logger.info("SmokeUNet parameters: %s", f"{model.count_parameters():,}")
 
-    criterion = BCEDiceLoss()
+    if bprime:   # p20 b': the anti-churn objective against the frozen teacher
+        criterion = DistillLoss(**criterion_kwargs)
+        teacher = teacher.to(device)
+        logger.info("b' %s: teacher %s (sha256 %s), %s.", mix_name, distill["teacher"],
+                    teacher_record["sha256"][:16], criterion.config())
+    else:
+        criterion = BCEDiceLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _warmup_cosine(epochs, warmup_epochs))
 
@@ -995,6 +1320,10 @@ def train(
                     "run": {"epochs": int(epochs), "lr": float(lr), "warmup_epochs": int(warmup_epochs),
                             "batch_size": int(batch_size), "weight_decay": float(weight_decay), "seed": int(seed),
                             "patience": int(patience), "train_tiles_per_epoch": len(train_ds)}}
+        if bprime:   # the distill config and the teacher's sha (BPRIME_DESIGN §8 T5)
+            manifest["distill"] = {**criterion.config(), "teacher": teacher_record,
+                                   "objective": "L = L_gt + lam_anchor * L_anc + lam_pos * L_pos (BPRIME_DESIGN §3.2)",
+                                   "test_mode": bool(bprime_test_mode), "mix": mix_name}
         if isinstance(train_ds, MixedStream):
             synth_manifest = {}
             if manifest_path.is_file():
@@ -1016,6 +1345,7 @@ def train(
     history: list[dict[str, Any]] = []
     best_dice = -1.0
     best_loss = math.inf
+    best_objective = math.inf
     best_metrics: dict[str, float] = {}
     best_epoch = 0
     epochs_without_improvement = 0
@@ -1028,11 +1358,26 @@ def train(
         model.train()
         epoch_started = time.time()
         running, batches = 0.0, 0
-        for images, targets in train_loader:
-            images = images.to(device, non_blocking=True)
-            targets = targets.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
-            loss = criterion(model(images), targets)
+        term_sums = {"gt": 0.0, "anchor_kl": 0.0, "pos_kl": 0.0}
+        for batch in train_loader:
+            if bprime:   # (x, y, group); the teacher sees the identical tensor, without grad
+                images, targets, groups = batch
+                images = images.to(device, non_blocking=True)
+                targets = targets.to(device, non_blocking=True)
+                groups = groups.to(device)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.no_grad():
+                    u = teacher(images) if criterion.needs_teacher else None
+                terms = criterion.terms(model(images), targets, groups, u)
+                loss = terms["loss"]
+                for k in term_sums:
+                    term_sums[k] += float(terms[k].detach())
+            else:
+                images, targets = batch
+                images = images.to(device, non_blocking=True)
+                targets = targets.to(device, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
+                loss = criterion(model(images), targets)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             optimizer.step()
@@ -1042,7 +1387,14 @@ def train(
 
         train_loss = running / max(batches, 1)
         train_seconds = time.time() - epoch_started
-        val_loss, metrics = evaluate_split(model, val_loader, criterion, device, threshold)
+        extras: dict[str, Any] = {}
+        if bprime:
+            val_objective, metrics = evaluate_split(model, val_loader, criterion, device, threshold, teacher=teacher,
+                                                    anchor_loader=anc_val_loader)
+            extras = {k: metrics.pop(k) for k in ("loss_gt", "kl_pos", "kl_anchor", "objective", "anchor_drift")}
+            val_loss = extras["loss_gt"]
+        else:
+            val_loss, metrics = evaluate_split(model, val_loader, criterion, device, threshold)
 
         record = {
             "epoch": epoch,
@@ -1059,6 +1411,13 @@ def train(
             record["pos_source_tiles"] = real_train.source_counts()   # ruling 82: source-first sampling
             if real_train.alloc.get("n8r"):
                 record["n8r_origin_tiles"] = real_train.origin_counts()   # p8 amendment 2: 50 / 50 by origin
+        if bprime:   # §3.4: the objective's terms and the anchor drift, every epoch
+            record.update(val_objective=round(extras["objective"], 6), val_kl_pos=round(extras["kl_pos"], 6),
+                          val_kl_anchor=round(extras["kl_anchor"], 6), anchor_drift=extras["anchor_drift"],
+                          train_terms={k: round(v / max(batches, 1), 6) for k, v in term_sums.items()},
+                          groups=real_train.group_counts(), twin_draws=real_train.twin_draw_counts(),
+                          anc_origin_tiles=real_train.anchor_origin_counts(),
+                          polarity_tiles=real_train.polarity_counts()["tiles"])
         history.append(record)
         logger.info(
             "epoch %02d/%d  train %.4f  val %.4f  dice %.4f  iou %.4f  acc %.4f  P %.4f  R %.4f  (%.1fs)",
@@ -1066,7 +1425,9 @@ def train(
             metrics["pixel_accuracy"], metrics["precision"], metrics["recall"], record["seconds"],
         )
 
-        if select == "val_loss":
+        if select == "val_objective":
+            improved = extras["objective"] < best_objective - 1e-6
+        elif select == "val_loss":
             improved = val_loss < best_loss - 1e-6
         else:
             improved = metrics["dice"] > best_dice + 1e-4
@@ -1074,6 +1435,9 @@ def train(
             best_dice = metrics["dice"]
             best_loss = val_loss
             best_metrics = dict(metrics) if select == "dice" else {**metrics, "val_loss": round(val_loss, 6)}
+            if select == "val_objective":
+                best_objective = extras["objective"]
+                best_metrics.update(val_objective=round(best_objective, 6), anchor_drift=extras["anchor_drift"])
             best_epoch = epoch
             epochs_without_improvement = 0
             _save_checkpoint(model, out_path, base, best_metrics, manifest, epoch, history)
@@ -1081,7 +1445,7 @@ def train(
             epochs_without_improvement += 1
             if epochs_without_improvement >= patience:
                 logger.info("Early stop: val %s has not improved for %d epochs.",
-                            "loss" if select == "val_loss" else "Dice", patience)
+                            {"val_loss": "loss", "val_objective": "objective"}.get(select, "Dice"), patience)
                 break
 
     elapsed = time.time() - started
@@ -1102,6 +1466,11 @@ def train(
                         "init": init_record, "train_tiles_per_epoch": len(train_ds), "val_tiles": len(val_ds)})
         if best_epoch:
             summary["best_val_loss"] = round(best_loss, 6)
+            if select == "val_objective":
+                summary["best_val_objective"] = round(best_objective, 6)
+        if bprime:
+            summary.update(distill=manifest.get("distill"),
+                           anchor_val_sha256=real_val_manifest["anchor_val"]["frozen_sha256"])
         Path(out_path).with_suffix(".summary.json").write_text(json.dumps(summary, indent=1, default=str))
     logger.info(
         "Training finished in %.1fs. Best epoch %d -- dice %.4f, pixel acc %.4f, IoU %.4f.",
@@ -1178,18 +1547,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cver-share", type=float, default=None, help="share of c_ver region crops (default 0.5)")
     parser.add_argument("--init", type=str, default=None,
                         help="composite runs: start from this SmokeUNet checkpoint (read only) instead of random init")
-    parser.add_argument("--select", choices=("dice", "val_loss"), default="dice",
-                        help="keep the epoch with the best val Dice (default) or the lowest val loss")
+    parser.add_argument("--select", choices=("dice", "val_loss", "val_objective"), default="dice",
+                        help="keep the epoch with the best val Dice (default), the lowest val loss, or (b' mixes) the "
+                             "lowest val objective")
     parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
     parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
-    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B"), default=None,
+    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B", "bpD", "bpKD"),
+                        default=None,
                         help="real_frames: the prereg's mix (p8: with the index's N8 negatives; p18: with the "
-                             "index's r6c fakes and r6cc backgrounds, v2 share 0)")
+                             "index's r6c fakes and r6cc backgrounds, v2 share 0; b' bpD / bpKD: a b' index, "
+                             "with the distillation flags)")
     parser.add_argument("--real-train", type=int, default=4000, help="real_frames: tiles per epoch (v2 included)")
     parser.add_argument("--real-val", type=int, default=1000, help="real_frames: frozen val tiles (v2 included)")
     parser.add_argument("--p18-test-mode", action="store_true",
                         help="real_frames, p18 mixes: tests / toy runs only -- waives the 100-fake minimum, refuses "
                              "an --out under p18/models; the G7 / G7b / QA gates still apply")
+    parser.add_argument("--distill-teacher", type=str, default=None,
+                        help="b' (bpD / bpKD): the frozen teacher checkpoint (shipped; read only)")
+    parser.add_argument("--distill-sha", type=str, default=None,
+                        help="b': the teacher's expected sha256, all 64 hex digits (refused on a mismatch)")
+    parser.add_argument("--lam-anchor", type=float, default=None,
+                        help=f"b': weight of the two-sided KL on the anchors (default {LAM_ANCHOR}; bpD: 0)")
+    parser.add_argument("--lam-pos", type=float, default=None,
+                        help=f"b': weight of the up-only KL on confirmed plume pixels (default {LAM_POS}; bpD: 0)")
+    parser.add_argument("--tau-clean", type=float, default=None,
+                        help=f"b': cap of the soft clean target min(p_teacher, tau) (default {TAU_CLEAN})")
+    parser.add_argument("--hard-targets", action="store_true",
+                        help="b': hard GT targets on clean pixels, no soft clean target (bpD requires it)")
+    parser.add_argument("--bprime-test-mode", action="store_true",
+                        help="b' mixes: tests / toy runs only -- waives that the teacher and the init are shipped, "
+                             "refuses an --out under p20/models; the b' gates still apply")
     parser.add_argument("--synth-mix", type=float, default=0.0,
                         help="composite runs: share of each epoch drawn from the v2 smoke_synth train split at --data")
     return parser
@@ -1214,6 +1601,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                      "train": args.real_train, "val": args.real_val}
     elif args.real_index or args.real_kept or args.real_mix:
         raise SystemExit("--real-index / --real-kept / --real-mix are real_frames options")
+    distill = None
+    if args.real_mix in ("bpD", "bpKD"):
+        if not (args.distill_teacher and args.distill_sha):
+            raise SystemExit("--real-mix bpD / bpKD needs --distill-teacher and --distill-sha")
+        distill = {"teacher": args.distill_teacher, "teacher_sha": args.distill_sha,
+                   "lam_anchor": LAM_ANCHOR if args.lam_anchor is None else args.lam_anchor,
+                   "lam_pos": LAM_POS if args.lam_pos is None else args.lam_pos,
+                   "tau_clean": TAU_CLEAN if args.tau_clean is None else args.tau_clean,
+                   "hard_targets": bool(args.hard_targets)}
+    elif (args.distill_teacher or args.distill_sha or args.hard_targets or args.bprime_test_mode
+          or any(v is not None for v in (args.lam_anchor, args.lam_pos, args.tau_clean))):
+        raise SystemExit("--distill-teacher / --distill-sha / --lam-anchor / --lam-pos / --tau-clean / --hard-targets "
+                         "/ --bprime-test-mode are b' options (--real-mix bpD / bpKD)")
     if args.dataset == "composite":
         from .composite_dataset import DEFAULT_CACHE_DIR  # noqa: PLC0415
 
@@ -1241,6 +1641,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         select=args.select,
         synth_mix=args.synth_mix,
         p18_test_mode=args.p18_test_mode,
+        distill=distill,
+        bprime_test_mode=args.bprime_test_mode,
     )
     best = summary["best_metrics"]
     print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2, default=str))
