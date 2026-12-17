@@ -575,14 +575,21 @@ BPRIME_MIXES: dict[str, dict[str, float]] = {
              "n8": 0.048, "n8r": 0.096, "bgx": 0.08, "mined": 0.088, "anc": 0.20},
 }
 P7_MIXES.update(BPRIME_MIXES)
-#: p21 (P21_PLAN §3-§4): real YouTube train-side frames.  ``ytr``: a frame of a window the screeners called smoky
-#: (255 inside the graders' smoke cells where the teachers agree, 0 / ignore elsewhere); ``ytc``: a frame of a clean
-#: window (all 0).  Their source -- and ``group`` -- is the channel, ``yt:<channel_id>``.  They stay out of ``KINDS``
-#: and ``KIND_GROUP``, and their mix out of ``P7_MIXES``, so every earlier index, draw, manifest and golden digest is
-#: unchanged; :class:`RealFrameTiles` iterates ``TILE_KINDS`` (the p21 kinds last).
+#: p21 (P21_PLAN §3-§4, amendment A1): real YouTube train-side frames.  ``ytr``: a cell-sheet frame of a window the
+#: screeners called smoky (255 inside the graders' smoke cells where 2 of 3 teachers agree, 0 / ignore elsewhere);
+#: ``ytc``: a screening-sheet frame of a clean window (all 0).  Their source -- and ``group`` (the tile index's
+#: frame field) -- is the channel, ``yt:<channel_id>``.  They stay out of ``KINDS`` and ``KIND_GROUP``, and their mix
+#: out of ``P7_MIXES``, so every earlier index, draw, manifest and golden digest is unchanged; :class:`RealFrameTiles`
+#: iterates ``TILE_KINDS`` (the p21 kinds last).
 P21_KINDS = ("ytr", "ytc")
 TILE_KINDS = KINDS + P21_KINDS
-P21_KIND_GROUP: dict[str, int] = {"ytr": GROUP_POS, "ytc": GROUP_CLEAN}
+#: A1.6: a GT positive whose ignore pixels never enter the up-only KD term (ytr: its ignore band holds teacher false
+#: alarms) -- POS in every count and for L_gt; ``train_unet.DistillLoss`` takes only its label-255 pixels for L_pos.
+GROUP_POS_STRICT = 3
+#: The tile groups' families (POS / CLEAN / ANC): what counts, manifests and the darkness audit report.
+GROUP_FAMILY: dict[int, int] = {GROUP_POS: GROUP_POS, GROUP_CLEAN: GROUP_CLEAN, GROUP_ANC: GROUP_ANC,
+                                GROUP_POS_STRICT: GROUP_POS}
+P21_KIND_GROUP: dict[str, int] = {"ytr": GROUP_POS_STRICT, "ytc": GROUP_CLEAN}
 TILE_KIND_GROUP: dict[str, int] = {**KIND_GROUP, **P21_KIND_GROUP}
 #: P21_PLAN §4: ytc 0.25 and ytr 0.20; the other 0.55 goes to bpKD's kinds in bpKD's proportions.
 P21_YT_SHARES: dict[str, float] = {"ytr": 0.20, "ytc": 0.25}
@@ -931,7 +938,8 @@ class RealFrameTiles:
     smoky / clean window) is drawn by channel first (its ``source``, ``yt:<channel_id>``), then a frame of it; its
     geometry as a positive's (the DB-Net regions per ``GEOMETRY``, the other threshold's, then ``p21_fallback``: ytr's
     core box, ytc's crops around the teacher-max peak); its label is its mask (255 / ``MASK_IGNORE`` / 0, all 0 for
-    ytc) cut and resized as a positive's.  Groups: ytr POS, ytc CLEAN (``P21_KIND_GROUP``).
+    ytc) cut and resized as a positive's.  Groups: ytr ``GROUP_POS_STRICT`` (a POS whose ignore pixels stay out of
+    the up-only KD term), ytc CLEAN (``P21_KIND_GROUP``).
     """
 
     ignore_value = MASK_IGNORE
@@ -1065,7 +1073,8 @@ class RealFrameTiles:
         return ("anc", fi, crop, bool(rng.random() < 0.5), f"anc_{o}")
 
     def group_of(self, index: int) -> int:
-        """The tile's group (``TILE_KIND_GROUP``: POS / CLEAN / ANC = 0 / 1 / 2) in the current epoch's draws."""
+        """The tile's group (``TILE_KIND_GROUP``: POS / CLEAN / ANC / POS_STRICT = 0 / 1 / 2 / 3) in the current
+        epoch's draws."""
         return TILE_KIND_GROUP[self._plan[int(index)][0]]
 
     def set_epoch(self, epoch: int) -> None:
@@ -1116,7 +1125,7 @@ class RealFrameTiles:
 
     def group_counts(self) -> dict[str, int]:
         """b': tiles per group (POS / CLEAN / ANC) in the current epoch's draws."""
-        c = Counter(TILE_KIND_GROUP[kind] for kind, *_r in self._plan)
+        c = Counter(GROUP_FAMILY[TILE_KIND_GROUP[kind]] for kind, *_r in self._plan)
         return {GROUP_NAMES[g]: int(c.get(g, 0)) for g in sorted(GROUP_NAMES)}
 
     def yt_channel_counts(self) -> dict[str, dict[str, int]]:
@@ -1201,7 +1210,7 @@ class RealFrameTiles:
             out.update({
                 "bprime": idx.get("bprime"), "p18_index": idx.get("p18_index"), "return_group": self.return_group,
                 "groups": {"kinds": {GROUP_NAMES[g]: [k for k in KINDS if KIND_GROUP[k] == g]
-                                     + [k for k in P21_KINDS if P21_KIND_GROUP[k] == g and self.frames[k]]
+                                     + [k for k in P21_KINDS if GROUP_FAMILY[P21_KIND_GROUP[k]] == g and self.frames[k]]
                                      for g in GROUP_NAMES},
                            "tiles": self.group_counts()},
                 "polarity": self.polarity_counts(),
@@ -1221,7 +1230,8 @@ class RealFrameTiles:
                                "the channel); boxes: the DB-Net regions per GEOMETRY, else p21_fallback",
                 "yt_channel_frames": {k: {s: len(v) for s, v in sorted(self.yt_by_source[k].items())}
                                       for k in P21_KINDS},
-                "yt_channel_tiles": self.yt_channel_counts()})
+                "yt_channel_tiles": self.yt_channel_counts(),
+                "up_only_kd_strict": [k for k in P21_KINDS if P21_KIND_GROUP[k] == GROUP_POS_STRICT]})
         return out
 
     @property
@@ -2674,18 +2684,149 @@ def bprime_gates(index_path: str | Path) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 P21_SCHEMA = "asg.p21_index/1"
-P21_LABELS_SCHEMA = "asg.p21_labels/1"
+P21_LABELS_SCHEMA = "asg.p21_labels/2"          # A2: product-path teachers, A2.4 negatives
 P21_QA_SCHEMA = "asg.p21_label_qa/1"
+#: A1.4: the append-only log of every label-QA merge (``p21/_tools/sheets.py merge qa``): ``{"schema", "events":
+#: [{"round", "labels_sha256", "pass", "file" (a qa_r<N>.json beside the log), "sha256"}]}``.
+P21_QA_ROUNDS_SCHEMA = "asg.p21_label_qa_rounds/1"
 P21_PLAN_DOC = "p21/P21_PLAN.md"
 #: A ytc frame with no DB-Net region at either threshold is cut around its teacher-max peak (the spot the teachers
 #: like most on a frame graders called clean): square crops of side scale x the frame height, moved inside the frame.
 P21_PEAK_SCALES: tuple[float, ...] = (0.15, 0.3, 0.5)
 #: A ytr frame's fallback: the bbox of its 255 pixels + this share of its size each side (as ``pos``'s core box).
 P21_CORE_PAD = 0.10
+#: A1.3: §4.8's darkness audit on p21KD (its 5,000-tile epoch-1 train draw), after p18A's mix on the p18 index.
+P21_DARKNESS_TILES = 5000
+#: The gate files a p21 training run needs beside its index, made for that index (``index_sha256``).
+P21_GATE_FILES = {"audit": "darkness_audit_p21.json"}
+#: A1.5: the leak check's reference -- the only file under p19/E2 a training tool opens.
+E2_EXCLUDE_NAME = "E2_EXCLUDE.json"
+#: A1.5 extends E2_EXCLUDE.json (E2_DESIGN §7.3 lists ids, channels, clip sha256 and pHashes, no format) with a
+#: ``frame_phash`` section: ``{"scheme": E2X_PHASH_SCHEME, "frames": [{"ref": <id>, "ph": [hex x V], "dh": [hex x
+#: V]}]}`` -- r4gates hashlib2's 64-bit pHash and dHash (16 hex digits) of each variant of ``variants(gray, True)``
+#: (full, 0.8 and 0.6 centre crops, h-flip; :func:`hash_variants`) of every frame E2 screened or cut on the test and
+#: cal sides.  Every other string in the file is an id (video, channel, uploader) and is matched as one.
+E2X_PHASH_KEY = "frame_phash"
+E2X_PHASH_SCHEME = "hashlib2.variants(gray, flip=True)/v1"
+#: E2_DESIGN §7.2 (G7's thresholds): a match is pHash <= 10 and dHash <= 12 for one variant pair; the training side
+#: hashes ``variants(gray, False)``.
+LEAK_PH_MAX, LEAK_DH_MAX = 10, 12
+_YT_VIDEO_SOURCE = re.compile(r"^yt:([A-Za-z0-9_-]{11})$")
+_HASH_BITS = (np.uint64(1) << np.arange(63, -1, -1, dtype=np.uint64)).astype(np.uint64)
 
 
 class P21GateError(BPrimeGateError):
-    """The p21 index's pre-training gates failed (its b' base, its labels or their QA)."""
+    """The p21 index's pre-training gates failed (its b' base, its labels or their QA, the leak check, the darkness
+    audit)."""
+
+
+# -- pHash (r4gates/audit_code/hashlib2.py, ported verbatim) ------------------------------------------------- #
+
+def _pack64(bits: np.ndarray) -> int:
+    return int((bits.ravel().astype(np.uint64) * _HASH_BITS).sum())
+
+
+def phash64(gray: np.ndarray) -> int:
+    """hashlib2.ph: the 64-bit DCT pHash (32 x 32 area resize, top-left 8 x 8, > the median without DC)."""
+    s = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+    d = cv2.dct(s)[:8, :8]
+    return _pack64(d > np.median(d.ravel()[1:]))
+
+
+def dhash64(gray: np.ndarray) -> int:
+    """hashlib2.dh: the 64-bit difference hash (9 x 8 area resize, left < right)."""
+    s = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA).astype(np.float32)
+    return _pack64(s[:, 1:] > s[:, :-1])
+
+
+def hash_variants(gray: np.ndarray, flip: bool = False) -> list[tuple[int, int]]:
+    """hashlib2.variants: ``[(pHash, dHash)]`` of the frame, its 0.8 and 0.6 centre crops (and its h-flip)."""
+    def crop(f: float) -> np.ndarray:
+        h, w = gray.shape
+        ch, cw = int(h * f), int(w * f)
+        y, x = (h - ch) // 2, (w - cw) // 2
+        return gray[y:y + ch, x:x + cw]
+    vs = [gray, crop(0.8), crop(0.6)] + ([gray[:, ::-1].copy()] if flip else [])
+    return [(phash64(v), dhash64(v)) for v in vs]
+
+
+def _popcount64(x: np.ndarray) -> np.ndarray:
+    if hasattr(np, "bitwise_count"):
+        return np.bitwise_count(x)
+    b = np.unpackbits(np.ascontiguousarray(x).view(np.uint8).reshape(-1, 8), axis=1)
+    return b.sum(axis=1).reshape(x.shape)
+
+
+def _strings(o: Any) -> Iterable[str]:
+    if isinstance(o, str):
+        yield o
+    elif isinstance(o, Mapping):
+        for k, v in o.items():
+            yield str(k)
+            yield from _strings(v)
+    elif isinstance(o, (list, tuple)):
+        for v in o:
+            yield from _strings(v)
+
+
+def load_e2_exclude(path: str | Path) -> dict[str, Any]:
+    """E2_EXCLUDE.json for the A1.5 leak check: its ids (every string outside ``frame_phash``, lower-cased) and its
+    frame hashes (``ph`` / ``dh``: one entry per variant, ``row``: the frame).  Raises :class:`P21GateError` when the
+    file is missing or has no ``frame_phash`` section (the check cannot run)."""
+    p = Path(path)
+    if p.name != E2_EXCLUDE_NAME:
+        raise ValueError(f"{p}: the leak check reads {E2_EXCLUDE_NAME} only")
+    if not p.is_file():
+        raise P21GateError(f"{p} is missing: the leak check cannot run")
+    doc = json.loads(p.read_text())
+    sec = doc.get(E2X_PHASH_KEY)
+    if not isinstance(sec, dict) or sec.get("scheme") != E2X_PHASH_SCHEME or not isinstance(sec.get("frames"), list):
+        raise P21GateError(f"{p.name} has no {E2X_PHASH_KEY} section ({E2X_PHASH_SCHEME}): the pHash check cannot "
+                           "run")
+    refs: list[str] = []
+    ph: list[int] = []
+    dh: list[int] = []
+    row: list[int] = []
+    for i, fr in enumerate(sec["frames"]):
+        a, b = list(fr.get("ph") or []), list(fr.get("dh") or [])
+        if not a or len(a) != len(b):
+            raise ValueError(f"{p.name}: {E2X_PHASH_KEY} frame {i} has {len(a)} pHashes and {len(b)} dHashes")
+        refs.append(str(fr.get("ref")))
+        ph += [int(str(x), 16) for x in a]
+        dh += [int(str(x), 16) for x in b]
+        row += [i] * len(a)
+    ids = frozenset(s.strip().lower() for s in _strings({k: v for k, v in doc.items() if k != E2X_PHASH_KEY})
+                    if s.strip())
+    return {"file": str(p.resolve()), "sha256": RP._sha256(p), "refs": refs, "ph": np.array(ph, np.uint64),
+            "dh": np.array(dh, np.uint64), "row": np.array(row, np.int64), "ids": ids}
+
+
+def _leak_rows(hashes: Sequence[tuple[int, int]], ex: Mapping[str, Any]) -> list[int]:
+    """The E2_EXCLUDE frames one image matches (any variant pair: pHash <= LEAK_PH_MAX and dHash <= LEAK_DH_MAX)."""
+    if not len(ex["ph"]):
+        return []
+    hit = np.zeros(len(ex["ph"]), bool)
+    for a, b in hashes:
+        hit |= ((_popcount64(ex["ph"] ^ np.uint64(a)) <= LEAK_PH_MAX)
+                & (_popcount64(ex["dh"] ^ np.uint64(b)) <= LEAK_DH_MAX))
+    return sorted({int(r) for r in ex["row"][hit]})
+
+
+def _image_hashes(path: str | Path) -> list[tuple[int, int]]:
+    g = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if g is None:
+        raise OSError(f"unreadable {path}")
+    return hash_variants(g, False)
+
+
+def _known_youtube_ids(path: str | Path) -> tuple[frozenset, str]:
+    """p19's known-id sweep (``ids.youtube``; or a plain list of ids) and the file's sha256."""
+    p = Path(path)
+    d = json.loads(p.read_text())
+    ids = d if isinstance(d, list) else (d.get("ids") or {}).get("youtube")
+    if ids is None:
+        raise ValueError(f"{p}: no ids.youtube")
+    return frozenset(str(i) for i in ids), RP._sha256(p)
 
 
 def _p21_ref(fr: Mapping[str, Any]) -> str:
@@ -2704,35 +2845,65 @@ def p21_peak_boxes(xy: Sequence[float], shape: Sequence[int]) -> list[list[int]]
     return out
 
 
-def _p21_label_qa(labels_path: Path, qa_path: Path) -> tuple[dict[str, Any], str, str]:
-    """The labels and their passing QA record: ``(labels, labels sha256, qa sha256)``; raises P21GateError."""
+def _p21_label_qa(labels_path: Path, qa_path: Path) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """The labels and their label-QA record (A1.4): ``(labels, labels sha256, QA provenance)``.  *qa_path* is the
+    QA rounds log (``qa_rounds.json``): its rounds are 1..N with no gap, every round file beside it is in it and
+    unchanged, and the rounds made on these very labels all passed (at least one; a failed round is never outvoted
+    by a later pass).  Raises :class:`P21GateError` (``ValueError`` for wrong mask values)."""
     labels = json.loads(labels_path.read_text())
     if labels.get("schema") != P21_LABELS_SCHEMA:
         raise ValueError(f"{labels_path}: not p21 labels ({labels.get('schema')})")
     if (labels.get("mask_smoke"), labels.get("mask_ignore"), labels.get("mask_zero")) != (MASK_SMOKE, MASK_IGNORE, 0):
         raise ValueError(f"{labels_path} was made with other mask values ({labels.get('mask_smoke')}, "
                          f"{labels.get('mask_ignore')}, {labels.get('mask_zero')})")
-    qa = json.loads(qa_path.read_text())
     sha = RP._sha256(labels_path)
-    if qa.get("schema") != P21_QA_SCHEMA or qa.get("pass") is not True:
-        raise P21GateError(f"{qa_path.name}: the label QA did not pass ({qa.get('wrong')} / {qa.get('n')} wrong)")
-    if qa.get("labels_sha256") != sha:
-        raise P21GateError(f"{qa_path.name} was made on other labels ({str(qa.get('labels_sha256'))[:12]}, not "
-                           f"{sha[:12]})")
-    return labels, sha, RP._sha256(qa_path)
+    log = json.loads(qa_path.read_text())
+    if log.get("schema") != P21_QA_ROUNDS_SCHEMA:
+        raise P21GateError(f"{qa_path.name}: not a label-QA rounds log ({log.get('schema')})")
+    events = list(log.get("events") or [])
+    rounds = sorted({int(e["round"]) for e in events})
+    if rounds != list(range(1, len(rounds) + 1)):
+        raise P21GateError(f"{qa_path.name}: QA rounds {rounds} have a gap")
+    for e in events:
+        f = qa_path.parent / str(e["file"])
+        if not f.is_file() or RP._sha256(f) != e.get("sha256"):
+            raise P21GateError(f"{qa_path.name}: round {e['round']}'s {f.name} is missing or changed")
+        r = json.loads(f.read_text())
+        if (r.get("schema"), r.get("round"), r.get("labels_sha256"), r.get("pass")) != (
+                P21_QA_SCHEMA, e["round"], e.get("labels_sha256"), e.get("pass")):
+            raise P21GateError(f"{qa_path.name}: round {e['round']} disagrees with {f.name}")
+    listed = {str(e["file"]) for e in events}
+    unlisted = sorted(f.name for f in qa_path.parent.glob("qa_r*.json")
+                      if re.fullmatch(r"qa_r\d+\.json", f.name) and f.name not in listed)
+    if unlisted:
+        raise P21GateError(f"{qa_path.name} does not list the QA rounds {unlisted}")
+    mine = [e for e in events if e.get("labels_sha256") == sha]
+    if not mine:
+        raise P21GateError(f"no label-QA round was made on these labels ({sha[:12]})")
+    failed = sorted({int(e["round"]) for e in mine if e.get("pass") is not True})
+    if failed:
+        raise P21GateError(f"the label QA failed on these labels ({sha[:12]}) in round(s) {failed}: fix them, then "
+                           "sample a fresh round (P21_PLAN A1.4)")
+    return labels, sha, {"file": str(qa_path.resolve()), "sha256": RP._sha256(qa_path),
+                         "rounds": sorted({int(e["round"]) for e in mine})}
 
 
 def build_p21_index(bprime_index: str | Path, labels_path: str | Path, qa_path: str | Path, grids_dir: str | Path,
-                    out_path: str | Path, *, device: str | None = None, verify_sha: bool = True) -> dict[str, Any]:
-    """The p21 tile index (P21_PLAN §3-§4): a b' index's frames as they are, plus every ``labelled`` frame of the p21
-    labels (``p21/_tools/labels.py``: ``kind`` ytr / ytc, frame, mask, channel), whose label QA (*qa_path*, from
-    ``sheets.py merge qa``) passed on these very labels.
+                    out_path: str | Path, *, e2_exclude: str | Path, known_ids: str | Path, device: str | None = None,
+                    verify_sha: bool = True) -> dict[str, Any]:
+    """The p21 tile index (P21_PLAN §3-§4, amendment A1): a b' index's frames plus every ``labelled`` frame of the
+    p21 labels (``p21/_tools/labels.py``: ``kind`` ytr / ytc, frame, mask, channel), whose label QA (*qa_path*, the
+    rounds log of ``sheets.py merge qa``) passed on these very labels and never failed on them.
 
     * source and ``group`` = ``yt:<channel_id>``; split = :func:`p7_split` of it (by channel);
     * ``boxes``: ytr -- the DB-Net regions (``GEOMETRY``, ``MIN_BLOCKS``) holding a 255 pixel; ytc -- every DB-Net
       region (the proposals c_ver would put to the confirmer on that clean frame);
     * ``p21_fallback``: ytr -- the 255 pixels' bbox + 10 %; ytc -- :func:`p21_peak_boxes` around the teacher-max peak;
     * a ytr frame with no 255 pixel is left out (counted); a ytc mask with a 255 pixel is refused.
+    Leakage (A1.5), recorded in ``p21.leak``: a yt video already in the b' index or in *known_ids* (p19's sweep) is
+    left out; every yt frame and every b' frame (its image, and a fake's background) is pHashed against
+    *e2_exclude* (:func:`load_e2_exclude`) -- a yt video with a matching frame or an id / channel in it is left out
+    whole, a b' frame matching (or whose ``yt:`` source is in it) is left out.  Test always wins.
     DB-Net grids (``yt:<video_id>/w<k>_f<j>``) in *grids_dir* must have been made on these very frames
     (``R6C_GRID_RECORD``); missing ones are computed."""
     base_path, labels_path, qa_path = Path(bprime_index), Path(labels_path), Path(qa_path)
@@ -2743,11 +2914,50 @@ def build_p21_index(bprime_index: str | Path, labels_path: str | Path, qa_path: 
         raise ValueError(f"{bprime_index}: not a b' index (p21 builds on the b' index)")
     if base.get("p21") is not None or any(f["kind"] in P21_KINDS for f in base["frames"]):
         raise ValueError(f"{bprime_index} already holds p21 frames: give the b' index")
-    labels, labels_sha, qa_sha = _p21_label_qa(labels_path, qa_path)
+    labels, labels_sha, qa_info = _p21_label_qa(labels_path, qa_path)
+    ex = load_e2_exclude(e2_exclude)
+    known, known_sha = _known_youtube_ids(known_ids)
     items = sorted((fid, fr) for fid, fr in labels["frames"].items() if fr.get("status") == "labelled")
     unknown = sorted({fr.get("kind") for _fid, fr in items} - set(P21_KINDS))
     if unknown:
         raise ValueError(f"{labels_path}: unknown kinds {unknown}")
+    # -- A1.5 leakage: known ids, then E2_EXCLUDE's ids and frame pHashes (test wins) -------------------------
+    base_vids = {m.group(1) for f in base["frames"] for m in [_YT_VIDEO_SOURCE.match(str(f.get("source", "")))] if m}
+    video_drop: dict[str, str] = {}
+    e2_refs: dict[str, list[str]] = {}
+    for _fid, fr in items:
+        v, ch = str(fr["video_id"]), str(fr["channel_id"])
+        why = ("base_index" if v in base_vids else "known_id" if v in known else "e2_id" if v.lower() in ex["ids"]
+               else "e2_channel" if ch.lower() in ex["ids"] else None)
+        if why and v not in video_drop:
+            video_drop[v] = why
+    for fid, fr in items:
+        if str(fr["video_id"]) in video_drop:
+            continue
+        rows = _leak_rows(_image_hashes(fr["path"]), ex)
+        if rows:
+            video_drop[str(fr["video_id"])] = "e2_phash"
+            e2_refs[fid] = [ex["refs"][r] for r in rows]
+    img_hit: dict[str, list[str]] = {}
+    images = sorted({str(p) for f in base["frames"] for p in (f.get("path"), f.get("background")) if p})
+    for pth in images:
+        rows = _leak_rows(_image_hashes(pth), ex)
+        if rows:
+            img_hit[pth] = [ex["refs"][r] for r in rows]
+    kept_base: list[dict[str, Any]] = []
+    base_drop: dict[str, str] = {}
+    for f in base["frames"]:
+        m = _YT_VIDEO_SOURCE.match(str(f.get("source", "")))
+        why = ("e2_id" if m and m.group(1).lower() in ex["ids"]
+               else "e2_phash" if str(f.get("path")) in img_hit or (f.get("background") and str(f["background"])
+                                                                    in img_hit) else None)
+        if why:
+            base_drop[f"{f['kind']}:{f['id']}"] = why
+        else:
+            kept_base.append(f)
+    p21_drop = {fid: video_drop[str(fr["video_id"])] for fid, fr in items if str(fr["video_id"]) in video_drop}
+    items = [(fid, fr) for fid, fr in items if fid not in p21_drop]
+    # -- the yt frames ------------------------------------------------------------------------------------------
     shas = _fresh_grids(grids_dir, {_p21_ref(fr): Path(fr["path"]) for _fid, fr in items}, device)
     counts: Counter = Counter()
     new: list[dict[str, Any]] = []
@@ -2788,12 +2998,30 @@ def build_p21_index(bprime_index: str | Path, labels_path: str | Path, qa_path: 
                     "smoke_px": int(smoke.sum()), "ignore_px": int((m == MASK_IGNORE).sum())})
         counts[kind] += 1
         counts[f"{kind}_fallback_only"] += int(not any(boxes.values()))
-    frames = list(base["frames"]) + new
+    empty = [k for k in P21_KINDS if not counts[k]]
+    if empty:
+        raise ValueError(f"no {empty} frame is left after the leak check and the labels")
+    frames = kept_base + new
     by = Counter((f["kind"], f["split"]) for f in frames)
+    leak = {"rule": "P21_PLAN A1.5: yt videos in the b' index or known_ids out; every yt and b' frame pHashed "
+                    "against E2_EXCLUDE (variants(gray, False) vs its stored variants; a yt video with a match, or "
+                    "an id / channel in it, out whole; a matching b' frame out) -- test wins",
+            "e2_exclude": {"file": ex["file"], "sha256": ex["sha256"], "frames": len(ex["refs"]),
+                           "hashes": int(len(ex["ph"])), "ids": len(ex["ids"]), "scheme": E2X_PHASH_SCHEME},
+            "known_ids": {"file": str(Path(known_ids).resolve()), "sha256": known_sha, "youtube": len(known)},
+            "base_video_ids": len(base_vids), "match": {"ph_max": LEAK_PH_MAX, "dh_max": LEAK_DH_MAX},
+            "checked": {"yt_frames": len(items) + len(p21_drop), "base_frames": len(base["frames"]),
+                        "base_images": len(images)},
+            "dropped": {"yt_videos": dict(Counter(video_drop.values())), "yt_frames": dict(Counter(p21_drop.values())),
+                        "base_frames": dict(Counter(base_drop.values()))},
+            "dropped_ids": {"yt_videos": dict(sorted(video_drop.items())),
+                            "base_frames": dict(sorted(base_drop.items())),
+                            "e2_refs": {**e2_refs, **dict(sorted(img_hit.items()))}},
+            "frames_after": len(frames)}
     p21 = {"schema": P21_SCHEMA, "plan": P21_PLAN_DOC, "kinds": list(P21_KINDS),
            "labels": {"file": str(labels_path.resolve()), "sha256": labels_sha, "rule": labels.get("rule"),
                       "thresholds": labels.get("thresholds")},
-           "label_qa": {"file": str(qa_path.resolve()), "sha256": qa_sha},
+           "label_qa": qa_info, "leak": leak,
            "grids": str(Path(grids_dir).resolve()), "grid_key": "yt:<video_id>/w<k>_f<j>",
            "split_key": "p7_split(yt:<channel_id>): by channel", "group": "yt:<channel_id>",
            "fallback": {"ytr": f"the 255 pixels' bbox + {P21_CORE_PAD:g} each side",
@@ -2804,7 +3032,7 @@ def build_p21_index(bprime_index: str | Path, labels_path: str | Path, qa_path: 
                         for k, s in sorted(by) if k in P21_KINDS}}
     res = {k: v for k, v in base.items() if k not in ("frames", "counts", "by_kind_split", "sources")}
     res.update(bprime_index={"file": str(base_path.resolve()), "sha256": RP._sha256(base_path),
-                             "frames": len(base["frames"])},
+                             "frames": len(base["frames"]), "frames_kept": len(kept_base)},
                p21=p21, counts={**base.get("counts", {}), **dict(counts)},
                by_kind_split={f"{k}:{s}": n for (k, s), n in sorted(by.items())},
                sources={f"{k}:{s}": len({f['source'] for f in frames if f['kind'] == k and f['split'] == s})
@@ -2815,17 +3043,55 @@ def build_p21_index(bprime_index: str | Path, labels_path: str | Path, qa_path: 
     return {k: v for k, v in res.items() if k != "frames"}
 
 
+def p21_darkness_audit_record(index_path: str | Path, p18_index: str | Path, kept_path: str | Path,
+                              out_path: str | Path | None = None, *, n: int = DARKNESS_AUDIT_N,
+                              seed: int = DARKNESS_AUDIT_SEED, tiles_seed: int = DARKNESS_TILES_SEED) -> dict[str, Any]:
+    """A1.3, the p21 gate file ``darkness_audit_p21.json`` (default: beside the index): §4.8's :func:`darkness_audit`
+    of p18A's mix on *p18_index* first, then of p21KD on the p21 index -- each on its train split's epoch-1 draw
+    (p18A ``DARKNESS_AUDIT_TILES``, p21KD ``P21_DARKNESS_TILES`` tiles, seed *tiles_seed*, the positives of
+    *kept_path*).  The bar is enforced only if p18A's own mix fails it (§4.8)."""
+    kept = json.loads(Path(kept_path).read_text())["kept"]
+    results: dict[str, Any] = {}
+    for name, ip, mix, length in (("p18A", p18_index, P7_MIXES["p18A"], DARKNESS_AUDIT_TILES["p18A"]),
+                                  ("p21KD", index_path, P21_MIXES["p21KD"], P21_DARKNESS_TILES)):
+        shares = {k: v for k, v in mix.items() if k != "v2"}
+        tiles = RealFrameTiles(ip, "train", shares, length, int(tiles_seed), kept=kept)
+        results[name] = {**darkness_audit(tiles, n, seed), "shares": dict(mix), "length": length,
+                         "index_sha256": RP._sha256(Path(ip))}
+    lo, hi = DARKNESS_BAR
+    p18 = results["p18A"]["darkness_auc"]
+    enforced = p18 is None or not lo <= p18 <= hi
+    auc = results["p21KD"]["darkness_auc"]
+    ok = (not enforced) or (auc is not None and lo <= auc <= hi)
+    doc = {"schema": "asg.p21_darkness_audit/1", "index": str(Path(index_path).resolve()),
+           "index_sha256": RP._sha256(Path(index_path)),
+           "p18_index": {"file": str(Path(p18_index).resolve()), "sha256": RP._sha256(Path(p18_index))},
+           "kept": {"file": str(Path(kept_path).resolve()), "sha256": RP._sha256(Path(kept_path))},
+           "n": int(n), "seed": int(seed), "tiles_seed": int(tiles_seed), "epoch": DARKNESS_AUDIT_EPOCH,
+           "bar": list(DARKNESS_BAR), "results": results, "enforced": bool(enforced), "pass": bool(ok),
+           "rule": "BPRIME_DESIGN 4.8 on p21KD (P21_PLAN A1.3): the bar is enforced only if p18A's own mix fails it"}
+    doc = json.loads(json.dumps(doc))
+    out = Path(out_path) if out_path else Path(index_path).parent / P21_GATE_FILES["audit"]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(doc, indent=1))
+    return doc
+
+
 def p21_gates(index_path: str | Path) -> dict[str, Any]:
     """The p21 index's pre-training gates: its b' base index is the very file it was built on and passes every b'
-    gate (:func:`bprime_gates`); its labels and label-QA files are unchanged, and the QA passed on those labels.
-    Raises :class:`P21GateError`; returns the gates' provenance."""
+    gate (:func:`bprime_gates`); its labels are unchanged and the label QA, read from the QA rounds log as it is now,
+    passed on them and never failed on them (A1.4); the leak check ran on this index (its ``p21.leak`` record holds
+    exactly these frames) against the E2_EXCLUDE.json that exists now (A1.5); the darkness audit
+    (``darkness_audit_p21.json``) was made for this index and passes (A1.3).  Raises :class:`P21GateError`; returns
+    the gates' provenance."""
     ip = Path(index_path)
+    sha = RP._sha256(ip)
     idx = json.loads(ip.read_text())
     p = idx.get("p21")
     if p is None:
         raise P21GateError(f"{ip.name}: not a p21 index")
     errs: list[str] = []
-    out: dict[str, Any] = {"index_sha256": RP._sha256(ip)}
+    out: dict[str, Any] = {"index_sha256": sha}
     bp = Path((idx.get("bprime_index") or {}).get("file") or "")
     if not bp.is_file() or RP._sha256(bp) != idx["bprime_index"].get("sha256"):
         errs.append(f"the b' index {bp} is missing or differs from the one the p21 index was built on")
@@ -2837,14 +3103,49 @@ def p21_gates(index_path: str | Path) -> dict[str, Any]:
     lp, qp = Path(p["labels"]["file"]), Path(p["label_qa"]["file"])
     if not lp.is_file() or RP._sha256(lp) != p["labels"]["sha256"]:
         errs.append(f"the labels {lp.name} are missing or changed since the index was built")
-    elif not qp.is_file() or RP._sha256(qp) != p["label_qa"]["sha256"]:
-        errs.append(f"the label QA {qp.name} is missing or changed since the index was built")
+    elif not qp.is_file():
+        errs.append(f"the label-QA rounds log {qp.name} is missing")
     else:
         try:
-            _p21_label_qa(lp, qp)
-            out["label_qa"] = {"file": str(qp.resolve()), "sha256": p["label_qa"]["sha256"]}
+            out["label_qa"] = _p21_label_qa(lp, qp)[2]
         except (P21GateError, ValueError) as exc:
             errs.append(str(exc))
+    lk = p.get("leak")
+    if not isinstance(lk, dict):
+        errs.append("the leak check (A1.5) has not run on this index: rebuild it with --e2-exclude / --known-ids")
+    else:
+        ef = Path(lk["e2_exclude"]["file"])
+        if ef.name != E2_EXCLUDE_NAME or not ef.is_file() or RP._sha256(ef) != lk["e2_exclude"]["sha256"]:
+            errs.append(f"{ef.name} is missing or changed since the leak check: rebuild the index")
+        elif lk.get("frames_after") != len(idx["frames"]):
+            errs.append("the index's frames are not the ones the leak check kept")
+        else:
+            out["leak"] = {"e2_exclude": lk["e2_exclude"], "dropped": lk["dropped"]}
+    ap_ = ip.parent / P21_GATE_FILES["audit"]
+    if not ap_.is_file():
+        errs.append(f"{ap_.name} missing (real_frames p21 audit)")
+    else:
+        au = json.loads(ap_.read_text())
+        res = au.get("results") or {}
+        if au.get("index_sha256") != sha:
+            errs.append(f"{ap_.name} was made for another index ({str(au.get('index_sha256'))[:12]})")
+        elif any(not isinstance(res.get(m), dict) or res[m].get("darkness_auc") is None for m in ("p18A", "p21KD")):
+            errs.append(f"{ap_.name} lacks p18A or p21KD")
+        elif res["p21KD"].get("shares") != P21_MIXES["p21KD"]:
+            errs.append(f"{ap_.name}: p21KD was audited on other shares than P21_MIXES")
+        else:
+            lo, hi = DARKNESS_BAR
+            enforced = not lo <= res["p18A"]["darkness_auc"] <= hi
+            if bool(au.get("enforced")) != enforced:
+                errs.append(f"{ap_.name}: the enforced flag contradicts p18A's AUC")
+            elif enforced and not lo <= res["p21KD"]["darkness_auc"] <= hi:
+                errs.append(f"the darkness AUC of p21KD ({res['p21KD']['darkness_auc']}) is outside "
+                            f"{list(DARKNESS_BAR)}, enforced because p18A's mix fails it")
+            elif au.get("pass") is not True:
+                errs.append(f"{ap_.name} is not recorded as passed")
+            else:
+                out["darkness"] = {"file": str(ap_.resolve()), "sha256": RP._sha256(ap_), "enforced": enforced,
+                                   **{m: res[m]["darkness_auc"] for m in ("p18A", "p21KD")}}
     if errs:
         raise P21GateError(f"{ip.name}: " + "; ".join(errs))
     return out
@@ -2969,10 +3270,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     a = p21s.add_parser("index", help="the p21 tile index: the b' index's frames plus the labelled ytr / ytc frames")
     a.add_argument("--bprime", required=True, help="the b' tile index (its frames are kept as they are)")
     a.add_argument("--labels", required=True, help="p21 labels.json (p21/_tools/labels.py build)")
-    a.add_argument("--qa", required=True, help="the passing label QA of these labels (p21/_tools/sheets.py merge qa)")
+    a.add_argument("--qa", required=True, help="the label-QA rounds log, qa_rounds.json (p21/_tools/sheets.py merge "
+                                                "qa): these labels passed and never failed")
     a.add_argument("--grids", required=True, help="DB-Net grids of the yt frames (yt:<video_id>/w<k>_f<j>)")
+    a.add_argument("--e2-exclude", required=True, help=f"p19/E2/{E2_EXCLUDE_NAME} (A1.5 leak check; read only)")
+    a.add_argument("--known-ids", required=True, help="p19/dedup/known_ids.json (A1.5: yt videos already held)")
     a.add_argument("--out", required=True)
     a.add_argument("--device", default=None)
+    a = p21s.add_parser("audit", help="A1.3: the darkness audit of p21KD (after p18A's mix), beside the p21 index")
+    a.add_argument("--index", required=True, help="the p21 tile index")
+    a.add_argument("--p18-index", required=True)
+    a.add_argument("--kept", required=True, help="the QA-kept positives (real_frames kept)")
+    a.add_argument("--out", default=None, help=f"default: the index's folder / {P21_GATE_FILES['audit']}")
+    a.add_argument("--n", type=int, default=DARKNESS_AUDIT_N)
+    a.add_argument("--seed", type=int, default=DARKNESS_AUDIT_SEED)
+    a.add_argument("--tiles-seed", type=int, default=DARKNESS_TILES_SEED)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.cmd == "grids":
@@ -2998,7 +3310,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = make_r6c_qa(args.index, args.out, n=args.n, seed=args.seed)
     elif args.cmd == "p21":
         try:
-            res = build_p21_index(args.bprime, args.labels, args.qa, args.grids, args.out, device=args.device)
+            if args.p21cmd == "index":
+                res = build_p21_index(args.bprime, args.labels, args.qa, args.grids, args.out,
+                                      e2_exclude=args.e2_exclude, known_ids=args.known_ids, device=args.device)
+            else:
+                res = p21_darkness_audit_record(args.index, args.p18_index, args.kept, args.out, n=args.n,
+                                                seed=args.seed, tiles_seed=args.tiles_seed)
+                res = {k: v for k, v in res.items() if k != "results"} | {
+                    "darkness_auc": {m: r["darkness_auc"] for m, r in res["results"].items()}}
         except P21GateError as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 3

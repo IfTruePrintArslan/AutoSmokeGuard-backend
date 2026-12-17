@@ -53,8 +53,13 @@ on frozen anchor-val tiles every epoch; the gates (``real_frames.bprime_gates``)
 ``--real-mix p21KD`` (P21_PLAN §4) is bpKD on a ``real_frames p21 index`` (the b' index plus the real YouTube
 train-side frames, ``ytr`` / ``ytc``): ytc 0.25, ytr 0.20, the other 0.55 bpKD's kinds in bpKD's proportions
 (``real_frames.P21_MIXES``), the same objective, flags and selection; its gates (``real_frames.p21_gates``: the b'
-base index's gates, the labels' passing QA) are never waived, and ``--bprime-test-mode`` also refuses an ``--out``
-under ``p21/models``.
+base index's gates, the labels' QA passed and never failed, the E2_EXCLUDE leak check, the p21KD darkness audit) are
+never waived, and ``--bprime-test-mode`` also refuses an ``--out`` under ``p21/models``.  On ytr tiles
+(``GROUP_POS_STRICT``) the up-only KL covers label-255 pixels only, never ignore (P21_PLAN A1.6).
+
+bpKD and p21KD run the design's schedule (BPRIME_DESIGN §3.3, P21_PLAN A1.7): ``RUN_DESIGN`` -- lr 1e-4, 8 epochs,
+warmup 1, patience 1000, 5,000 tiles an epoch -- by default; another value needs ``--override-design``, and the
+design, the effective values and the overrides go into the checkpoint's ``bprime.run_design``.
 
 Ignore band (composite round 4): a composite mask may mark pixels the smoke
 touched too faintly to call either way with :data:`MASK_IGNORE`.  A dataset
@@ -111,8 +116,15 @@ COMPOSITE_MP_CONTEXT = "forkserver"
 MASK_IGNORE = 100
 #: Target-tensor value of an ignored pixel: no loss, not counted in any metric.
 IGNORE_INDEX = 255.0
-#: p20 b' tile groups (= ``real_frames.GROUP_*``): GT positives, GT clean, unlabelled anchors.
-GROUP_POS, GROUP_CLEAN, GROUP_ANC = 0, 1, 2
+#: p20 b' tile groups (= ``real_frames.GROUP_*``): GT positives, GT clean, unlabelled anchors; p21 (A1.6): a GT
+#: positive whose ignore pixels never enter the up-only KL (ytr).
+GROUP_POS, GROUP_CLEAN, GROUP_ANC, GROUP_POS_STRICT = 0, 1, 2, 3
+#: BPRIME_DESIGN §3.3 / P21_PLAN A1.7: the schedule bpKD and p21KD run unless ``--override-design``.
+RUN_DESIGN: dict[str, float | int] = {"lr": 1e-4, "epochs": 8, "warmup_epochs": 1, "patience": 1000,
+                                      "train_tiles": 5000}
+DESIGN_MIXES = ("bpKD", "p21KD")
+#: The CLI's defaults for every other run (unchanged).
+RUN_LEGACY: dict[str, float | int] = {"lr": 1e-3, "epochs": 60, "warmup_epochs": 3, "patience": 10, "train_tiles": 4000}
 #: p20 b' (BPRIME_DESIGN §3.3): the clean-target cap, the anchor and up-only KL weights, the teacher-logit clamp, and
 #: shipped's p* (a POS tile shipped confirms; the drift's thresholds).
 TAU_CLEAN, LAM_ANCHOR, LAM_POS, TEACHER_CLAMP = 0.1, 1.0, 0.5, 9.0
@@ -634,15 +646,17 @@ class DistillLoss(nn.Module):
 
     With z the student's logits, u the teacher's (clamped to ``[-teacher_clamp, teacher_clamp]``), p_t = sigmoid(u),
     y the stored label (0 / 1 / ``IGNORE_INDEX``) and each tile's group (``GROUP_POS`` / ``GROUP_CLEAN`` /
-    ``GROUP_ANC``)::
+    ``GROUP_ANC`` / ``GROUP_POS_STRICT``; a strict POS is a POS everywhere but in S)::
 
         KL(u, z) = BCEWithLogits(z, p_t) - BCEWithLogits(u, p_t)          # Bernoulli KL(p_t || p_s) >= 0, per pixel
         V        = (y != IGN) & (group != ANC)
         y_hat    = 1 where y = 1;  min(p_t, tau_clean) where y = 0        # soft_clean=False: y_hat = y
         L_gt     = bce_w * mean_V BCEWithLogits(z, y_hat) + (1 - bce_w) * (1 - Dice_V(sigmoid(z), y))
         L_anc    = mean over the ANC tiles' pixels of KL(u, z)
-        S        = POS tiles with max p_t >= 0.5 over their y in {1, IGN} pixels; there the pixels with
-                   y in {1, IGN}, p_t >= 0.5 and z < u
+        C        = y in {1, IGN} on POS tiles; y = 1 only on POS_STRICT tiles (P21_PLAN A1.6: ytr's ignore band
+                   holds teacher false alarms)
+        S        = POS / POS_STRICT tiles with max p_t >= 0.5 over C; there the pixels of C with p_t >= 0.5 and
+                   z < u
         L_pos    = mean over S of KL(u, z)                                 # 0 when S is empty
         L        = L_gt + lam_anchor * L_anc + lam_pos * L_pos
 
@@ -709,7 +723,9 @@ class DistillLoss(nn.Module):
             if bool(anc.any()):
                 l_anc = kl[anc].mean()
             pt = torch.sigmoid(u)
-            cand = (g == GROUP_POS).expand_as(target) & ((target == 1.0) | ign)
+            loose = (g == GROUP_POS).expand_as(target)
+            strict = (g == GROUP_POS_STRICT).expand_as(target)
+            cand = (loose & ((target == 1.0) | ign)) | (strict & (target == 1.0))
             conf = cand & (pt >= CONFIRM_P)
             tile_ok = conf.flatten(1).any(dim=1).view(-1, *([1] * (logits.dim() - 1)))
             sel = conf & tile_ok & (logits.detach() < u)
@@ -1005,6 +1021,7 @@ def train(
     p18_test_mode: bool = False,
     distill: dict[str, Any] | None = None,
     bprime_test_mode: bool = False,
+    override_design: bool = False,
 ) -> dict[str, Any]:
     """Train the segmenter and save the best checkpoint.
 
@@ -1062,6 +1079,10 @@ def train(
             teacher and the init are shipped (``SHIPPED_SHA256``); refuses an
             ``out_path`` under a ``p20/models`` folder or named as a b'
             candidate; recorded in the checkpoint.
+        override_design: bpKD / p21KD only: allows a schedule other than
+            ``RUN_DESIGN`` (lr, epochs, warmup, patience, train tiles); without
+            it such a run is refused (outside ``bprime_test_mode``).  The
+            design, the effective values and the overrides are recorded.
 
     Returns:
         A summary dict with the best metrics, the history and timings.
@@ -1078,8 +1099,10 @@ def train(
         raise ValueError("init_weights and synth_mix are composite-run options")
     if p18_test_mode and data_source != "real_frames":
         raise ValueError("p18_test_mode is a real_frames (p18 mix) option")
-    if (bprime_test_mode or distill is not None or select == "val_objective") and data_source != "real_frames":
-        raise ValueError("distill, bprime_test_mode and select='val_objective' are real_frames (b' mix) options")
+    if (bprime_test_mode or override_design or distill is not None or select == "val_objective") \
+            and data_source != "real_frames":
+        raise ValueError("distill, bprime_test_mode, override_design and select='val_objective' are real_frames (b' "
+                         "mix) options")
     bprime = False
     teacher = teacher_record = None
     real_anc_val = anc_val_ds = anc_val_loader = None
@@ -1184,6 +1207,8 @@ def train(
                 raise ValueError("distill is for the b' mixes only (bpD, bpKD, p21KD)")
             if bprime_test_mode:
                 raise ValueError("--bprime-test-mode is for the b' mixes only (bpD, bpKD, p21KD)")
+            if override_design:
+                raise ValueError(f"--override-design is for {DESIGN_MIXES} only")
             if select == "val_objective":
                 raise ValueError("select='val_objective' is the b' mixes' selection (bpD, bpKD, p21KD)")
         else:   # p20 b' (BPRIME_DESIGN §3, §8 T5)
@@ -1219,11 +1244,21 @@ def train(
                 raise ValueError(f"b' arms distil from and start at shipped (sha256 {SHIPPED_SHA256[:12]}...): teacher "
                                  f"{teacher_record['sha256'][:12]}, init {str(init_sha)[:12]} (only "
                                  f"--bprime-test-mode waives it)")
+            effective = {"lr": float(lr), "epochs": int(epochs), "warmup_epochs": int(warmup_epochs),
+                         "patience": int(patience), "train_tiles": int(opts.get("train") or 4000)}
+            overridden = {k: v for k, v in effective.items() if v != RUN_DESIGN[k]} if mix_name in DESIGN_MIXES else {}
+            if mix_name not in DESIGN_MIXES and override_design:
+                raise ValueError(f"override_design is for {DESIGN_MIXES} (the design's schedule), not {mix_name}")
+            if overridden and not override_design and not bprime_test_mode:
+                raise ValueError(f"{mix_name} runs the design's schedule {RUN_DESIGN}; {overridden} needs "
+                                 "--override-design (recorded in the checkpoint; test mode waives it)")
+            run_design = {"design": dict(RUN_DESIGN) if mix_name in DESIGN_MIXES else None, "effective": effective,
+                          "overridden": overridden, "override_design": bool(override_design)}
             criterion_kwargs = {"tau_clean": tau, "lam_anchor": lam_a, "lam_pos": lam_p, "soft_clean": not hard}
             n_anc_val = min(ANCHOR_VAL_TILES, max(4, int(limit) // 4)) if limit else ANCHOR_VAL_TILES
             bprime_record = {"gates": gates, "test_mode": bool(bprime_test_mode), "mix": mix_name,
                              "teacher_sha256": teacher_record["sha256"], "init_sha256": init_sha,
-                             "anchor_val_tiles": n_anc_val,
+                             "anchor_val_tiles": n_anc_val, "run_design": run_design,
                              "design": "p21/P21_PLAN.md" if mix_name in P21_MIXES else "p20/BPRIME_DESIGN.md"}
         is_p18 = not bprime and bool(shares.get("r6c") or shares.get("r6cc"))
         p18_record = None
@@ -1532,13 +1567,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         prog="python -m mlcore.training.train_unet",
         description="Train the SmokeUNet segmentation model.",
     )
-    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--epochs", type=int, default=None,
+                        help=f"default {RUN_LEGACY['epochs']} (bpKD / p21KD: the design's {RUN_DESIGN['epochs']})")
     parser.add_argument("--batch", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=None,
+                        help=f"default {RUN_LEGACY['lr']:g} (bpKD / p21KD: the design's {RUN_DESIGN['lr']:g})")
     parser.add_argument("--base", type=int, default=16, help="SmokeUNet width")
     parser.add_argument("--limit", type=int, default=None, help="cap samples per split for a fast smoke run")
-    parser.add_argument("--patience", type=int, default=10)
-    parser.add_argument("--warmup", type=int, default=3, help="linear LR warmup epochs")
+    parser.add_argument("--patience", type=int, default=None,
+                        help=f"default {RUN_LEGACY['patience']} (bpKD / p21KD: the design's {RUN_DESIGN['patience']})")
+    parser.add_argument("--warmup", type=int, default=None,
+                        help=f"linear LR warmup epochs, default {RUN_LEGACY['warmup_epochs']} (bpKD / p21KD: the "
+                             f"design's {RUN_DESIGN['warmup_epochs']})")
     parser.add_argument("--seed", type=int, default=1337)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--data", type=str, default=str(SYNTH_DATASET_DIR))
@@ -1574,7 +1614,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                              "index's r6c fakes and r6cc backgrounds, v2 share 0; b' bpD / bpKD: a b' index, "
                              "p21KD: a p21 index (bpKD plus ytr / ytc), "
                              "with the distillation flags)")
-    parser.add_argument("--real-train", type=int, default=4000, help="real_frames: tiles per epoch (v2 included)")
+    parser.add_argument("--real-train", type=int, default=None,
+                        help=f"real_frames: tiles per epoch (v2 included), default {RUN_LEGACY['train_tiles']} "
+                             f"(bpKD / p21KD: the design's {RUN_DESIGN['train_tiles']})")
     parser.add_argument("--real-val", type=int, default=1000, help="real_frames: frozen val tiles (v2 included)")
     parser.add_argument("--p18-test-mode", action="store_true",
                         help="real_frames, p18 mixes: tests / toy runs only -- waives the 100-fake minimum, refuses "
@@ -1594,14 +1636,41 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bprime-test-mode", action="store_true",
                         help="b' mixes: tests / toy runs only -- waives that the teacher and the init are shipped, "
                              "refuses an --out under p20/models; the b' gates still apply")
+    parser.add_argument("--override-design", action="store_true",
+                        help="bpKD / p21KD: allow --lr / --epochs / --warmup / --patience / --real-train other than "
+                             "the design's (recorded in the checkpoint)")
     parser.add_argument("--synth-mix", type=float, default=0.0,
                         help="composite runs: share of each epoch drawn from the v2 smoke_synth train split at --data")
     return parser
 
 
+_RUN_FLAGS = {"lr": "lr", "epochs": "epochs", "warmup_epochs": "warmup", "patience": "patience",
+              "train_tiles": "real_train"}
+
+
+def resolve_run_args(args: argparse.Namespace) -> dict[str, float | int]:
+    """The effective schedule of a CLI run: for ``--real-mix bpKD|p21KD`` the design's (``RUN_DESIGN``), a value
+    given that differs needing ``--override-design`` (else ``SystemExit``); for every other run the old defaults
+    (``RUN_LEGACY``).  Fills *args* in place and returns the values."""
+    design = args.real_mix in DESIGN_MIXES
+    given = {k: getattr(args, a) for k, a in _RUN_FLAGS.items() if getattr(args, a) is not None}
+    if design:
+        off = {k: v for k, v in given.items() if v != RUN_DESIGN[k]}
+        if off and not args.override_design:
+            raise SystemExit(f"--real-mix {args.real_mix} runs the design's schedule {RUN_DESIGN}; {off} needs "
+                             "--override-design")
+    elif args.override_design:
+        raise SystemExit(f"--override-design is for --real-mix {' / '.join(DESIGN_MIXES)}")
+    eff = {k: given.get(k, (RUN_DESIGN if design else RUN_LEGACY)[k]) for k in _RUN_FLAGS}
+    for k, a in _RUN_FLAGS.items():
+        setattr(args, a, eff[k])
+    return eff
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point."""
     args = _build_arg_parser().parse_args(argv)
+    resolve_run_args(args)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 
     composite = None
@@ -1660,6 +1729,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         p18_test_mode=args.p18_test_mode,
         distill=distill,
         bprime_test_mode=args.bprime_test_mode,
+        override_design=args.override_design,
     )
     best = summary["best_metrics"]
     print(json.dumps({k: v for k, v in summary.items() if k != "history"}, indent=2, default=str))
