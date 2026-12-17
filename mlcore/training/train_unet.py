@@ -57,6 +57,12 @@ base index's gates, the labels' QA passed and never failed, the E2_EXCLUDE leak 
 never waived, and ``--bprime-test-mode`` also refuses an ``--out`` under ``p21/models``.  On ytr tiles
 (``GROUP_POS_STRICT``) the up-only KL covers label-255 pixels only, never ignore (P21_PLAN A1.6).
 
+``--real-mix p21KDa`` (P21_PLAN A4) is the same objective, flags, schedule and selection on a ``real_frames p21a
+index``: the p18 index (no b' fakes) plus the anchors and ytr / ytc -- GT ytc 0.25, ytr 0.20, the other 0.55 in
+the base mix's proportions (``real_frames.P21A_BASE_MIX``), x 0.8, plus anchors 0.20 (``P21_MIXES["p21KDa"]``).
+Its gates are ``real_frames.p21a_gates`` (the p18 base's own gates, the base choice, label QA, the leak check of
+every base / anchor / yt frame, the p21KDa darkness audit), never ``bprime_gates``: no b' fake is used.
+
 bpKD and p21KD run the design's schedule (BPRIME_DESIGN §3.3, P21_PLAN A1.7): ``RUN_DESIGN`` -- lr 1e-4, 8 epochs,
 warmup 1, patience 1000, 5,000 tiles an epoch -- by default; another value needs ``--override-design``, and the
 design, the effective values and the overrides go into the checkpoint's ``bprime.run_design``.
@@ -122,7 +128,7 @@ GROUP_POS, GROUP_CLEAN, GROUP_ANC, GROUP_POS_STRICT = 0, 1, 2, 3
 #: BPRIME_DESIGN §3.3 / P21_PLAN A1.7: the schedule bpKD and p21KD run unless ``--override-design``.
 RUN_DESIGN: dict[str, float | int] = {"lr": 1e-4, "epochs": 8, "warmup_epochs": 1, "patience": 1000,
                                       "train_tiles": 5000}
-DESIGN_MIXES = ("bpKD", "p21KD")
+DESIGN_MIXES = ("bpKD", "p21KD", "p21KDa")
 #: The CLI's defaults for every other run (unchanged).
 RUN_LEGACY: dict[str, float | int] = {"lr": 1e-3, "epochs": 60, "warmup_epochs": 3, "patience": 10, "train_tiles": 4000}
 #: p20 b' (BPRIME_DESIGN §3.3): the clean-target cap, the anchor and up-only KL weights, the teacher-logit clamp, and
@@ -1173,12 +1179,14 @@ def train(
             ANCHOR_VAL_TILES,
             BPRIME_MIXES,
             P21_MIXES,
+            P21A_MIX,
             P7_MIXES,
             P7_TILE,
             P18_MIN_FAKES,
             RealFrameTiles,
             bprime_gates,
             p21_gates,
+            p21a_gates,
             p18_gates,
         )
 
@@ -1204,13 +1212,13 @@ def train(
         bprime_record = None
         if not bprime:
             if distill is not None:
-                raise ValueError("distill is for the b' mixes only (bpD, bpKD, p21KD)")
+                raise ValueError("distill is for the b' mixes only (bpD, bpKD, p21KD, p21KDa)")
             if bprime_test_mode:
-                raise ValueError("--bprime-test-mode is for the b' mixes only (bpD, bpKD, p21KD)")
+                raise ValueError("--bprime-test-mode is for the b' mixes only (bpD, bpKD, p21KD, p21KDa)")
             if override_design:
                 raise ValueError(f"--override-design is for {DESIGN_MIXES} only")
             if select == "val_objective":
-                raise ValueError("select='val_objective' is the b' mixes' selection (bpD, bpKD, p21KD)")
+                raise ValueError("select='val_objective' is the b' mixes' selection (bpD, bpKD, p21KD, p21KDa)")
         else:   # p20 b' (BPRIME_DESIGN §3, §8 T5)
             if distill is None:
                 raise ValueError(f"the b' mixes need distill={{teacher, teacher_sha, lam_anchor, lam_pos, tau_clean, "
@@ -1222,7 +1230,7 @@ def train(
             if mix_name == "bpD" and not (hard and lam_a == 0.0 and lam_p == 0.0):
                 raise ValueError(f"bpD requires --hard-targets --lam-anchor 0 --lam-pos 0 (got hard_targets={hard}, "
                                  f"lam_anchor={lam_a}, lam_pos={lam_p})")
-            if mix_name in ("bpKD", "p21KD") and (hard or lam_a <= 0.0):
+            if mix_name in ("bpKD", "p21KD", P21A_MIX) and (hard or lam_a <= 0.0):
                 raise ValueError(f"{mix_name} trains with soft clean targets and lam_anchor > 0 (got "
                                  f"hard_targets={hard}, "
                                  f"lam_anchor={lam_a})")
@@ -1234,7 +1242,9 @@ def train(
                                      or Path(out_path).name.startswith(("smoke_unet.candidate_bp",
                                                                         "smoke_unet.candidate_p21"))):
                 raise ValueError(f"--bprime-test-mode refuses to write a b' candidate: {out_path}")
-            if mix_name in P21_MIXES:   # P21_PLAN §3-§4: the b' base index's gates + the labels' passing QA
+            if mix_name == P21A_MIX:   # P21_PLAN A4: the p18 base, no b' fakes -- its own gate path
+                gates = p21a_gates(opts["index"])
+            elif mix_name in P21_MIXES:   # P21_PLAN §3-§4: the b' base index's gates + the labels' passing QA
                 gates = p21_gates(opts["index"])
             else:   # §7.3: G7, G7b, G7d, G7e, QA sheets, realism gates, darkness audit
                 gates = bprime_gates(opts["index"])
@@ -1608,11 +1618,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                              "lowest val objective")
     parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
     parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
-    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B", "bpD", "bpKD", "p21KD"),
+    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B", "bpD", "bpKD", "p21KD",
+                                               "p21KDa"),
                         default=None,
                         help="real_frames: the prereg's mix (p8: with the index's N8 negatives; p18: with the "
                              "index's r6c fakes and r6cc backgrounds, v2 share 0; b' bpD / bpKD: a b' index, "
-                             "p21KD: a p21 index (bpKD plus ytr / ytc), "
+                             "p21KD: a p21 index (bpKD plus ytr / ytc), p21KDa: a p21a index (P21_PLAN A4: the "
+                             "p18 base, anchors, ytr / ytc), "
                              "with the distillation flags)")
     parser.add_argument("--real-train", type=int, default=None,
                         help=f"real_frames: tiles per epoch (v2 included), default {RUN_LEGACY['train_tiles']} "
@@ -1688,9 +1700,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.real_index or args.real_kept or args.real_mix:
         raise SystemExit("--real-index / --real-kept / --real-mix are real_frames options")
     distill = None
-    if args.real_mix in ("bpD", "bpKD", "p21KD"):
+    if args.real_mix in ("bpD", "bpKD", "p21KD", "p21KDa"):
         if not (args.distill_teacher and args.distill_sha):
-            raise SystemExit("--real-mix bpD / bpKD / p21KD needs --distill-teacher and --distill-sha")
+            raise SystemExit("--real-mix bpD / bpKD / p21KD / p21KDa needs --distill-teacher and --distill-sha")
         distill = {"teacher": args.distill_teacher, "teacher_sha": args.distill_sha,
                    "lam_anchor": LAM_ANCHOR if args.lam_anchor is None else args.lam_anchor,
                    "lam_pos": LAM_POS if args.lam_pos is None else args.lam_pos,
@@ -1699,7 +1711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif (args.distill_teacher or args.distill_sha or args.hard_targets or args.bprime_test_mode
           or any(v is not None for v in (args.lam_anchor, args.lam_pos, args.tau_clean))):
         raise SystemExit("--distill-teacher / --distill-sha / --lam-anchor / --lam-pos / --tau-clean / --hard-targets "
-                         "/ --bprime-test-mode are b' options (--real-mix bpD / bpKD / p21KD)")
+                         "/ --bprime-test-mode are b' options (--real-mix bpD / bpKD / p21KD / p21KDa)")
     if args.dataset == "composite":
         from .composite_dataset import DEFAULT_CACHE_DIR  # noqa: PLC0415
 

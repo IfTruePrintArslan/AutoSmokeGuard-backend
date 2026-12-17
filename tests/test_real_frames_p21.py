@@ -175,7 +175,7 @@ def test_p21_kinds_mix_and_groups():
     assert set(mix) == set(kd) | {"ytr", "ytc"} and "v2" not in mix and set(mix) <= set(RF.TILE_KINDS)
     for k, v in kd.items():                                   # the other 0.55 in bpKD's proportions
         assert math.isclose(mix[k], 0.55 * v, abs_tol=1e-9)
-    assert "p21KD" not in RF.P7_MIXES and set(RF.P21_MIXES) == {"p21KD"}
+    assert "p21KD" not in RF.P7_MIXES and set(RF.P21_MIXES) == {"p21KD", "p21KDa"}   # A4 adds p21KDa
 
 
 def test_phash_port_is_hashlib2():
