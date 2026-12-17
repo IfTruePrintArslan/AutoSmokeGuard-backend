@@ -575,6 +575,21 @@ BPRIME_MIXES: dict[str, dict[str, float]] = {
              "n8": 0.048, "n8r": 0.096, "bgx": 0.08, "mined": 0.088, "anc": 0.20},
 }
 P7_MIXES.update(BPRIME_MIXES)
+#: p21 (P21_PLAN §3-§4): real YouTube train-side frames.  ``ytr``: a frame of a window the screeners called smoky
+#: (255 inside the graders' smoke cells where the teachers agree, 0 / ignore elsewhere); ``ytc``: a frame of a clean
+#: window (all 0).  Their source -- and ``group`` -- is the channel, ``yt:<channel_id>``.  They stay out of ``KINDS``
+#: and ``KIND_GROUP``, and their mix out of ``P7_MIXES``, so every earlier index, draw, manifest and golden digest is
+#: unchanged; :class:`RealFrameTiles` iterates ``TILE_KINDS`` (the p21 kinds last).
+P21_KINDS = ("ytr", "ytc")
+TILE_KINDS = KINDS + P21_KINDS
+P21_KIND_GROUP: dict[str, int] = {"ytr": GROUP_POS, "ytc": GROUP_CLEAN}
+TILE_KIND_GROUP: dict[str, int] = {**KIND_GROUP, **P21_KIND_GROUP}
+#: P21_PLAN §4: ytc 0.25 and ytr 0.20; the other 0.55 goes to bpKD's kinds in bpKD's proportions.
+P21_YT_SHARES: dict[str, float] = {"ytr": 0.20, "ytc": 0.25}
+P21_MIXES: dict[str, dict[str, float]] = {
+    "p21KD": {**{k: round(v * (1.0 - sum(P21_YT_SHARES.values())), 10) for k, v in BPRIME_MIXES["bpKD"].items()},
+              **P21_YT_SHARES},
+}
 
 
 def p7_split(source: str) -> str:
@@ -911,6 +926,12 @@ class RealFrameTiles:
     A1 : A2 = 2 : 1), then a frame, then one of its crops, with the same jitter and flip; its label is all
     ``MASK_IGNORE`` (the target is the teacher's output, never a label).  *return_group*: ``__getitem__`` returns
     ``(x, y, group)`` (``KIND_GROUP``: POS / CLEAN / ANC = 0 / 1 / 2).
+
+    p21 (:func:`build_p21_index`, P21_PLAN §3-§4): a ``ytr`` / ``ytc`` tile (a real YouTube train-side frame of a
+    smoky / clean window) is drawn by channel first (its ``source``, ``yt:<channel_id>``), then a frame of it; its
+    geometry as a positive's (the DB-Net regions per ``GEOMETRY``, the other threshold's, then ``p21_fallback``: ytr's
+    core box, ytc's crops around the teacher-max peak); its label is its mask (255 / ``MASK_IGNORE`` / 0, all 0 for
+    ytc) cut and resized as a positive's.  Groups: ytr POS, ytc CLEAN (``P21_KIND_GROUP``).
     """
 
     ignore_value = MASK_IGNORE
@@ -927,13 +948,13 @@ class RealFrameTiles:
         self.return_group = bool(return_group)
         self.augment = False
         self.kept = None if kept is None else set(kept)
-        self.frames: dict[str, list[dict[str, Any]]] = {k: [] for k in KINDS}
+        self.frames: dict[str, list[dict[str, Any]]] = {k: [] for k in TILE_KINDS}
         for f in idx["frames"]:
             if (split != "all" and f["split"] != split) or (f["kind"] == "pos" and self.kept is not None
                                                              and f["id"] not in self.kept):
                 continue
             self.frames[f["kind"]].append(f)
-        sh = {k: float(v) for k, v in shares.items() if k in KINDS and v > 0}
+        sh = {k: float(v) for k, v in shares.items() if k in TILE_KINDS and v > 0}
         total = sum(sh.values())
         if not sh or total <= 0:
             raise ValueError(f"no tile kind in {dict(shares)}")
@@ -952,6 +973,11 @@ class RealFrameTiles:
         for i, f in enumerate(self.frames["anc"]):
             self.anc_by_origin.setdefault(str(f.get("origin")), []).append(i)
         self.anc_origins = sorted(self.anc_by_origin)
+        self.yt_by_source: dict[str, dict[str, list[int]]] = {k: {} for k in P21_KINDS}
+        for k in P21_KINDS:
+            for i, f in enumerate(self.frames[k]):
+                self.yt_by_source[k].setdefault(str(f["source"]), []).append(i)
+        self.yt_sources = {k: sorted(v) for k, v in self.yt_by_source.items()}
         if "anc" in sh and not any(ANCHOR_ORIGIN_SHARES.get(o, 0.0) > 0 for o in self.anc_origins):
             raise ValueError(f"{index_path}: no anchor origin with a draw share ({self.anc_origins})")
         self.length = int(length)
@@ -970,7 +996,7 @@ class RealFrameTiles:
         tags = [g[0] for g in GEOMETRY]
         cum = np.cumsum([g[2] for g in GEOMETRY])
         out = []
-        for kind in KINDS:
+        for kind in TILE_KINDS:
             for _ in range(self.alloc.get(kind, 0)):
                 if kind == "anc":   # b': the origin first (A1 : A2 = 2 : 1), then a frame, then one of its crops
                     out.append(self._draw_anchor(rng))
@@ -980,6 +1006,10 @@ class RealFrameTiles:
                     fi = cands[int(rng.integers(len(cands)))]
                 elif kind == "n8r":   # p8 amendment 2: the origin first (exhaust videos / bgx, 50 / 50), then a vehicle
                     cands = self.n8r_by_origin[self.n8r_origins[int(rng.integers(len(self.n8r_origins)))]]
+                    fi = cands[int(rng.integers(len(cands)))]
+                elif kind in P21_KINDS:   # p21: the channel first, then a frame of it
+                    srcs = self.yt_sources[kind]
+                    cands = self.yt_by_source[kind][srcs[int(rng.integers(len(srcs)))]]
                     fi = cands[int(rng.integers(len(cands)))]
                 else:
                     fi = int(rng.integers(len(self.frames[kind])))
@@ -1014,6 +1044,8 @@ class RealFrameTiles:
                         scales = sorted(f["fallback"])
                         sc = scales[int(rng.integers(len(scales)))]
                         boxes, geom = f["fallback"][sc], f"plume_{sc}"
+                    elif kind in P21_KINDS:   # p21: no DB-Net region -> ytr's core box, ytc's teacher-peak crops
+                        boxes, geom = f["p21_fallback"], "p21_fallback"
                     else:
                         boxes, geom = f["rear"], "rear"
                 box = boxes[int(rng.integers(len(boxes)))]
@@ -1033,8 +1065,8 @@ class RealFrameTiles:
         return ("anc", fi, crop, bool(rng.random() < 0.5), f"anc_{o}")
 
     def group_of(self, index: int) -> int:
-        """The tile's group (``KIND_GROUP``: POS / CLEAN / ANC = 0 / 1 / 2) in the current epoch's draws."""
-        return KIND_GROUP[self._plan[int(index)][0]]
+        """The tile's group (``TILE_KIND_GROUP``: POS / CLEAN / ANC = 0 / 1 / 2) in the current epoch's draws."""
+        return TILE_KIND_GROUP[self._plan[int(index)][0]]
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -1084,8 +1116,16 @@ class RealFrameTiles:
 
     def group_counts(self) -> dict[str, int]:
         """b': tiles per group (POS / CLEAN / ANC) in the current epoch's draws."""
-        c = Counter(KIND_GROUP[kind] for kind, *_r in self._plan)
+        c = Counter(TILE_KIND_GROUP[kind] for kind, *_r in self._plan)
         return {GROUP_NAMES[g]: int(c.get(g, 0)) for g in sorted(GROUP_NAMES)}
+
+    def yt_channel_counts(self) -> dict[str, dict[str, int]]:
+        """p21: ytr / ytc tiles per channel (``yt:<channel_id>``) in the current epoch's draws."""
+        out: dict[str, Counter] = {}
+        for kind, fi, *_r in self._plan:
+            if kind in P21_KINDS:
+                out.setdefault(kind, Counter())[str(self.frames[kind][fi]["source"])] += 1
+        return {k: dict(sorted(out[k].items())) for k in P21_KINDS if k in out}
 
     def __len__(self) -> int:
         return self.length
@@ -1103,7 +1143,7 @@ class RealFrameTiles:
         tile = to_tile(img[y0:y1, x0:x1])
         if kind == "anc":   # b': an unlabelled anchor -- every pixel out of the GT terms (its target is the teacher)
             mask = np.full((P7_TILE, P7_TILE), MASK_IGNORE, np.uint8)
-        elif kind == "pos":
+        elif kind == "pos" or kind in P21_KINDS:   # p21: ytr / ytc carry a frame-size mask as the positives do
             m = cv2.imread(f["mask"], cv2.IMREAD_GRAYSCALE)
             if m is None or list(m.shape) != list(f["shape"]):
                 raise OSError(f"{f['id']}: mask unreadable or not {f['shape']}")
@@ -1130,7 +1170,7 @@ class RealFrameTiles:
 
     def manifest(self) -> dict[str, Any]:
         idx = json.loads(self.index_path.read_text())
-        kinds = [k for k in KINDS if k in P18_KINDS or self.frames[k]]
+        kinds = [k for k in TILE_KINDS if k in P18_KINDS or self.frames[k]]
         out = {"index": str(self.index_path), "index_sha256": RP._sha256(self.index_path),
                "label_rule": idx.get("label_rule"), "split": self.split, "split_rule": idx.get("split"),
                "n8": idx.get("n8"),
@@ -1160,7 +1200,9 @@ class RealFrameTiles:
         if idx.get("bprime") is not None or self.return_group:   # b' only: p7 / p8 / p18 manifests are unchanged
             out.update({
                 "bprime": idx.get("bprime"), "p18_index": idx.get("p18_index"), "return_group": self.return_group,
-                "groups": {"kinds": {GROUP_NAMES[g]: [k for k in KINDS if KIND_GROUP[k] == g] for g in GROUP_NAMES},
+                "groups": {"kinds": {GROUP_NAMES[g]: [k for k in KINDS if KIND_GROUP[k] == g]
+                                     + [k for k in P21_KINDS if P21_KIND_GROUP[k] == g and self.frames[k]]
+                                     for g in GROUP_NAMES},
                            "tiles": self.group_counts()},
                 "polarity": self.polarity_counts(),
                 "twin_sampling": f"uniform over the twins of the split, then a twin-proposal box with p "
@@ -1171,6 +1213,15 @@ class RealFrameTiles:
                                 f"frame (uniform), then one of its crops (uniform)",
                 "anc_origin_frames": {o: len(v) for o, v in sorted(self.anc_by_origin.items())},
                 "anc_origin_tiles": self.anchor_origin_counts()})
+        if idx.get("p21") is not None:   # p21 only: every earlier manifest is unchanged
+            out.update({
+                "p21": idx["p21"],
+                "bprime_index": idx.get("bprime_index"),
+                "yt_sampling": "channel first (uniform over the channels of the split), then frame (uniform inside "
+                               "the channel); boxes: the DB-Net regions per GEOMETRY, else p21_fallback",
+                "yt_channel_frames": {k: {s: len(v) for s, v in sorted(self.yt_by_source[k].items())}
+                                      for k in P21_KINDS},
+                "yt_channel_tiles": self.yt_channel_counts()})
         return out
 
     @property
@@ -2619,6 +2670,187 @@ def bprime_gates(index_path: str | Path) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# p21: real YouTube train-side frames (P21_PLAN §3-§4)
+# --------------------------------------------------------------------------- #
+
+P21_SCHEMA = "asg.p21_index/1"
+P21_LABELS_SCHEMA = "asg.p21_labels/1"
+P21_QA_SCHEMA = "asg.p21_label_qa/1"
+P21_PLAN_DOC = "p21/P21_PLAN.md"
+#: A ytc frame with no DB-Net region at either threshold is cut around its teacher-max peak (the spot the teachers
+#: like most on a frame graders called clean): square crops of side scale x the frame height, moved inside the frame.
+P21_PEAK_SCALES: tuple[float, ...] = (0.15, 0.3, 0.5)
+#: A ytr frame's fallback: the bbox of its 255 pixels + this share of its size each side (as ``pos``'s core box).
+P21_CORE_PAD = 0.10
+
+
+class P21GateError(BPrimeGateError):
+    """The p21 index's pre-training gates failed (its b' base, its labels or their QA)."""
+
+
+def _p21_ref(fr: Mapping[str, Any]) -> str:
+    return f"yt:{fr['video_id']}/w{int(fr['k'])}_f{int(fr['j'])}"
+
+
+def p21_peak_boxes(xy: Sequence[float], shape: Sequence[int]) -> list[list[int]]:
+    """ytc's fallback crops: per ``P21_PEAK_SCALES`` a square of side scale x H centred on *xy*, inside the frame."""
+    h, w = int(shape[0]), int(shape[1])
+    out = []
+    for sc in P21_PEAK_SCALES:
+        side = min(max(MIN_CROP_PX, int(round(sc * h))), h, w)
+        x0 = int(round(min(max(0.0, float(xy[0]) - side / 2.0), w - side)))
+        y0 = int(round(min(max(0.0, float(xy[1]) - side / 2.0), h - side)))
+        out.append([x0, y0, x0 + side, y0 + side])
+    return out
+
+
+def _p21_label_qa(labels_path: Path, qa_path: Path) -> tuple[dict[str, Any], str, str]:
+    """The labels and their passing QA record: ``(labels, labels sha256, qa sha256)``; raises P21GateError."""
+    labels = json.loads(labels_path.read_text())
+    if labels.get("schema") != P21_LABELS_SCHEMA:
+        raise ValueError(f"{labels_path}: not p21 labels ({labels.get('schema')})")
+    if (labels.get("mask_smoke"), labels.get("mask_ignore"), labels.get("mask_zero")) != (MASK_SMOKE, MASK_IGNORE, 0):
+        raise ValueError(f"{labels_path} was made with other mask values ({labels.get('mask_smoke')}, "
+                         f"{labels.get('mask_ignore')}, {labels.get('mask_zero')})")
+    qa = json.loads(qa_path.read_text())
+    sha = RP._sha256(labels_path)
+    if qa.get("schema") != P21_QA_SCHEMA or qa.get("pass") is not True:
+        raise P21GateError(f"{qa_path.name}: the label QA did not pass ({qa.get('wrong')} / {qa.get('n')} wrong)")
+    if qa.get("labels_sha256") != sha:
+        raise P21GateError(f"{qa_path.name} was made on other labels ({str(qa.get('labels_sha256'))[:12]}, not "
+                           f"{sha[:12]})")
+    return labels, sha, RP._sha256(qa_path)
+
+
+def build_p21_index(bprime_index: str | Path, labels_path: str | Path, qa_path: str | Path, grids_dir: str | Path,
+                    out_path: str | Path, *, device: str | None = None, verify_sha: bool = True) -> dict[str, Any]:
+    """The p21 tile index (P21_PLAN §3-§4): a b' index's frames as they are, plus every ``labelled`` frame of the p21
+    labels (``p21/_tools/labels.py``: ``kind`` ytr / ytc, frame, mask, channel), whose label QA (*qa_path*, from
+    ``sheets.py merge qa``) passed on these very labels.
+
+    * source and ``group`` = ``yt:<channel_id>``; split = :func:`p7_split` of it (by channel);
+    * ``boxes``: ytr -- the DB-Net regions (``GEOMETRY``, ``MIN_BLOCKS``) holding a 255 pixel; ytc -- every DB-Net
+      region (the proposals c_ver would put to the confirmer on that clean frame);
+    * ``p21_fallback``: ytr -- the 255 pixels' bbox + 10 %; ytc -- :func:`p21_peak_boxes` around the teacher-max peak;
+    * a ytr frame with no 255 pixel is left out (counted); a ytc mask with a 255 pixel is refused.
+    DB-Net grids (``yt:<video_id>/w<k>_f<j>``) in *grids_dir* must have been made on these very frames
+    (``R6C_GRID_RECORD``); missing ones are computed."""
+    base_path, labels_path, qa_path = Path(bprime_index), Path(labels_path), Path(qa_path)
+    base = json.loads(base_path.read_text())
+    if base.get("schema") != P7_INDEX_SCHEMA:
+        raise ValueError(f"{bprime_index}: not a p7 index ({base.get('schema')})")
+    if base.get("bprime") is None:
+        raise ValueError(f"{bprime_index}: not a b' index (p21 builds on the b' index)")
+    if base.get("p21") is not None or any(f["kind"] in P21_KINDS for f in base["frames"]):
+        raise ValueError(f"{bprime_index} already holds p21 frames: give the b' index")
+    labels, labels_sha, qa_sha = _p21_label_qa(labels_path, qa_path)
+    items = sorted((fid, fr) for fid, fr in labels["frames"].items() if fr.get("status") == "labelled")
+    unknown = sorted({fr.get("kind") for _fid, fr in items} - set(P21_KINDS))
+    if unknown:
+        raise ValueError(f"{labels_path}: unknown kinds {unknown}")
+    shas = _fresh_grids(grids_dir, {_p21_ref(fr): Path(fr["path"]) for _fid, fr in items}, device)
+    counts: Counter = Counter()
+    new: list[dict[str, Any]] = []
+    for fid, fr in items:
+        ref = _p21_ref(fr)
+        if verify_sha and shas[ref] != fr["sha256"]:
+            raise ValueError(f"{fid}: the frame differs from its labelled sha256")
+        mp = Path(fr["mask"])
+        if verify_sha and RP._sha256(mp) != fr["mask_sha256"]:
+            raise ValueError(f"{fid}: the mask differs from its labelled sha256")
+        m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
+        if m is None:
+            raise OSError(f"{fid}: mask unreadable")
+        shape = tuple(int(v) for v in m.shape)
+        grid = load_grid(grids_dir, ref, shape)
+        smoke = m == MASK_SMOKE
+        kind = fr["kind"]
+        if kind == "ytr":
+            if not smoke.any():
+                counts["ytr_no_core"] += 1
+                continue
+            boxes = {tag: _box_list(b for b, inside, _r in frame_regions(grid, shape, thr)
+                                    if smoke[b[1]:b[3], b[0]:b[2]][inside].any()) for tag, thr, _s in GEOMETRY}
+            ys, xs = np.nonzero(smoke)
+            x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+            px, py = int(P21_CORE_PAD * (x1 - x0)), int(P21_CORE_PAD * (y1 - y0))
+            fallback = [[max(0, x0 - px), max(0, y0 - py), min(shape[1], x1 + px), min(shape[0], y1 + py)]]
+        else:
+            if smoke.any():
+                raise ValueError(f"{fid}: a ytc mask holds smoke pixels")
+            boxes = {tag: _box_list(b for b, _i, _r in frame_regions(grid, shape, thr)) for tag, thr, _s in GEOMETRY}
+            fallback = p21_peak_boxes(fr["teacher_peak_xy"], shape)
+        src = f"yt:{fr['channel_id']}"
+        new.append({"kind": kind, "id": fid, "ref": ref, "path": str(fr["path"]), "sha256": shas[ref],
+                    "shape": list(shape), "source": src, "group": src, "split": p7_split(src),
+                    "mask": str(mp.resolve()), "mask_sha256": fr["mask_sha256"], "boxes": boxes,
+                    "p21_fallback": fallback, "rear": [], "video": fr["video_id"], "window": fr["wid"],
+                    "smoke_px": int(smoke.sum()), "ignore_px": int((m == MASK_IGNORE).sum())})
+        counts[kind] += 1
+        counts[f"{kind}_fallback_only"] += int(not any(boxes.values()))
+    frames = list(base["frames"]) + new
+    by = Counter((f["kind"], f["split"]) for f in frames)
+    p21 = {"schema": P21_SCHEMA, "plan": P21_PLAN_DOC, "kinds": list(P21_KINDS),
+           "labels": {"file": str(labels_path.resolve()), "sha256": labels_sha, "rule": labels.get("rule"),
+                      "thresholds": labels.get("thresholds")},
+           "label_qa": {"file": str(qa_path.resolve()), "sha256": qa_sha},
+           "grids": str(Path(grids_dir).resolve()), "grid_key": "yt:<video_id>/w<k>_f<j>",
+           "split_key": "p7_split(yt:<channel_id>): by channel", "group": "yt:<channel_id>",
+           "fallback": {"ytr": f"the 255 pixels' bbox + {P21_CORE_PAD:g} each side",
+                        "ytc": f"squares of side {list(P21_PEAK_SCALES)} x H around the teacher-max peak"},
+           "counts": dict(counts),
+           "by_split": {f"{k}:{s}": n for (k, s), n in sorted(by.items()) if k in P21_KINDS},
+           "channels": {f"{k}:{s}": len({f['source'] for f in new if f['kind'] == k and f['split'] == s})
+                        for k, s in sorted(by) if k in P21_KINDS}}
+    res = {k: v for k, v in base.items() if k not in ("frames", "counts", "by_kind_split", "sources")}
+    res.update(bprime_index={"file": str(base_path.resolve()), "sha256": RP._sha256(base_path),
+                             "frames": len(base["frames"])},
+               p21=p21, counts={**base.get("counts", {}), **dict(counts)},
+               by_kind_split={f"{k}:{s}": n for (k, s), n in sorted(by.items())},
+               sources={f"{k}:{s}": len({f['source'] for f in frames if f['kind'] == k and f['split'] == s})
+                        for k, s in sorted(by)},
+               frames=frames)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_path).write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def p21_gates(index_path: str | Path) -> dict[str, Any]:
+    """The p21 index's pre-training gates: its b' base index is the very file it was built on and passes every b'
+    gate (:func:`bprime_gates`); its labels and label-QA files are unchanged, and the QA passed on those labels.
+    Raises :class:`P21GateError`; returns the gates' provenance."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    p = idx.get("p21")
+    if p is None:
+        raise P21GateError(f"{ip.name}: not a p21 index")
+    errs: list[str] = []
+    out: dict[str, Any] = {"index_sha256": RP._sha256(ip)}
+    bp = Path((idx.get("bprime_index") or {}).get("file") or "")
+    if not bp.is_file() or RP._sha256(bp) != idx["bprime_index"].get("sha256"):
+        errs.append(f"the b' index {bp} is missing or differs from the one the p21 index was built on")
+    else:
+        try:
+            out["bprime"] = bprime_gates(bp)
+        except BPrimeGateError as exc:
+            errs.append(f"the b' index's gates: {exc}")
+    lp, qp = Path(p["labels"]["file"]), Path(p["label_qa"]["file"])
+    if not lp.is_file() or RP._sha256(lp) != p["labels"]["sha256"]:
+        errs.append(f"the labels {lp.name} are missing or changed since the index was built")
+    elif not qp.is_file() or RP._sha256(qp) != p["label_qa"]["sha256"]:
+        errs.append(f"the label QA {qp.name} is missing or changed since the index was built")
+    else:
+        try:
+            _p21_label_qa(lp, qp)
+            out["label_qa"] = {"file": str(qp.resolve()), "sha256": p["label_qa"]["sha256"]}
+        except (P21GateError, ValueError) as exc:
+            errs.append(str(exc))
+    if errs:
+        raise P21GateError(f"{ip.name}: " + "; ".join(errs))
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -2731,6 +2963,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--n", type=int, default=DARKNESS_AUDIT_N)
     a.add_argument("--seed", type=int, default=DARKNESS_AUDIT_SEED)
     a.add_argument("--tiles-seed", type=int, default=DARKNESS_TILES_SEED)
+    p21p = sub.add_parser("p21", help="p21: the p21 tile index (a b' index plus the YouTube train-side ytr / ytc "
+                                      "frames)")
+    p21s = p21p.add_subparsers(dest="p21cmd", required=True)
+    a = p21s.add_parser("index", help="the p21 tile index: the b' index's frames plus the labelled ytr / ytc frames")
+    a.add_argument("--bprime", required=True, help="the b' tile index (its frames are kept as they are)")
+    a.add_argument("--labels", required=True, help="p21 labels.json (p21/_tools/labels.py build)")
+    a.add_argument("--qa", required=True, help="the passing label QA of these labels (p21/_tools/sheets.py merge qa)")
+    a.add_argument("--grids", required=True, help="DB-Net grids of the yt frames (yt:<video_id>/w<k>_f<j>)")
+    a.add_argument("--out", required=True)
+    a.add_argument("--device", default=None)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.cmd == "grids":
@@ -2754,6 +2996,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                                   drop_path=args.drop_ids)
         else:
             res = make_r6c_qa(args.index, args.out, n=args.n, seed=args.seed)
+    elif args.cmd == "p21":
+        try:
+            res = build_p21_index(args.bprime, args.labels, args.qa, args.grids, args.out, device=args.device)
+        except P21GateError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 3
     elif args.cmd == "bprime":
         if args.bpcmd == "index":
             def by_kind(groups: Sequence[Sequence[str]], flag: str) -> dict[str, list[str]]:

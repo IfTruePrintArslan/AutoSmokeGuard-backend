@@ -50,6 +50,12 @@ up-only KL on the plume pixels shipped confirms (``--lam-pos``); bpD (the ablati
 on frozen anchor-val tiles every epoch; the gates (``real_frames.bprime_gates``) are never waived, and
 ``--bprime-test-mode`` (tests, toy runs) refuses an ``--out`` under ``p20/models``.
 
+``--real-mix p21KD`` (P21_PLAN §4) is bpKD on a ``real_frames p21 index`` (the b' index plus the real YouTube
+train-side frames, ``ytr`` / ``ytc``): ytc 0.25, ytr 0.20, the other 0.55 bpKD's kinds in bpKD's proportions
+(``real_frames.P21_MIXES``), the same objective, flags and selection; its gates (``real_frames.p21_gates``: the b'
+base index's gates, the labels' passing QA) are never waived, and ``--bprime-test-mode`` also refuses an ``--out``
+under ``p21/models``.
+
 Ignore band (composite round 4): a composite mask may mark pixels the smoke
 touched too faintly to call either way with :data:`MASK_IGNORE`.  A dataset
 that declares ``ignore_value`` turns them into :data:`IGNORE_INDEX` in the
@@ -1143,19 +1149,22 @@ def train(
         from .real_frames import (  # noqa: PLC0415
             ANCHOR_VAL_TILES,
             BPRIME_MIXES,
+            P21_MIXES,
             P7_MIXES,
             P7_TILE,
             P18_MIN_FAKES,
             RealFrameTiles,
             bprime_gates,
+            p21_gates,
             p18_gates,
         )
 
         opts = dict(composite or {})
         mix_name = str(opts["mix"])
-        if mix_name not in P7_MIXES:
-            raise ValueError(f"unknown p7 mix {mix_name!r} (one of {sorted(P7_MIXES)})")
-        mix = P7_MIXES[mix_name]
+        mixes = {**P7_MIXES, **P21_MIXES}
+        if mix_name not in mixes:
+            raise ValueError(f"unknown p7 mix {mix_name!r} (one of {sorted(mixes)})")
+        mix = mixes[mix_name]
         v2 = float(mix.get("v2", 0.0))
         if synth_mix and abs(float(synth_mix) - v2) > 1e-9:
             raise ValueError(f"--synth-mix {synth_mix} contradicts mix {mix_name}'s v2 share {v2}")
@@ -1168,15 +1177,15 @@ def train(
             n_train, n_val = min(n_train, int(limit)), min(n_val, max(4, int(limit) // 4))
         n_synth, n_val_synth = int(round(n_train * v2)), int(round(n_val * v2))
         shares = {k: v for k, v in mix.items() if k != "v2"}
-        bprime = mix_name in BPRIME_MIXES
+        bprime = mix_name in BPRIME_MIXES or mix_name in P21_MIXES   # p21KD: bpKD's objective on a p21 index
         bprime_record = None
         if not bprime:
             if distill is not None:
-                raise ValueError("distill is for the b' mixes only (bpD, bpKD)")
+                raise ValueError("distill is for the b' mixes only (bpD, bpKD, p21KD)")
             if bprime_test_mode:
-                raise ValueError("--bprime-test-mode is for the b' mixes only (bpD, bpKD)")
+                raise ValueError("--bprime-test-mode is for the b' mixes only (bpD, bpKD, p21KD)")
             if select == "val_objective":
-                raise ValueError("select='val_objective' is the b' mixes' selection (bpD, bpKD)")
+                raise ValueError("select='val_objective' is the b' mixes' selection (bpD, bpKD, p21KD)")
         else:   # p20 b' (BPRIME_DESIGN §3, §8 T5)
             if distill is None:
                 raise ValueError(f"the b' mixes need distill={{teacher, teacher_sha, lam_anchor, lam_pos, tau_clean, "
@@ -1188,16 +1197,22 @@ def train(
             if mix_name == "bpD" and not (hard and lam_a == 0.0 and lam_p == 0.0):
                 raise ValueError(f"bpD requires --hard-targets --lam-anchor 0 --lam-pos 0 (got hard_targets={hard}, "
                                  f"lam_anchor={lam_a}, lam_pos={lam_p})")
-            if mix_name == "bpKD" and (hard or lam_a <= 0.0):
-                raise ValueError(f"bpKD trains with soft clean targets and lam_anchor > 0 (got hard_targets={hard}, "
+            if mix_name in ("bpKD", "p21KD") and (hard or lam_a <= 0.0):
+                raise ValueError(f"{mix_name} trains with soft clean targets and lam_anchor > 0 (got "
+                                 f"hard_targets={hard}, "
                                  f"lam_anchor={lam_a})")
             if select != "val_objective":
                 raise ValueError(f"the b' mixes select by val_objective (--select val_objective), not {select!r}")
             out_parts = Path(out_path).resolve().parts
-            if bprime_test_mode and (any(a == "p20" and b == "models" for a, b in zip(out_parts, out_parts[1:]))
-                                     or Path(out_path).name.startswith("smoke_unet.candidate_bp")):
+            in_models = any(a in ("p20", "p21") and b == "models" for a, b in zip(out_parts, out_parts[1:]))
+            if bprime_test_mode and (in_models
+                                     or Path(out_path).name.startswith(("smoke_unet.candidate_bp",
+                                                                        "smoke_unet.candidate_p21"))):
                 raise ValueError(f"--bprime-test-mode refuses to write a b' candidate: {out_path}")
-            gates = bprime_gates(opts["index"])   # §7.3: G7, G7b, G7d, G7e, QA sheets, realism gates, darkness audit
+            if mix_name in P21_MIXES:   # P21_PLAN §3-§4: the b' base index's gates + the labels' passing QA
+                gates = p21_gates(opts["index"])
+            else:   # §7.3: G7, G7b, G7d, G7e, QA sheets, realism gates, darkness audit
+                gates = bprime_gates(opts["index"])
             teacher, teacher_record = load_teacher(Path(distill["teacher"]), base, str(distill.get("teacher_sha")))
             init_sha = _sha256(Path(init_weights)) if init_weights is not None else None
             if not bprime_test_mode and (teacher_record["sha256"] != SHIPPED_SHA256 or init_sha != SHIPPED_SHA256):
@@ -1208,7 +1223,8 @@ def train(
             n_anc_val = min(ANCHOR_VAL_TILES, max(4, int(limit) // 4)) if limit else ANCHOR_VAL_TILES
             bprime_record = {"gates": gates, "test_mode": bool(bprime_test_mode), "mix": mix_name,
                              "teacher_sha256": teacher_record["sha256"], "init_sha256": init_sha,
-                             "anchor_val_tiles": n_anc_val, "design": "p20/BPRIME_DESIGN.md"}
+                             "anchor_val_tiles": n_anc_val,
+                             "design": "p21/P21_PLAN.md" if mix_name in P21_MIXES else "p20/BPRIME_DESIGN.md"}
         is_p18 = not bprime and bool(shares.get("r6c") or shares.get("r6cc"))
         p18_record = None
         if p18_test_mode and not is_p18:
@@ -1552,10 +1568,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                              "lowest val objective")
     parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
     parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
-    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B", "bpD", "bpKD"),
+    parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B", "bpD", "bpKD", "p21KD"),
                         default=None,
                         help="real_frames: the prereg's mix (p8: with the index's N8 negatives; p18: with the "
                              "index's r6c fakes and r6cc backgrounds, v2 share 0; b' bpD / bpKD: a b' index, "
+                             "p21KD: a p21 index (bpKD plus ytr / ytc), "
                              "with the distillation flags)")
     parser.add_argument("--real-train", type=int, default=4000, help="real_frames: tiles per epoch (v2 included)")
     parser.add_argument("--real-val", type=int, default=1000, help="real_frames: frozen val tiles (v2 included)")
@@ -1602,9 +1619,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.real_index or args.real_kept or args.real_mix:
         raise SystemExit("--real-index / --real-kept / --real-mix are real_frames options")
     distill = None
-    if args.real_mix in ("bpD", "bpKD"):
+    if args.real_mix in ("bpD", "bpKD", "p21KD"):
         if not (args.distill_teacher and args.distill_sha):
-            raise SystemExit("--real-mix bpD / bpKD needs --distill-teacher and --distill-sha")
+            raise SystemExit("--real-mix bpD / bpKD / p21KD needs --distill-teacher and --distill-sha")
         distill = {"teacher": args.distill_teacher, "teacher_sha": args.distill_sha,
                    "lam_anchor": LAM_ANCHOR if args.lam_anchor is None else args.lam_anchor,
                    "lam_pos": LAM_POS if args.lam_pos is None else args.lam_pos,
@@ -1613,7 +1630,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif (args.distill_teacher or args.distill_sha or args.hard_targets or args.bprime_test_mode
           or any(v is not None for v in (args.lam_anchor, args.lam_pos, args.tau_clean))):
         raise SystemExit("--distill-teacher / --distill-sha / --lam-anchor / --lam-pos / --tau-clean / --hard-targets "
-                         "/ --bprime-test-mode are b' options (--real-mix bpD / bpKD)")
+                         "/ --bprime-test-mode are b' options (--real-mix bpD / bpKD / p21KD)")
     if args.dataset == "composite":
         from .composite_dataset import DEFAULT_CACHE_DIR  # noqa: PLC0415
 
