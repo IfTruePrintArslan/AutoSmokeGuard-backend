@@ -128,7 +128,7 @@ GROUP_POS, GROUP_CLEAN, GROUP_ANC, GROUP_POS_STRICT = 0, 1, 2, 3
 #: BPRIME_DESIGN §3.3 / P21_PLAN A1.7: the schedule bpKD and p21KD run unless ``--override-design``.
 RUN_DESIGN: dict[str, float | int] = {"lr": 1e-4, "epochs": 8, "warmup_epochs": 1, "patience": 1000,
                                       "train_tiles": 5000}
-DESIGN_MIXES = ("bpKD", "p21KD", "p21KDa")
+DESIGN_MIXES = ("bpKD", "p21KD", "p21KDa", "p22aKD")
 #: The CLI's defaults for every other run (unchanged).
 RUN_LEGACY: dict[str, float | int] = {"lr": 1e-3, "epochs": 60, "warmup_epochs": 3, "patience": 10, "train_tiles": 4000}
 #: p20 b' (BPRIME_DESIGN §3.3): the clean-target cap, the anchor and up-only KL weights, the teacher-logit clamp, and
@@ -1180,6 +1180,8 @@ def train(
             BPRIME_MIXES,
             P21_MIXES,
             P21A_MIX,
+            P22_MIXES,
+            P22A_MIX,
             P7_MIXES,
             P7_TILE,
             P18_MIN_FAKES,
@@ -1187,12 +1189,13 @@ def train(
             bprime_gates,
             p21_gates,
             p21a_gates,
+            p22a_gates,
             p18_gates,
         )
 
         opts = dict(composite or {})
         mix_name = str(opts["mix"])
-        mixes = {**P7_MIXES, **P21_MIXES}
+        mixes = {**P7_MIXES, **P21_MIXES, **P22_MIXES}
         if mix_name not in mixes:
             raise ValueError(f"unknown p7 mix {mix_name!r} (one of {sorted(mixes)})")
         mix = mixes[mix_name]
@@ -1208,7 +1211,7 @@ def train(
             n_train, n_val = min(n_train, int(limit)), min(n_val, max(4, int(limit) // 4))
         n_synth, n_val_synth = int(round(n_train * v2)), int(round(n_val * v2))
         shares = {k: v for k, v in mix.items() if k != "v2"}
-        bprime = mix_name in BPRIME_MIXES or mix_name in P21_MIXES   # p21KD: bpKD's objective on a p21 index
+        bprime = mix_name in BPRIME_MIXES or mix_name in P21_MIXES or mix_name in P22_MIXES   # p21KD: bpKD's objective on a p21 index
         bprime_record = None
         if not bprime:
             if distill is not None:
@@ -1230,7 +1233,7 @@ def train(
             if mix_name == "bpD" and not (hard and lam_a == 0.0 and lam_p == 0.0):
                 raise ValueError(f"bpD requires --hard-targets --lam-anchor 0 --lam-pos 0 (got hard_targets={hard}, "
                                  f"lam_anchor={lam_a}, lam_pos={lam_p})")
-            if mix_name in ("bpKD", "p21KD", P21A_MIX) and (hard or lam_a <= 0.0):
+            if mix_name in ("bpKD", "p21KD", P21A_MIX, P22A_MIX) and (hard or lam_a <= 0.0):
                 raise ValueError(f"{mix_name} trains with soft clean targets and lam_anchor > 0 (got "
                                  f"hard_targets={hard}, "
                                  f"lam_anchor={lam_a})")
@@ -1242,7 +1245,9 @@ def train(
                                      or Path(out_path).name.startswith(("smoke_unet.candidate_bp",
                                                                         "smoke_unet.candidate_p21"))):
                 raise ValueError(f"--bprime-test-mode refuses to write a b' candidate: {out_path}")
-            if mix_name == P21A_MIX:   # P21_PLAN A4: the p18 base, no b' fakes -- its own gate path
+            if mix_name == P22A_MIX:   # p22a: p21KDa's gates on its parent + the ccn gates
+                gates = p22a_gates(opts["index"])
+            elif mix_name == P21A_MIX:   # P21_PLAN A4: the p18 base, no b' fakes -- its own gate path
                 gates = p21a_gates(opts["index"])
             elif mix_name in P21_MIXES:   # P21_PLAN §3-§4: the b' base index's gates + the labels' passing QA
                 gates = p21_gates(opts["index"])
@@ -1269,7 +1274,7 @@ def train(
             bprime_record = {"gates": gates, "test_mode": bool(bprime_test_mode), "mix": mix_name,
                              "teacher_sha256": teacher_record["sha256"], "init_sha256": init_sha,
                              "anchor_val_tiles": n_anc_val, "run_design": run_design,
-                             "design": "p21/P21_PLAN.md" if mix_name in P21_MIXES else "p20/BPRIME_DESIGN.md"}
+                             "design": "p21/P21_PLAN.md" if mix_name in P21_MIXES or mix_name in P22_MIXES else "p20/BPRIME_DESIGN.md"}
         is_p18 = not bprime and bool(shares.get("r6c") or shares.get("r6cc"))
         p18_record = None
         if p18_test_mode and not is_p18:
@@ -1619,7 +1624,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
     parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
     parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B", "bpD", "bpKD", "p21KD",
-                                               "p21KDa"),
+                                               "p21KDa", "p22aKD"),
                         default=None,
                         help="real_frames: the prereg's mix (p8: with the index's N8 negatives; p18: with the "
                              "index's r6c fakes and r6cc backgrounds, v2 share 0; b' bpD / bpKD: a b' index, "
@@ -1700,7 +1705,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.real_index or args.real_kept or args.real_mix:
         raise SystemExit("--real-index / --real-kept / --real-mix are real_frames options")
     distill = None
-    if args.real_mix in ("bpD", "bpKD", "p21KD", "p21KDa"):
+    if args.real_mix in ("bpD", "bpKD", "p21KD", "p21KDa", "p22aKD"):
         if not (args.distill_teacher and args.distill_sha):
             raise SystemExit("--real-mix bpD / bpKD / p21KD / p21KDa needs --distill-teacher and --distill-sha")
         distill = {"teacher": args.distill_teacher, "teacher_sha": args.distill_sha,

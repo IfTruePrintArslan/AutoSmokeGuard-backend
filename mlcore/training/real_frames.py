@@ -582,7 +582,13 @@ P7_MIXES.update(BPRIME_MIXES)
 #: out of ``P7_MIXES``, so every earlier index, draw, manifest and golden digest is unchanged; :class:`RealFrameTiles`
 #: iterates ``TILE_KINDS`` (the p21 kinds last).
 P21_KINDS = ("ytr", "ytc")
+#: p22a: ``ccn`` = a QA-kept close-up clean frame (all-0 mask), treated exactly as a ``ytc`` frame in every draw.
+P22_KINDS = ("ccn",)
+YT_LIKE = P21_KINDS + P22_KINDS
 TILE_KINDS = KINDS + P21_KINDS
+#: what :class:`RealFrameTiles` iterates (TILE_KINDS is pinned by p21's tests): the p22 kinds last, with 0 draws unless
+#: a mix gives them a share, so every earlier draw is unchanged.
+ALL_TILE_KINDS = TILE_KINDS + P22_KINDS
 #: A1.6: a GT positive whose ignore pixels never enter the up-only KD term (ytr: its ignore band holds teacher false
 #: alarms) -- POS in every count and for L_gt; ``train_unet.DistillLoss`` takes only its label-255 pixels for L_pos.
 GROUP_POS_STRICT = 3
@@ -590,7 +596,7 @@ GROUP_POS_STRICT = 3
 GROUP_FAMILY: dict[int, int] = {GROUP_POS: GROUP_POS, GROUP_CLEAN: GROUP_CLEAN, GROUP_ANC: GROUP_ANC,
                                 GROUP_POS_STRICT: GROUP_POS}
 P21_KIND_GROUP: dict[str, int] = {"ytr": GROUP_POS_STRICT, "ytc": GROUP_CLEAN}
-TILE_KIND_GROUP: dict[str, int] = {**KIND_GROUP, **P21_KIND_GROUP}
+TILE_KIND_GROUP: dict[str, int] = {**KIND_GROUP, **P21_KIND_GROUP, "ccn": GROUP_CLEAN}
 #: P21_PLAN §4: ytc 0.25 and ytr 0.20; the other 0.55 goes to bpKD's kinds in bpKD's proportions.
 P21_YT_SHARES: dict[str, float] = {"ytr": 0.20, "ytc": 0.25}
 P21_MIXES: dict[str, dict[str, float]] = {
@@ -627,6 +633,11 @@ def p21a_shares(base_mix: str) -> dict[str, float]:
 
 
 P21_MIXES[P21A_MIX] = p21a_shares(P21A_BASE_MIX)
+#: p22a (P22_NOTES "Quick arm"): p21KDa's shares with ytc 0.20 -> 0.12 and ccn 0.08 (final shares, anchors included).
+P22A_MIX = "p22aKD"
+P22A_YTC, P22A_CCN = 0.12, 0.08
+P22_MIXES: dict[str, dict[str, float]] = {   # kept out of P21_MIXES: p21a's tests pin its keys
+    P22A_MIX: {**P21_MIXES[P21A_MIX], "ytc": P22A_YTC, "ccn": P22A_CCN}}
 
 
 def p7_split(source: str) -> str:
@@ -986,13 +997,13 @@ class RealFrameTiles:
         self.return_group = bool(return_group)
         self.augment = False
         self.kept = None if kept is None else set(kept)
-        self.frames: dict[str, list[dict[str, Any]]] = {k: [] for k in TILE_KINDS}
+        self.frames: dict[str, list[dict[str, Any]]] = {k: [] for k in ALL_TILE_KINDS}
         for f in idx["frames"]:
             if (split != "all" and f["split"] != split) or (f["kind"] == "pos" and self.kept is not None
                                                              and f["id"] not in self.kept):
                 continue
             self.frames[f["kind"]].append(f)
-        sh = {k: float(v) for k, v in shares.items() if k in TILE_KINDS and v > 0}
+        sh = {k: float(v) for k, v in shares.items() if k in ALL_TILE_KINDS and v > 0}
         total = sum(sh.values())
         if not sh or total <= 0:
             raise ValueError(f"no tile kind in {dict(shares)}")
@@ -1011,8 +1022,8 @@ class RealFrameTiles:
         for i, f in enumerate(self.frames["anc"]):
             self.anc_by_origin.setdefault(str(f.get("origin")), []).append(i)
         self.anc_origins = sorted(self.anc_by_origin)
-        self.yt_by_source: dict[str, dict[str, list[int]]] = {k: {} for k in P21_KINDS}
-        for k in P21_KINDS:
+        self.yt_by_source: dict[str, dict[str, list[int]]] = {k: {} for k in YT_LIKE}
+        for k in YT_LIKE:
             for i, f in enumerate(self.frames[k]):
                 self.yt_by_source[k].setdefault(str(f["source"]), []).append(i)
         self.yt_sources = {k: sorted(v) for k, v in self.yt_by_source.items()}
@@ -1034,7 +1045,7 @@ class RealFrameTiles:
         tags = [g[0] for g in GEOMETRY]
         cum = np.cumsum([g[2] for g in GEOMETRY])
         out = []
-        for kind in TILE_KINDS:
+        for kind in ALL_TILE_KINDS:
             for _ in range(self.alloc.get(kind, 0)):
                 if kind == "anc":   # b': the origin first (A1 : A2 = 2 : 1), then a frame, then one of its crops
                     out.append(self._draw_anchor(rng))
@@ -1045,7 +1056,7 @@ class RealFrameTiles:
                 elif kind == "n8r":   # p8 amendment 2: the origin first (exhaust videos / bgx, 50 / 50), then a vehicle
                     cands = self.n8r_by_origin[self.n8r_origins[int(rng.integers(len(self.n8r_origins)))]]
                     fi = cands[int(rng.integers(len(cands)))]
-                elif kind in P21_KINDS:   # p21: the channel first, then a frame of it
+                elif kind in YT_LIKE:   # p21: the channel first, then a frame of it
                     srcs = self.yt_sources[kind]
                     cands = self.yt_by_source[kind][srcs[int(rng.integers(len(srcs)))]]
                     fi = cands[int(rng.integers(len(cands)))]
@@ -1082,7 +1093,7 @@ class RealFrameTiles:
                         scales = sorted(f["fallback"])
                         sc = scales[int(rng.integers(len(scales)))]
                         boxes, geom = f["fallback"][sc], f"plume_{sc}"
-                    elif kind in P21_KINDS:   # p21: no DB-Net region -> ytr's core box, ytc's teacher-peak crops
+                    elif kind in YT_LIKE:   # p21: no DB-Net region -> ytr's core box, ytc's teacher-peak crops
                         boxes, geom = f["p21_fallback"], "p21_fallback"
                     else:
                         boxes, geom = f["rear"], "rear"
@@ -1162,9 +1173,9 @@ class RealFrameTiles:
         """p21: ytr / ytc tiles per channel (``yt:<channel_id>``) in the current epoch's draws."""
         out: dict[str, Counter] = {}
         for kind, fi, *_r in self._plan:
-            if kind in P21_KINDS:
+            if kind in YT_LIKE:
                 out.setdefault(kind, Counter())[str(self.frames[kind][fi]["source"])] += 1
-        return {k: dict(sorted(out[k].items())) for k in P21_KINDS if k in out}
+        return {k: dict(sorted(out[k].items())) for k in YT_LIKE if k in out}
 
     def __len__(self) -> int:
         return self.length
@@ -1182,7 +1193,7 @@ class RealFrameTiles:
         tile = to_tile(img[y0:y1, x0:x1])
         if kind == "anc":   # b': an unlabelled anchor -- every pixel out of the GT terms (its target is the teacher)
             mask = np.full((P7_TILE, P7_TILE), MASK_IGNORE, np.uint8)
-        elif kind == "pos" or kind in P21_KINDS:   # p21: ytr / ytc carry a frame-size mask as the positives do
+        elif kind == "pos" or kind in YT_LIKE:   # p21: ytr / ytc carry a frame-size mask as the positives do
             m = cv2.imread(f["mask"], cv2.IMREAD_GRAYSCALE)
             if m is None or list(m.shape) != list(f["shape"]):
                 raise OSError(f"{f['id']}: mask unreadable or not {f['shape']}")
@@ -1209,7 +1220,7 @@ class RealFrameTiles:
 
     def manifest(self) -> dict[str, Any]:
         idx = json.loads(self.index_path.read_text())
-        kinds = [k for k in TILE_KINDS if k in P18_KINDS or self.frames[k]]
+        kinds = [k for k in ALL_TILE_KINDS if k in P18_KINDS or self.frames[k]]
         out = {"index": str(self.index_path), "index_sha256": RP._sha256(self.index_path),
                "label_rule": idx.get("label_rule"), "split": self.split, "split_rule": idx.get("split"),
                "n8": idx.get("n8"),
@@ -1240,7 +1251,7 @@ class RealFrameTiles:
             out.update({
                 "bprime": idx.get("bprime"), "p18_index": idx.get("p18_index"), "return_group": self.return_group,
                 "groups": {"kinds": {GROUP_NAMES[g]: [k for k in KINDS if KIND_GROUP[k] == g]
-                                     + [k for k in P21_KINDS if GROUP_FAMILY[P21_KIND_GROUP[k]] == g and self.frames[k]]
+                                     + [k for k in YT_LIKE if GROUP_FAMILY[TILE_KIND_GROUP[k]] == g and self.frames[k]]
                                      for g in GROUP_NAMES},
                            "tiles": self.group_counts()},
                 "polarity": self.polarity_counts(),
@@ -1259,11 +1270,13 @@ class RealFrameTiles:
                 "yt_sampling": "channel first (uniform over the channels of the split), then frame (uniform inside "
                                "the channel); boxes: the DB-Net regions per GEOMETRY, else p21_fallback",
                 "yt_channel_frames": {k: {s: len(v) for s, v in sorted(self.yt_by_source[k].items())}
-                                      for k in P21_KINDS},
+                                      for k in YT_LIKE if k in P21_KINDS or self.frames[k]},
                 "yt_channel_tiles": self.yt_channel_counts(),
                 "up_only_kd_strict": [k for k in P21_KINDS if P21_KIND_GROUP[k] == GROUP_POS_STRICT]})
         if idx.get("p21a") is not None:   # A4 (p21KDa) only: the base choice, the anchors, the shares
             out["p21a"] = idx["p21a"]
+        if idx.get("p22a") is not None:   # p22a only
+            out["p22a"] = idx["p22a"]
         return out
 
     @property
@@ -3503,6 +3516,181 @@ def p21a_gates(index_path: str | Path) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# p22a (P22_NOTES "Quick arm"): p21KDa plus ccn -- QA-kept close-up clean frames
+# --------------------------------------------------------------------------- #
+
+P22A_SCHEMA = "asg.p22a_index/1"
+P22A_RULE = ("P22 quick arm: the p21KDa index unchanged plus ccn frames (the bg-QA kits' keep == true frames, all-0 "
+             "masks, treated as ytc), after the same leak check as ytc (known ids, E2_EXCLUDE ids and pHash); p21KDa's "
+             "own gates (G7, G7b, QA sheet, labels, leak, darkness) run on the parent index")
+
+
+def ccn_clip_id(path: str | Path) -> str:
+    """A ccn frame's clip / video id from its file name: ``pexels_<id>_f<n>`` -> ``pexels_<id>``, ``<video>_<frame>``
+    -> ``<video>``."""
+    stem = Path(path).stem
+    return stem.rsplit("_f", 1)[0] if stem.startswith("pexels_") else stem.rsplit("_", 1)[0]
+
+
+def ccn_kept_frames(merged: Sequence[str | Path]) -> list[str]:
+    """The frame paths with ``keep is True`` in the QA kits' merged.json files (sorted, unique)."""
+    out: set[str] = set()
+    for m in merged:
+        doc = json.loads(Path(m).read_text())
+        out |= {str(p) for p, v in doc.items() if isinstance(v, Mapping) and v.get("keep") is True}
+    return sorted(out)
+
+
+def _ccn_leaks(paths: Sequence[str], ex: Mapping[str, Any], known: frozenset, base_vids: set[str]) -> dict[str, str]:
+    """``{path: why}`` for the ccn frames the ytc leak check would drop (video in the base / known ids, an id in
+    E2_EXCLUDE, a pHash match)."""
+    out: dict[str, str] = {}
+    for p in paths:
+        c = ccn_clip_id(p)
+        num = c.split("_", 1)[1] if c.startswith("pexels_") else c
+        if c in base_vids or c in known:
+            out[p] = "known_id"
+        elif c.lower() in ex["ids"] or num.lower() in ex["ids"]:
+            out[p] = "e2_id"
+        elif _leak_rows(_image_hashes(p), ex):
+            out[p] = "e2_phash"
+    return out
+
+
+def build_p22a_index(p21a_index: str | Path, merged: Sequence[str | Path], grids_dir: str | Path,
+                     out_path: str | Path, *, e2_exclude: str | Path, known_ids: str | Path,
+                     device: str | None = None) -> dict[str, Any]:
+    """The p22a tile index: every frame of the p21KDa index *p21a_index* as it is, plus one ``ccn`` frame per kept
+    frame of *merged* (:func:`ccn_kept_frames`) that survives the leak check -- an entry as a ytc frame's (DB-Net
+    boxes per ``GEOMETRY``, else crops round the grid's peak; an all-0 mask written beside the index; source and
+    group ``ccn:<clip id>``)."""
+    parent = Path(p21a_index)
+    pidx = json.loads(parent.read_text())
+    if (pidx.get("p21a") or {}).get("schema") != P21A_SCHEMA or pidx.get("p22a") is not None:
+        raise ValueError(f"{parent}: give the p21KDa index (real_frames p21a index)")
+    ex = load_e2_exclude(e2_exclude)
+    known, known_sha = _known_youtube_ids(known_ids)
+    base_vids = {m.group(1) for f in pidx["frames"] for m in [_YT_VIDEO_SOURCE.match(str(f.get("source", "")))] if m}
+    paths = ccn_kept_frames(merged)
+    dropped = _ccn_leaks(paths, ex, known, base_vids)
+    paths = [p for p in paths if p not in dropped]
+    out_dir = Path(out_path).parent
+    mdir = out_dir / "ccn_masks"
+    mdir.mkdir(parents=True, exist_ok=True)
+    refs = {f"ccn:{Path(p).stem}": Path(p) for p in paths}
+    shas = _fresh_grids(grids_dir, refs, device)
+    new: list[dict[str, Any]] = []
+    for ref, pth in refs.items():
+        img = cv2.imread(str(pth), cv2.IMREAD_COLOR)
+        if img is None:
+            raise OSError(f"{pth} unreadable")
+        shape = tuple(int(v) for v in img.shape[:2])
+        mp = mdir / f"{pth.stem}.png"
+        cv2.imwrite(str(mp), np.zeros(shape, np.uint8))
+        grid = load_grid(grids_dir, ref, shape)
+        boxes = {tag: _box_list(b for b, _i, _r in frame_regions(grid, shape, thr)) for tag, thr, _s in GEOMETRY}
+        gy, gx = np.unravel_index(int(np.argmax(grid)), grid.shape[:2])
+        peak = [(gx + 0.5) * shape[1] / grid.shape[1], (gy + 0.5) * shape[0] / grid.shape[0]]
+        src = f"ccn:{ccn_clip_id(pth)}"
+        new.append({"kind": "ccn", "id": ref, "ref": ref, "path": str(pth), "sha256": shas[ref],
+                    "shape": list(shape), "source": src, "group": src, "split": p7_split(src),
+                    "mask": str(mp.resolve()), "mask_sha256": RP._sha256(mp), "boxes": boxes,
+                    "p21_fallback": p21_peak_boxes(peak, shape), "rear": [], "video": ccn_clip_id(pth), "window": "",
+                    "smoke_px": 0, "ignore_px": 0})
+    by = Counter(f["split"] for f in new)
+    if not by.get("train") or not by.get("val"):
+        raise ValueError(f"ccn frames are in {dict(by)} only after the leak check: train and val are needed")
+    rec = {"schema": P22A_SCHEMA, "mix": P22A_MIX, "shares": P22_MIXES[P22A_MIX], "rule": P22A_RULE,
+           "parent": {"file": str(parent.resolve()), "sha256": RP._sha256(parent), "frames": len(pidx["frames"])},
+           "kits": [{"file": str(Path(m).resolve()), "sha256": RP._sha256(Path(m))} for m in merged],
+           "ccn": {"frames": len(new), "sources": len({f["source"] for f in new}), "by_split": dict(by),
+                   "dropped": dropped},
+           "leak": {"e2_exclude": {"file": ex["file"], "sha256": ex["sha256"], "frames": len(ex["refs"]),
+                                   "ids": len(ex["ids"]), "scheme": E2X_PHASH_SCHEME},
+                    "known_ids": {"file": str(Path(known_ids).resolve()), "sha256": known_sha},
+                    "match": {"ph_max": LEAK_PH_MAX, "dh_max": LEAK_DH_MAX}},
+           "frames_after": len(pidx["frames"]) + len(new)}
+    res = {k: v for k, v in pidx.items() if k != "frames"}
+    res.update(p22a=rec, frames=pidx["frames"] + new,
+               counts={**pidx.get("counts", {}), "ccn": len(new)},
+               by_kind_split={**pidx.get("by_kind_split", {}), **{f"ccn:{s}": n for s, n in sorted(by.items())}})
+    Path(out_path).write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def p22a_gates(index_path: str | Path) -> dict[str, Any]:
+    """The p22a index's pre-training gates: its p21KDa parent is the very file it was built on and passes every
+    p21KDa gate (:func:`p21a_gates`: the p18 base's G7 / G7b / QA sheet, the labels, the leak check, the darkness
+    audit); the shares are the code's; every ccn frame is unchanged, a kept frame of the kits (unchanged), has an
+    all-0 mask, and passes the leak check again against the E2_EXCLUDE.json that exists now (known ids, ids, pHash);
+    ccn is in train and val.  Raises :class:`P21GateError`."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    a = idx.get("p22a")
+    if not isinstance(a, dict) or a.get("schema") != P22A_SCHEMA:
+        raise P21GateError(f"{ip.name}: not a p22a index")
+    errs: list[str] = []
+    out: dict[str, Any] = {"index_sha256": RP._sha256(ip), "mix": P22A_MIX, "rule": P22A_RULE}
+    if (a.get("mix"), a.get("shares")) != (P22A_MIX, P22_MIXES[P22A_MIX]):
+        errs.append("the index was built for other p22a shares")
+    pp = Path(a["parent"]["file"])
+    parent = None
+    if not pp.is_file() or RP._sha256(pp) != a["parent"]["sha256"]:
+        errs.append(f"the p21KDa index {pp.name} is missing or changed since the p22a index was built")
+    else:
+        try:
+            out["p21a"] = p21a_gates(pp)
+        except P21GateError as exc:
+            errs.append(f"the p21KDa parent's gates: {exc}")
+        parent = json.loads(pp.read_text())
+    ccn = [f for f in idx["frames"] if f["kind"] == "ccn"]
+    if parent is not None and idx["frames"][:len(parent["frames"])] != parent["frames"]:
+        errs.append("the index's non-ccn frames are not the parent's")
+    if a.get("frames_after") != len(idx["frames"]) or len(ccn) != a["ccn"]["frames"]:
+        errs.append("the index's frames are not the ones recorded")
+    by = Counter(f["split"] for f in ccn)
+    if not by.get("train") or not by.get("val"):
+        errs.append(f"ccn is needed in train and val, the index has {dict(by)}")
+    kept: set[str] = set()
+    for k in a["kits"]:
+        kp = Path(k["file"])
+        if not kp.is_file() or RP._sha256(kp) != k["sha256"]:
+            errs.append(f"the QA kit {kp.parent.name}/{kp.name} is missing or changed")
+        else:
+            kept |= set(ccn_kept_frames([kp]))
+    ef = Path(a["leak"]["e2_exclude"]["file"])
+    kf = Path(a["leak"]["known_ids"]["file"])
+    if ef.name != E2_EXCLUDE_NAME or not ef.is_file() or RP._sha256(ef) != a["leak"]["e2_exclude"]["sha256"]:
+        errs.append(f"{ef.name} is missing or changed since the leak check: rebuild the index")
+    elif not kf.is_file() or RP._sha256(kf) != a["leak"]["known_ids"]["sha256"]:
+        errs.append(f"{kf.name} is missing or changed since the leak check: rebuild the index")
+    else:
+        ex, (known, _s) = load_e2_exclude(ef), _known_youtube_ids(kf)
+        bv = {m.group(1) for f in idx["frames"] if f["kind"] != "ccn"
+              for m in [_YT_VIDEO_SOURCE.match(str(f.get("source", "")))] if m}
+        leaks = _ccn_leaks([f["path"] for f in ccn], ex, known, bv)
+        if leaks:
+            errs.append(f"{len(leaks)} ccn frames fail the leak check (e.g. {sorted(leaks.items())[:2]})")
+        out["leak"] = {"checked": len(ccn), "failed": len(leaks)}
+    for f in ccn:
+        if f["path"] not in kept:
+            errs.append(f"{f['id']} is not a keep == true frame of the kits")
+        elif not Path(f["path"]).is_file() or RP._sha256(Path(f["path"])) != f["sha256"]:
+            errs.append(f"{f['id']}: the frame is missing or changed")
+        else:
+            m = cv2.imread(f["mask"], cv2.IMREAD_GRAYSCALE)
+            if (m is None or list(m.shape) != list(f["shape"]) or m.any()
+                    or RP._sha256(Path(f["mask"])) != f["mask_sha256"]):
+                errs.append(f"{f['id']}: the mask is not an unchanged all-0 frame-size mask")
+        if len(errs) > 8:
+            break
+    if errs:
+        raise P21GateError(f"{ip.name}: " + "; ".join(errs[:9]))
+    out["ccn"] = {"frames": len(ccn), "by_split": dict(by)}
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -3677,6 +3865,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--tiles-seed", type=int, default=DARKNESS_TILES_SEED)
     a = p21as.add_parser("gates", help="every p21KDa pre-training gate (p21a_gates); exit 3 when one fails")
     a.add_argument("--index", required=True, help="the p21KDa tile index")
+    p22ap = sub.add_parser("p22a", help="p22a: the p21KDa index plus ccn (QA-kept close-up clean frames)")
+    p22as = p22ap.add_subparsers(dest="p22acmd", required=True)
+    a = p22as.add_parser("index", help="the p22a tile index, after the ccn leak check")
+    a.add_argument("--p21a-index", required=True)
+    a.add_argument("--merged", nargs="+", required=True, help="the QA kits' merged.json files (keep == true used)")
+    a.add_argument("--grids", required=True, help="DB-Net grids of the ccn frames (ccn:<frame>)")
+    a.add_argument("--e2-exclude", required=True, help=f"p19/E2/{E2_EXCLUDE_NAME} (read only)")
+    a.add_argument("--known-ids", required=True)
+    a.add_argument("--out", required=True)
+    a.add_argument("--device", default=None)
+    a = p22as.add_parser("gates", help="every p22a pre-training gate (p22a_gates); exit 3 when one fails")
+    a.add_argument("--index", required=True)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.cmd == "grids":
@@ -3711,6 +3911,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 res = {k: v for k, v in res.items() if k != "results"} | {
                     "darkness_auc": {m: r["darkness_auc"] for m, r in res["results"].items()}}
         except P21GateError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 3
+    elif args.cmd == "p22a":
+        try:
+            if args.p22acmd == "index":
+                res = build_p22a_index(args.p21a_index, args.merged, args.grids, args.out,
+                                       e2_exclude=args.e2_exclude, known_ids=args.known_ids, device=args.device)
+            else:
+                res = p22a_gates(args.index)
+        except (P21GateError, FileExistsError) as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 3
     elif args.cmd == "p21a":
