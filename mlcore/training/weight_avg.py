@@ -21,7 +21,7 @@ from typing import Any, Iterable, Mapping, Sequence
 import torch
 from torch import nn
 
-from .real_frames import P7_MIXES, P21_MIXES, RealFrameTiles
+from .real_frames import P7_MIXES, P21_MIXES, P22_MIXES, RealFrameTiles
 from .train_unet import SHIPPED_SHA256
 
 PROTECTED_NAME = "smoke_unet.pt"
@@ -240,7 +240,7 @@ def build_bn_loader(index: Path, kept: Path, mix: str, n_batches: int, seed: int
     """The b' training stream (``RealFrameTiles`` on the mix's shares, ``return_group``), as train_unet builds it."""
     from torch.utils.data import DataLoader  # noqa: PLC0415
 
-    mixes = {**P7_MIXES, **P21_MIXES}
+    mixes = {**P7_MIXES, **P21_MIXES, **P22_MIXES}
     if mix not in mixes:
         raise ValueError(f"unknown mix {mix!r} (one of {sorted(mixes)})")
     shares = {k: v for k, v in mixes[mix].items() if k != "v2"}
