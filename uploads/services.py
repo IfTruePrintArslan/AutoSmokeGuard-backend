@@ -24,6 +24,7 @@ Any failure at any gate raises :class:`UploadError`, which carries the exact
 human-readable message.  The view catches it once and turns it into the
 standard error envelope.
 """
+import io
 import logging
 import math
 
@@ -155,6 +156,49 @@ def _displayed_size(img):
     return width, height
 
 
+def _decode_pixels(source, reduced=True):
+    """
+    Decode every row of the image; raises if the data runs out first.
+
+    ``reduced`` asks the JPEG decoder for its smallest output scale: it still
+    reads the whole file, so missing data is still noticed, but a 50-megapixel
+    photo does not need 150 MB here.  Other formats ignore it.
+    """
+    from PIL import Image
+
+    with Image.open(source) as image:
+        if reduced:
+            image.draft(None, (1, 1))
+        image.load()
+        return image.tobytes()
+
+
+def _lacks_only_the_end_marker(path):
+    """
+    True for a JPEG that has all its pixel data but no end-of-image marker.
+
+    Some cameras write such files and every viewer shows them in full, but
+    Pillow reports them exactly like a file cut off half-way.  To tell the two
+    apart, put the marker back with and without some extra data before it: a
+    decoder that already has every pixel ignores the extra data, one that is
+    still waiting for pixels draws it.  Compared at full scale, because the
+    reduced one leaves out the later passes of a progressive JPEG.
+    """
+    with open(path, 'rb') as handle:
+        data = handle.read()
+    if not data.startswith(b'\xff\xd8'):
+        return False
+    data = data.removesuffix(b'\xff')
+    try:
+        bare, padded = (
+            _decode_pixels(io.BytesIO(data + extra + b'\xff\xd9'), reduced=False)
+            for extra in (b'', b'\x35\xca' * 64)
+        )
+        return bare == padded
+    except Exception:  # noqa: BLE001 - still undecodable, so it is not that case
+        return False
+
+
 def probe_image(path):
     """
     Decode the image at ``path`` and return ``(width, height)``.
@@ -163,16 +207,20 @@ def probe_image(path):
     the frame sideways swaps the two dimensions (see :func:`_displayed_size`).
     The geometry guards run on that same size.
 
-    Three gates, cheapest first:
+    Four gates, cheapest first:
 
     1. **Header + geometry.** ``Image.open`` parses only the header, so the
        declared dimensions are known before a single pixel is decoded. They
        are checked against the decompression-bomb policy in
        :mod:`common.validators` and an oversized canvas is rejected here —
        nothing downstream ever allocates it.
-    2. **Integrity.** Pillow's ``verify()`` catches truncated/corrupt data.
+    2. **Integrity.** Pillow's ``verify()`` catches structural damage. For
+       PNG it checks the whole file; for JPEG and BMP only the header.
     3. **Geometry, again, from a fresh handle** — ``verify()`` leaves the
        ``Image`` unusable for anything else, including reading ``.size``.
+    4. **Completeness.** Every row is decoded.  OpenCV fills the missing part
+       of a cut-off JPEG with grey instead of failing, so without this gate
+       such a file is analysed and reported as clean.
 
     Any decode failure is reported as ``corrupt_file`` (the magic bytes
     matched but the payload behind them did not); an over-large canvas is
@@ -236,6 +284,17 @@ def probe_image(path):
             'corrupt_file',
             'The image could not be decoded — it may be corrupt or truncated.',
         ) from exc
+
+    # -- 4. Completeness ------------------------------------------------------
+    try:
+        _decode_pixels(path)
+    except decode_errors as exc:
+        if not _lacks_only_the_end_marker(path):
+            raise UploadError(
+                'corrupt_file',
+                'The image is incomplete or damaged: part of the picture is '
+                'missing. Please upload the original file again.',
+            ) from exc
 
     return width, height
 
