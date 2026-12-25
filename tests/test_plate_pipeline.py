@@ -24,6 +24,7 @@ scripted fake.  :class:`PlateReader` itself is unit-tested with a fake
 detector/OCR, plus one real ONNX run on a committed fixture.
 """
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -273,6 +274,93 @@ def test_reader_statuses_pass_through(monkeypatch, tmp_path, plates, status):
         assert plate['image_path'] == 'plates/p0.jpg', 'the officer can still read it'
     if status == 'uncertain':
         assert plate['confidence'] == pytest.approx(0.41)
+
+
+# ---------------------------------------------------------------------------
+# A plate cut off by the edge of the picture is never "read"
+# ---------------------------------------------------------------------------
+
+def still_with_vehicle(x, y, w, h):
+    """One smoking vehicle in the 320 x 240 still image."""
+    return [[detection(x, y=y, w=w, h=h, smoking=True)]]
+
+
+@pytest.mark.parametrize('vehicle, plate_box', [
+    ((200, 60, 120, 90), (40, 40, 120, 60)),      # right edge, exactly
+    ((198, 60, 120, 90), (40, 40, 119, 60)),      # right edge, 3 px short after two truncations
+    ((0, 60, 120, 90), (0, 40, 80, 60)),          # left
+    ((100, 0, 120, 90), (20, 0, 90, 20)),         # top
+    ((100, 150, 120, 90), (20, 70, 90, 90)),      # bottom
+], ids=['right', 'right-nearly', 'left', 'top', 'bottom'])
+def test_plate_touching_the_image_edge_is_uncertain(monkeypatch, tmp_path, plates, vehicle, plate_box):
+    plates.results = [replace(plate_result(confidence=0.9999), box=plate_box)]
+    result = run(monkeypatch, tmp_path, still_with_vehicle(*vehicle), kind='image')
+
+    plate = by_track(result)[0]['plate']
+    assert plate['status'] == 'uncertain'
+    assert plate['text'] == SECRET_PLATE and plate['confidence'] == pytest.approx(0.9999), \
+        'only the status changes; the officer still sees the reading'
+    assert plate['image_path'] == 'plates/p0.jpg'
+
+
+@pytest.mark.parametrize('vehicle, plate_box', [
+    ((100, 60, 120, 90), (40, 40, 120, 60)),      # touches the vehicle crop, not the picture
+    ((200, 60, 120, 90), (30, 40, 110, 60)),      # vehicle touches the picture, plate does not
+], ids=['crop-edge-only', 'vehicle-edge-only'])
+def test_whole_plate_away_from_the_image_edge_stays_read(monkeypatch, tmp_path, plates, vehicle, plate_box):
+    plates.results = [replace(plate_result(), box=plate_box)]
+    result = run(monkeypatch, tmp_path, still_with_vehicle(*vehicle), kind='image')
+    assert by_track(result)[0]['plate']['status'] == 'read'
+
+
+@pytest.mark.parametrize('status', ['uncertain', 'unreadable'])
+def test_other_statuses_are_kept_at_the_image_edge(monkeypatch, tmp_path, plates, status):
+    plates.results = [replace(plate_result(status), box=(40, 40, 120, 60))]
+    result = run(monkeypatch, tmp_path, still_with_vehicle(200, 60, 120, 90), kind='image')
+    assert by_track(result)[0]['plate']['status'] == status
+
+
+def test_image_edge_is_found_on_a_downscaled_crop(monkeypatch, tmp_path, plates):
+    """A banked crop of a huge vehicle is smaller than its box in the picture."""
+    frame = np.full((2000, 4000, 3), 40, dtype=np.uint8)
+    script = still_with_vehicle(1440, 500, 2560, 1000)          # banked at half size: 1280 x 500
+    for box, expected in (((1000, 300, 1278, 360), 'uncertain'), ((900, 300, 1200, 360), 'read')):
+        plates.results = [replace(plate_result(), box=box)]
+        result = run(monkeypatch, tmp_path, script, kind='image', frames=[frame])
+        assert by_track(result)[0]['plate']['status'] == expected
+
+
+def test_edge_rule_follows_the_crop_the_plate_was_read_from():
+    """Whole-plate areas stay aligned with the crops, best first."""
+    bank = CropBank(per_track=2)
+    bank.offer(5, np.full((10, 20, 3), 1, dtype=np.uint8), 1.0, whole_area=(0, 0, 11, 10))
+    bank.offer(5, np.full((10, 20, 3), 2, dtype=np.uint8), 9.0, whole_area=(0, 0, 22, 10))
+    bank.offer(5, np.full((10, 20, 3), 3, dtype=np.uint8), 5.0)
+    assert [int(c[0, 0, 0]) for c in bank.crops(5)] == [2, 3]
+    assert bank.whole_areas(5) == [(0.0, 0.0, 22.0, 10.0), None]
+    assert bank.whole_areas(99) == []
+
+
+def test_real_reader_does_not_call_a_cut_off_plate_read(monkeypatch, tmp_path):
+    """The real ONNX path: the same car, whole and with the picture ending inside its plate."""
+    pytest.importorskip('onnxruntime')
+    if not runtime_mod.plate_runtime_status(MLConfig().validate()).available:
+        pytest.skip('plate runtime unavailable on this machine')
+    scene = cv2.imread(str(FIXTURES / 'scene_car.png'))
+    height, width = scene.shape[:2]
+    whole = PlateReader(MLConfig().validate()).read_vehicle([scene])
+    x1, _y1, x2, _y2 = whole.box
+    cut_at = x1 + int((x2 - x1) * 0.55)
+
+    statuses = {}
+    for name, picture in (('whole', scene), ('cut', scene[:, :cut_at])):
+        script = still_with_vehicle(0, 0, picture.shape[1], height)
+        result = run(monkeypatch, tmp_path, script, kind='image', frames=[picture.copy()],
+                     config=MLConfig(plate_confidence_threshold=0.30), out=name)
+        statuses[name] = by_track(result)[0]['plate']
+    assert statuses['whole']['status'] == 'read' and statuses['whole']['text'] == 'LEA1234'
+    assert statuses['cut']['text'], 'precondition: part of the plate is still read'
+    assert statuses['cut']['status'] == 'uncertain'
 
 
 # ---------------------------------------------------------------------------

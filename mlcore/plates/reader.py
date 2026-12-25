@@ -12,6 +12,10 @@ Status rules, in order:
 * ``read``       -- combined confidence >= ``MLConfig.plate_confidence_threshold``;
 * ``uncertain``  -- text found, confidence below the threshold.
 
+The pipeline turns ``read`` into ``uncertain`` when the plate box reaches the
+edge of the picture (``mlcore.pipeline._check_cut_off_plate``): this module
+sees vehicle crops and cannot tell where the picture ends.
+
 ``skipped`` is never produced here: it is the pipeline's status for vehicles
 it does not read.
 

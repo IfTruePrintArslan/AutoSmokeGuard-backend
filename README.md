@@ -355,7 +355,9 @@ follow `ASG_ML_ASSETS`). The admin setting of the same name defaults to the
 same 0.99 (`system_config.rules.PLATE_CONFIDENCE_DEFAULT`). Migration
 `0005_plate_confidence_default_099` also moves a stored value still at the
 old default 0.70 to 0.99; any other stored value is an admin's choice and is
-kept (its reverse step changes nothing). Plate text is personal data and is
+kept (its reverse step changes nothing). Whatever its confidence, a plate
+whose box reaches the edge of the picture is `uncertain`, never `read`: the
+rest of it may be outside the picture. Plate text is personal data and is
 never logged.
 
 ### Plate reading measured on Pakistani plates
