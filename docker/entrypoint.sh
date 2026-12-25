@@ -96,6 +96,11 @@ fi
 # Memory: every worker process loads its own models.  The DB-Net video smoke
 # detector (mlcore/smoke_cver.py) adds about 0.45 GB per worker on CPU, so the
 # default GUNICORN_WORKERS=2 needs about 0.9 GB more than without it.
+# Database connections: gunicorn serves requests from a fixed set of threads,
+# so keeping each thread's connection open for a while is safe and bounded by
+# workers x threads. The settings default is 0 (close after every request),
+# which runserver needs because it starts a new thread per connection.
+export DB_CONN_MAX_AGE="${DB_CONN_MAX_AGE:-60}"
 exec gunicorn config.wsgi:application \
     --bind 0.0.0.0:8000 \
     --workers "${GUNICORN_WORKERS:-2}" \

@@ -420,9 +420,15 @@ DATABASES = {
         'PASSWORD': _db_password,
         'HOST': _url.hostname or 'localhost',
         'PORT': str(_url.port or 5432),
-        # Persistent connections, re-validated before reuse so a server or
-        # container restart costs one reconnect instead of a 500.
-        'CONN_MAX_AGE': _env_int('DB_CONN_MAX_AGE', 60),
+        # Close each connection when its request ends.  Connections belong to
+        # threads, and runserver (the launcher's server) starts a new thread
+        # per HTTP connection: a kept connection can never be reused there and
+        # stays open after its thread is gone, until max_connections runs out
+        # and every request fails.  Only a server with a fixed thread pool may
+        # raise this; docker/entrypoint.sh does so for gunicorn.
+        'CONN_MAX_AGE': _env_int('DB_CONN_MAX_AGE', 0),
+        # Reused connections are re-validated first, so a server or container
+        # restart costs one reconnect instead of a 500.
         'CONN_HEALTH_CHECKS': True,
         'OPTIONS': _db_options,
         # Django's test runner creates test_<NAME> on the same server (the
