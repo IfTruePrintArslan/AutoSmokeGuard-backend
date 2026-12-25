@@ -583,12 +583,15 @@ P7_MIXES.update(BPRIME_MIXES)
 #: iterates ``TILE_KINDS`` (the p21 kinds last).
 P21_KINDS = ("ytr", "ytc")
 #: p22a: ``ccn`` = a QA-kept close-up clean frame (all-0 mask), treated exactly as a ``ytc`` frame in every draw.
-P22_KINDS = ("ccn",)
-YT_LIKE = P21_KINDS + P22_KINDS
+P22_KINDS = ("ccn", "ccr")   # ccr (p22b): one product-proposer region crop of a clean close-up clip frame, no flip
+#: p23 (P23_PLAN A6): ``phr`` = a smoky photo, labelled and drawn as ytr; ``hcn`` = a targeted clean frame or photo, as
+#: ytc.  Last in the loader's order, so every earlier mix keeps its draws.
+P23_KINDS = ("phr", "hcn")
+YT_LIKE = P21_KINDS + P22_KINDS + P23_KINDS
 TILE_KINDS = KINDS + P21_KINDS
 #: what :class:`RealFrameTiles` iterates (TILE_KINDS is pinned by p21's tests): the p22 kinds last, with 0 draws unless
 #: a mix gives them a share, so every earlier draw is unchanged.
-ALL_TILE_KINDS = TILE_KINDS + P22_KINDS
+ALL_TILE_KINDS = TILE_KINDS + P22_KINDS + P23_KINDS
 #: A1.6: a GT positive whose ignore pixels never enter the up-only KD term (ytr: its ignore band holds teacher false
 #: alarms) -- POS in every count and for L_gt; ``train_unet.DistillLoss`` takes only its label-255 pixels for L_pos.
 GROUP_POS_STRICT = 3
@@ -596,7 +599,8 @@ GROUP_POS_STRICT = 3
 GROUP_FAMILY: dict[int, int] = {GROUP_POS: GROUP_POS, GROUP_CLEAN: GROUP_CLEAN, GROUP_ANC: GROUP_ANC,
                                 GROUP_POS_STRICT: GROUP_POS}
 P21_KIND_GROUP: dict[str, int] = {"ytr": GROUP_POS_STRICT, "ytc": GROUP_CLEAN}
-TILE_KIND_GROUP: dict[str, int] = {**KIND_GROUP, **P21_KIND_GROUP, "ccn": GROUP_CLEAN}
+TILE_KIND_GROUP: dict[str, int] = {**KIND_GROUP, **P21_KIND_GROUP, "ccn": GROUP_CLEAN, "ccr": GROUP_CLEAN,
+                                   "phr": GROUP_POS_STRICT, "hcn": GROUP_CLEAN}
 #: P21_PLAN §4: ytc 0.25 and ytr 0.20; the other 0.55 goes to bpKD's kinds in bpKD's proportions.
 P21_YT_SHARES: dict[str, float] = {"ytr": 0.20, "ytc": 0.25}
 P21_MIXES: dict[str, dict[str, float]] = {
@@ -638,6 +642,37 @@ P22A_MIX = "p22aKD"
 P22A_YTC, P22A_CCN = 0.12, 0.08
 P22_MIXES: dict[str, dict[str, float]] = {   # kept out of P21_MIXES: p21a's tests pin its keys
     P22A_MIX: {**P21_MIXES[P21A_MIX], "ytc": P22A_YTC, "ccn": P22A_CCN}}
+#: p22b (P21_PLAN A9): the final shares, anchors included (they sum to 1.000).
+P22B_MIX = "p22bKD"
+P22_MIXES[P22B_MIX] = {"pos": 0.132, "r6c": 0.044, "r6cc": 0.022, "n8": 0.066, "n8r": 0.066, "bgx": 0.025,
+                       "mined": 0.025, "ytr": 0.16, "ytc": 0.10, "ccn": 0.02, "ccr": 0.14, "anc": 0.20}
+#: p22c (P21_PLAN A10): the p22bKD data and shares (the p22b index); the extra loss term is train_unet's.
+P22C_MIX = "p22cKD"
+P22_MIXES[P22C_MIX] = dict(P22_MIXES[P22B_MIX])
+#: p22e (P21_PLAN A12): p22c's objective on p22b's data plus the gated light fakes r6l / r6lc.
+P22E_MIX = "p22eKD"
+P22_MIXES[P22E_MIX] = {"pos": 0.132, "r6c": 0.044, "r6cc": 0.022, "r6l": 0.06, "r6lc": 0.03, "n8": 0.066, "n8r": 0.066,
+                       "bgx": 0.025, "mined": 0.025, "ytr": 0.16, "ytc": 0.07, "ccn": 0.02, "ccr": 0.08, "anc": 0.20}
+#: p22f (P21_PLAN A13): p22e plus the round-2 light fakes (more r6l) and close fakes r6x / r6xc.
+P22F_MIX = "p22fKD"
+P22_MIXES[P22F_MIX] = {"pos": 0.132, "r6c": 0.044, "r6cc": 0.022, "r6l": 0.08, "r6lc": 0.03, "r6x": 0.05,
+                       "r6xc": 0.04, "n8": 0.046, "n8r": 0.046, "bgx": 0.025, "mined": 0.025, "ytr": 0.13,
+                       "ytc": 0.05, "ccn": 0.02, "ccr": 0.06, "anc": 0.20}
+#: A13's fallback when the close pool is not usable (no r6x / r6xc).
+P22FL_MIX = "p22fLKD"
+P22_MIXES[P22FL_MIX] = {"pos": 0.132, "r6c": 0.044, "r6cc": 0.022, "r6l": 0.08, "r6lc": 0.03, "n8": 0.066,
+                        "n8r": 0.066, "bgx": 0.025, "mined": 0.025, "ytr": 0.16, "ytc": 0.05, "ccn": 0.02,
+                        "ccr": 0.08, "anc": 0.20}
+P22F_MIXES = (P22F_MIX, P22FL_MIX)
+#: p23 (P23_PLAN A6): the arm's mix, its final shares (anchors included) and the fewest new train sources per kind that
+#: allow training.  The only place these numbers are set: index, gates and trainer all read them here.
+P23_ARM: dict[str, Any] = {
+    "mix": "p23KD",
+    "shares": {"pos": 0.100, "r6c": 0.044, "r6l": 0.060, "ytr": 0.180, "phr": 0.032, "r6cc": 0.022, "r6lc": 0.022,
+               "n8": 0.050, "n8r": 0.066, "bgx": 0.025, "mined": 0.025, "ytc": 0.050, "ccn": 0.020, "ccr": 0.044,
+               "hcn": 0.060, "anc": 0.200},
+    "min_new_train": {"ytr": 30, "hcn": 50}}
+P22_MIXES[P23_ARM["mix"]] = P23_ARM["shares"]
 
 
 def p7_split(source: str) -> str:
@@ -1063,6 +1098,9 @@ class RealFrameTiles:
                 else:
                     fi = int(rng.integers(len(self.frames[kind])))
                 f = self.frames[kind][fi]
+                if kind == "ccr":   # p22b: the region's +10 % crop box as mined, no jitter, no flip
+                    out.append((kind, fi, tuple(f["crop"]), False, "ccr"))
+                    continue
                 if kind == "n8r":   # p8 amendment 1: a scale uniformly, then one of its boxes
                     scales = sorted(f["boxes"])
                     sc = scales[int(rng.integers(len(scales)))]
@@ -1272,11 +1310,18 @@ class RealFrameTiles:
                 "yt_channel_frames": {k: {s: len(v) for s, v in sorted(self.yt_by_source[k].items())}
                                       for k in YT_LIKE if k in P21_KINDS or self.frames[k]},
                 "yt_channel_tiles": self.yt_channel_counts(),
-                "up_only_kd_strict": [k for k in P21_KINDS if P21_KIND_GROUP[k] == GROUP_POS_STRICT]})
+                "up_only_kd_strict": [k for k in YT_LIKE if TILE_KIND_GROUP[k] == GROUP_POS_STRICT
+                                      and (k in P21_KINDS or self.frames[k])]})
         if idx.get("p21a") is not None:   # A4 (p21KDa) only: the base choice, the anchors, the shares
             out["p21a"] = idx["p21a"]
         if idx.get("p22a") is not None:   # p22a only
             out["p22a"] = idx["p22a"]
+        if idx.get("p22b") is not None:   # p22b only
+            out["p22b"] = idx["p22b"]
+        if idx.get("p22f") is not None:   # p22f only
+            out["p22f"] = idx["p22f"]
+        if idx.get("p23") is not None:   # p23 only
+            out["p23"] = idx["p23"]
         return out
 
     @property
@@ -1791,7 +1836,7 @@ def r6c_regions(grid: np.ndarray, shape: Sequence[int], smoke: np.ndarray) -> di
 
 def _pass_ids(path: str | Path) -> list[str]:
     d = json.loads(Path(path).read_text())
-    ids = d.get("ids") if isinstance(d, dict) else d
+    ids = (d.get("ids") if "ids" in d else d.get("kept")) if isinstance(d, dict) else d   # p22: kept.json
     if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
         raise ValueError(f"{path}: not a list of fake ids (or {{\"ids\": [...]}})")
     return ids
@@ -2890,13 +2935,14 @@ def p21_peak_boxes(xy: Sequence[float], shape: Sequence[int]) -> list[list[int]]
     return out
 
 
-def _p21_label_qa(labels_path: Path, qa_path: Path) -> tuple[dict[str, Any], str, dict[str, Any]]:
+def _p21_label_qa(labels_path: Path, qa_path: Path, schema: str = P21_LABELS_SCHEMA
+                  ) -> tuple[dict[str, Any], str, dict[str, Any]]:
     """The labels and their label-QA record (A1.4): ``(labels, labels sha256, QA provenance)``.  *qa_path* is the
     QA rounds log (``qa_rounds.json``): its rounds are 1..N with no gap, every round file beside it is in it and
     unchanged, and the rounds made on these very labels all passed (at least one; a failed round is never outvoted
     by a later pass).  Raises :class:`P21GateError` (``ValueError`` for wrong mask values)."""
     labels = json.loads(labels_path.read_text())
-    if labels.get("schema") != P21_LABELS_SCHEMA:
+    if labels.get("schema") != schema:
         raise ValueError(f"{labels_path}: not p21 labels ({labels.get('schema')})")
     if (labels.get("mask_smoke"), labels.get("mask_ignore"), labels.get("mask_zero")) != (MASK_SMOKE, MASK_IGNORE, 0):
         raise ValueError(f"{labels_path} was made with other mask values ({labels.get('mask_smoke')}, "
@@ -3113,7 +3159,7 @@ def _paired_audit_record(index_path: str | Path, p18_index: str | Path, kept_pat
     kept = json.loads(Path(kept_path).read_text())["kept"]
     results: dict[str, Any] = {}
     for name, ip, mix, length in (("p18A", p18_index, P7_MIXES["p18A"], DARKNESS_AUDIT_TILES["p18A"]),
-                                  (mix_name, index_path, P21_MIXES[mix_name], P21_DARKNESS_TILES)):
+                                  (mix_name, index_path, {**P21_MIXES, **P22_MIXES}[mix_name], P21_DARKNESS_TILES)):
         shares = {k: v for k, v in mix.items() if k != "v2"}
         tiles = RealFrameTiles(ip, "train", shares, length, int(tiles_seed), kept=kept)
         results[name] = {**darkness_audit(tiles, n, seed), "shares": dict(mix), "length": length,
@@ -3194,7 +3240,7 @@ def _gate_p21_audit(ip: Path, sha: str, mix_name: str, file_name: str, cli: str,
         errs.append(f"{ap_.name} was made for another index ({str(au.get('index_sha256'))[:12]})")
     elif any(not isinstance(res.get(m), dict) or res[m].get("darkness_auc") is None for m in ("p18A", mix_name)):
         errs.append(f"{ap_.name} lacks p18A or {mix_name}")
-    elif res[mix_name].get("shares") != P21_MIXES[mix_name]:
+    elif res[mix_name].get("shares") != {**P21_MIXES, **P22_MIXES}[mix_name]:
         errs.append(f"{ap_.name}: {mix_name} was audited on other shares than P21_MIXES")
     else:
         lo, hi = DARKNESS_BAR
@@ -3691,6 +3737,929 @@ def p22a_gates(index_path: str | Path) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# p22b (P21_PLAN A9): p22a plus ccr -- product-proposer regions of clean close-up clips (negative crops)
+# --------------------------------------------------------------------------- #
+
+P22B_SCHEMA = "asg.p22b_index/1"
+P22B_RULE = ("P21_PLAN A9: the p22a index unchanged plus ccr items (one DB-Net / assign_regions region +10% crop of a "
+             "QA-window clean close-up clip frame, all-0 mask, no flip, <= CCR_PER_CLIP per clip, seeded), after the "
+             "same leak check as ccn / ytc; p22a's gates run on the parent index")
+CCR_PER_CLIP = 40
+CCR_SEED = 20261231
+
+
+def _ccr_name(row: Mapping[str, Any], rec: Mapping[str, Any]) -> str:
+    """The extracted frame's file stem, so :func:`ccn_clip_id` gives the clip's source id (``pexels_<id>`` / video id)."""
+    t0 = int(round(float(rec["t0"]) * 1000))
+    tail = f"{t0:07d}x{int(row['frame']):05d}"
+    return f"pexels_{rec['id']}_f{tail}" if rec["source"] == "pexels" else f"{rec['id']}_{tail}"
+
+
+def ccr_select(clips: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """``{clip: <= CCR_PER_CLIP rows}``: the rows of QA-window clips (``kind == "qa"``, ``status == "ok"``), a seeded
+    choice per clip (the order of regions.jsonl is kept inside the choice)."""
+    import hashlib  # noqa: PLC0415
+
+    by: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        c = clips.get(r["clip"])
+        if c and c.get("kind") == "qa" and c.get("status") == "ok":
+            by.setdefault(r["clip"], []).append(dict(r))
+    out: dict[str, list[dict[str, Any]]] = {}
+    for clip, rs in sorted(by.items()):
+        if len(rs) > CCR_PER_CLIP:
+            h = int.from_bytes(hashlib.sha256(clip.encode()).digest()[:4], "big")
+            pick = sorted(np.random.default_rng([CCR_SEED, h]).choice(len(rs), CCR_PER_CLIP, replace=False).tolist())
+            rs = [rs[i] for i in pick]
+        out[clip] = rs
+    return out
+
+
+def _ccr_inputs(ccr_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    led = json.loads((ccr_dir / "clips.json").read_text())["clips"]
+    rows = [json.loads(ln) for ln in (ccr_dir / "regions.jsonl").read_text().splitlines() if ln.strip()]
+    return led, rows
+
+
+def build_p22b_index(p22a_index: str | Path, ccr_dir: str | Path, out_path: str | Path, *, e2_exclude: str | Path,
+                     known_ids: str | Path) -> dict[str, Any]:
+    """The p22b tile index: every frame of the p22a index as it is, plus one ``ccr`` item per selected region
+    (:func:`ccr_select`) whose frame survives the leak check.  The frame is decoded from its clip (sequentially, as
+    the miner read it), written beside the index as a PNG; the item's crop is the region's +10 % box."""
+    parent, ccr_dir = Path(p22a_index), Path(ccr_dir)
+    pidx = json.loads(parent.read_text())
+    if (pidx.get("p22a") or {}).get("schema") != P22A_SCHEMA or pidx.get("p22b") is not None:
+        raise ValueError(f"{parent}: give the p22a index (real_frames p22a index)")
+    led, rows = _ccr_inputs(ccr_dir)
+    sel = ccr_select(led, rows)
+    ex = load_e2_exclude(e2_exclude)
+    known, known_sha = _known_youtube_ids(known_ids)
+    base_vids = {m.group(1) for f in pidx["frames"] for m in [_YT_VIDEO_SOURCE.match(str(f.get("source", "")))] if m}
+    out_dir = Path(out_path).parent
+    fdir, mdir = out_dir / "ccr_frames", out_dir / "ccr_masks"
+    fdir.mkdir(parents=True, exist_ok=True)
+    mdir.mkdir(parents=True, exist_ok=True)
+    new: list[dict[str, Any]] = []
+    dropped: Counter = Counter()
+    for clip, rs in sel.items():
+        rec = led[clip]
+        mp4 = ccr_dir / "clips" / f"{clip}.mp4"
+        if RP._sha256(mp4) != rec["sha256"]:
+            raise ValueError(f"{clip}: the clip differs from its ledger sha256")
+        want = {int(r["frame"]) for r in rs}
+        got: dict[int, Path] = {}
+        cap = cv2.VideoCapture(str(mp4))
+        try:
+            i = 0
+            while want - set(got):
+                ok, fr = cap.read()
+                if not ok:
+                    break
+                if i in want:
+                    p = fdir / f"{_ccr_name(rs[0] | {'frame': i}, rec)}.png"
+                    cv2.imwrite(str(p), fr)
+                    got[i] = p
+                i += 1
+        finally:
+            cap.release()
+        if set(got) != want:
+            raise ValueError(f"{clip}: frames {sorted(want - set(got))} could not be decoded")
+        leaks = _ccn_leaks([str(p) for p in got.values()], ex, known, base_vids)
+        cid = ccn_clip_id(next(iter(got.values())))
+        src = f"ccr:{cid}"
+        for k, r in enumerate(rs):
+            p = got[int(r["frame"])]
+            if str(p) in leaks:
+                dropped[leaks[str(p)]] += 1
+                continue
+            shape = [int(v) for v in r["shape"]]
+            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if list(img.shape[:2]) != shape:
+                raise ValueError(f"{clip}: decoded frame {img.shape[:2]} != row shape {shape}")
+            zm = mdir / f"zeros_{shape[0]}x{shape[1]}.png"
+            if not zm.is_file():
+                cv2.imwrite(str(zm), np.zeros(shape, np.uint8))
+            ref = f"ccr:{clip}:{int(r['frame'])}:{k}"
+            new.append({"kind": "ccr", "id": ref, "ref": ref, "path": str(p), "sha256": RP._sha256(p), "shape": shape,
+                        "source": src, "group": src, "split": p7_split(f"ccn:{cid}"), "mask": str(zm.resolve()),
+                        "mask_sha256": RP._sha256(zm), "boxes": {}, "p21_fallback": [], "rear": [],
+                        "crop": [int(v) for v in r["crop"]], "bbox": r["bbox"], "vehicle": r["vehicle"],
+                        "clip": clip, "frame": int(r["frame"]), "video": cid, "window": "", "smoke_px": 0,
+                        "ignore_px": 0})
+    by = Counter(f["split"] for f in new)
+    if not by.get("train") or not by.get("val"):
+        raise ValueError(f"ccr items are in {dict(by)} only after the leak check: train and val are needed")
+    rec_out = {"schema": P22B_SCHEMA, "mix": P22B_MIX, "shares": P22_MIXES[P22B_MIX], "rule": P22B_RULE,
+               "parent": {"file": str(parent.resolve()), "sha256": RP._sha256(parent), "frames": len(pidx["frames"])},
+               "ccr": {"dir": str(ccr_dir.resolve()),
+                       "clips_sha256": RP._sha256(ccr_dir / "clips.json"),
+                       "regions_sha256": RP._sha256(ccr_dir / "regions.jsonl"), "per_clip_cap": CCR_PER_CLIP,
+                       "seed": CCR_SEED, "items": len(new), "clips": len({f["clip"] for f in new}),
+                       "sources": len({f["source"] for f in new}), "by_split": dict(by), "dropped": dict(dropped)},
+               "leak": {"e2_exclude": {"file": ex["file"], "sha256": ex["sha256"], "frames": len(ex["refs"]),
+                                       "ids": len(ex["ids"]), "scheme": E2X_PHASH_SCHEME},
+                        "known_ids": {"file": str(Path(known_ids).resolve()), "sha256": known_sha},
+                        "match": {"ph_max": LEAK_PH_MAX, "dh_max": LEAK_DH_MAX}},
+               "frames_after": len(pidx["frames"]) + len(new)}
+    res = {k: v for k, v in pidx.items() if k != "frames"}
+    res.update(p22b=rec_out, frames=pidx["frames"] + new, counts={**pidx.get("counts", {}), "ccr": len(new)},
+               by_kind_split={**pidx.get("by_kind_split", {}), **{f"ccr:{s}": n for s, n in sorted(by.items())}})
+    Path(out_path).write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def p22b_gates(index_path: str | Path) -> dict[str, Any]:
+    """The p22b index's pre-training gates: its p22a parent is the very file it was built on and passes every p22a gate
+    (which runs p21KDa's: G7, G7b, QA sheet, labels, leak, darkness); the shares are the code's; the ccr inputs are
+    unchanged; every ccr item is a region of the inputs on a QA-window clip (ok in the ledger, clip unchanged), at most
+    CCR_PER_CLIP per clip, with an unchanged frame, an unchanged all-0 mask, and passes the leak check again against
+    the E2_EXCLUDE.json that exists now; ccr is in train and val.  Raises :class:`P21GateError`."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    a = idx.get("p22b")
+    if not isinstance(a, dict) or a.get("schema") != P22B_SCHEMA:
+        raise P21GateError(f"{ip.name}: not a p22b index")
+    errs: list[str] = []
+    out: dict[str, Any] = {"index_sha256": RP._sha256(ip), "mix": P22B_MIX, "rule": P22B_RULE}
+    if (a.get("mix"), a.get("shares")) != (P22B_MIX, P22_MIXES[P22B_MIX]):
+        errs.append("the index was built for other p22b shares")
+    pp = Path(a["parent"]["file"])
+    if not pp.is_file() or RP._sha256(pp) != a["parent"]["sha256"]:
+        errs.append(f"the p22a index {pp.name} is missing or changed since the p22b index was built")
+    else:
+        try:
+            out["p22a"] = p22a_gates(pp)
+        except P21GateError as exc:
+            errs.append(f"the p22a parent's gates: {exc}")
+        parent = json.loads(pp.read_text())
+        if idx["frames"][:len(parent["frames"])] != parent["frames"]:
+            errs.append("the index's non-ccr frames are not the parent's")
+    ccr = [f for f in idx["frames"] if f["kind"] == "ccr"]
+    if a.get("frames_after") != len(idx["frames"]) or len(ccr) != a["ccr"]["items"]:
+        errs.append("the index's frames are not the ones recorded")
+    by = Counter(f["split"] for f in ccr)
+    if not by.get("train") or not by.get("val"):
+        errs.append(f"ccr is needed in train and val, the index has {dict(by)}")
+    per = Counter(f["clip"] for f in ccr)
+    if per and max(per.values()) > CCR_PER_CLIP:
+        errs.append(f"a clip has more than {CCR_PER_CLIP} ccr items")
+    cd = Path(a["ccr"]["dir"])
+    try:
+        if RP._sha256(cd / "clips.json") != a["ccr"]["clips_sha256"] or RP._sha256(cd / "regions.jsonl") != a["ccr"]["regions_sha256"]:
+            errs.append("the ccr clips.json / regions.jsonl changed since the index was built")
+        led, rows = _ccr_inputs(cd)
+        have = {(r["clip"], int(r["frame"]), tuple(r["crop"])) for r in rows}
+        for clip in sorted(per):
+            c = led.get(clip) or {}
+            if c.get("kind") != "qa" or c.get("status") != "ok":
+                errs.append(f"{clip} is not an ok QA-window clip of the ledger")
+            elif RP._sha256(cd / "clips" / f"{clip}.mp4") != c["sha256"]:
+                errs.append(f"{clip}: the clip changed")
+        miss = [f["id"] for f in ccr if (f["clip"], f["frame"], tuple(f["crop"])) not in have]
+        if miss:
+            errs.append(f"{len(miss)} ccr items are not rows of regions.jsonl (e.g. {miss[:2]})")
+    except (OSError, KeyError, ValueError) as exc:
+        errs.append(f"the ccr inputs are unreadable: {exc}")
+    ef, kf = Path(a["leak"]["e2_exclude"]["file"]), Path(a["leak"]["known_ids"]["file"])
+    if ef.name != E2_EXCLUDE_NAME or not ef.is_file() or RP._sha256(ef) != a["leak"]["e2_exclude"]["sha256"]:
+        errs.append(f"{ef.name} is missing or changed since the leak check: rebuild the index")
+    elif not kf.is_file() or RP._sha256(kf) != a["leak"]["known_ids"]["sha256"]:
+        errs.append(f"{kf.name} is missing or changed since the leak check: rebuild the index")
+    else:
+        ex, (known, _s) = load_e2_exclude(ef), _known_youtube_ids(kf)
+        bv = {m.group(1) for f in idx["frames"] if f["kind"] != "ccr"
+              for m in [_YT_VIDEO_SOURCE.match(str(f.get("source", "")))] if m}
+        paths = sorted({f["path"] for f in ccr})
+        leaks = _ccn_leaks(paths, ex, known, bv)
+        if leaks:
+            errs.append(f"{len(leaks)} ccr frames fail the leak check (e.g. {sorted(leaks.items())[:2]})")
+        out["leak"] = {"checked": len(paths), "failed": len(leaks)}
+    checked: set[str] = set()
+    for f in ccr:
+        if len(errs) > 8:
+            break
+        if f["path"] not in checked:
+            checked.add(f["path"])
+            if not Path(f["path"]).is_file() or RP._sha256(Path(f["path"])) != f["sha256"]:
+                errs.append(f"{f['id']}: the frame is missing or changed")
+                continue
+        x0, y0, x1, y1 = f["crop"]
+        if not (0 <= x0 < x1 <= f["shape"][1] and 0 <= y0 < y1 <= f["shape"][0]):
+            errs.append(f"{f['id']}: the crop is outside the frame")
+        m = cv2.imread(f["mask"], cv2.IMREAD_GRAYSCALE)
+        if m is None or list(m.shape) != list(f["shape"]) or m.any() or RP._sha256(Path(f["mask"])) != f["mask_sha256"]:
+            errs.append(f"{f['id']}: the mask is not an unchanged all-0 frame-size mask")
+    if errs:
+        raise P21GateError(f"{ip.name}: " + "; ".join(errs[:9]))
+    out["ccr"] = {"items": len(ccr), "clips": len(per), "by_split": dict(by)}
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# p22e (P21_PLAN A12): p22b plus the gated b' light fakes r6l / r6lc (p22 run)
+# --------------------------------------------------------------------------- #
+
+P22E_SCHEMA = "asg.p22e_index/1"
+P22E_RULE = ("P21_PLAN A12: the p22b index unchanged plus r6l (the gated light fakes of kept.json) and r6lc (their "
+             "pair-exact clean twins), cut as b' cuts them (build_bprime_index), after the E2_EXCLUDE pHash / id check of "
+             "every fake frame and background; p22b's gates run on the parent index")
+R6L_KINDS = ("r6l", "r6lc")
+
+
+def _r6l_leaks(new: Sequence[Mapping[str, Any]], ex: Mapping[str, Any], kind: str = "r6l") -> dict[str, str]:
+    """``{fake id: why}`` for the r6l fakes whose frame or background (the twin's frame) the E2 check would drop."""
+    out: dict[str, str] = {}
+    for f in new:
+        if f["kind"] != kind:
+            continue
+        src = str(f.get("source", "")).lower()
+        if any(part and part in ex["ids"] for part in (src, src.split(":", 1)[-1])):
+            out[f["id"]] = "e2_id"
+        elif any(_leak_rows(_image_hashes(p), ex) for p in (f["path"], f["background"])):
+            out[f["id"]] = "e2_phash"
+    return out
+
+
+def build_p22e_index(p22b_index: str | Path, fakes_manifest: str | Path, kept_path: str | Path,
+                     bg_grids: str | Path, fake_grids: str | Path, out_path: str | Path, *, e2_exclude: str | Path,
+                     device: str | None = None) -> dict[str, Any]:
+    """The p22e tile index: every frame of the p22b index as it is, plus the r6l / r6lc entries that
+    :func:`build_bprime_index` makes from *fakes_manifest* restricted to the ids of *kept_path* (written beside the
+    index as ``r6l_bprime.json``, its provenance), minus the pairs that fail the E2 leak check."""
+    parent, out_path = Path(p22b_index), Path(out_path)
+    pidx = json.loads(parent.read_text())
+    if (pidx.get("p22b") or {}).get("schema") != P22B_SCHEMA or pidx.get("p22e") is not None:
+        raise ValueError(f"{parent}: give the p22b index (real_frames p22b index)")
+    ex = load_e2_exclude(e2_exclude)
+    tmp = out_path.parent / "r6l_bprime.json"
+    build_bprime_index(pidx["p18_index"]["file"], {"r6l": [fakes_manifest]}, {"r6l": [kept_path]}, bg_grids,
+                       fake_grids, None, tmp, None, device=device)
+    new = [f for f in json.loads(tmp.read_text())["frames"] if f["kind"] in R6L_KINDS]
+    leaks = _r6l_leaks(new, ex)
+    new = [f for f in new if f["id"] not in leaks]
+    by = Counter((f["kind"], f["split"]) for f in new)
+    if any(not by.get((k, s)) for k in R6L_KINDS for s in ("train", "val")):
+        raise ValueError(f"r6l / r6lc are in {dict(by)} only: train and val are needed")
+    kept = json.loads(Path(kept_path).read_text())["kept"]
+    rec = {"schema": P22E_SCHEMA, "mix": P22E_MIX, "shares": P22_MIXES[P22E_MIX], "rule": P22E_RULE,
+           "parent": {"file": str(parent.resolve()), "sha256": RP._sha256(parent), "frames": len(pidx["frames"])},
+           "fakes": {"manifest": str(Path(fakes_manifest).resolve()), "sha256": RP._sha256(Path(fakes_manifest)),
+                     "kept": str(Path(kept_path).resolve()), "kept_sha256": RP._sha256(Path(kept_path)),
+                     "kept_ids": len(kept), "r6l": sum(1 for f in new if f["kind"] == "r6l"),
+                     "r6lc": sum(1 for f in new if f["kind"] == "r6lc"),
+                     "by_split": {f"{k}:{s}": n for (k, s), n in sorted(by.items())}, "dropped_leak": leaks,
+                     "bprime_tmp": {"file": str(tmp.resolve()), "sha256": RP._sha256(tmp)}},
+           "leak": {"e2_exclude": {"file": ex["file"], "sha256": ex["sha256"], "frames": len(ex["refs"]),
+                                   "ids": len(ex["ids"]), "scheme": E2X_PHASH_SCHEME},
+                    "match": {"ph_max": LEAK_PH_MAX, "dh_max": LEAK_DH_MAX}},
+           "frames_after": len(pidx["frames"]) + len(new)}
+    res = {k: v for k, v in pidx.items() if k != "frames"}
+    res.update(p22e=rec, frames=pidx["frames"] + new,
+               counts={**pidx.get("counts", {}), "r6l": rec["fakes"]["r6l"], "r6lc": rec["fakes"]["r6lc"]},
+               by_kind_split={**pidx.get("by_kind_split", {}), **{f"{k}:{s}": n for (k, s), n in sorted(by.items())}})
+    out_path.write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def p22e_gates(index_path: str | Path) -> dict[str, Any]:
+    """The p22e index's pre-training gates: its p22b parent is the very file it was built on and passes every p22b gate;
+    the shares are the code's; the fakes manifest and kept list are unchanged and every r6l id is in the kept list; each
+    r6l / r6lc entry's frame, alpha and background are unchanged, every r6l has its twin; the E2_EXCLUDE check passes
+    again on every fake frame and background; r6l and r6lc are in train and val.  Raises :class:`P21GateError`."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    a = idx.get("p22e")
+    if not isinstance(a, dict) or a.get("schema") != P22E_SCHEMA:
+        raise P21GateError(f"{ip.name}: not a p22e index")
+    errs: list[str] = []
+    out: dict[str, Any] = {"index_sha256": RP._sha256(ip), "mix": P22E_MIX, "rule": P22E_RULE}
+    if (a.get("mix"), a.get("shares")) != (P22E_MIX, P22_MIXES[P22E_MIX]):
+        errs.append("the index was built for other p22e shares")
+    pp = Path(a["parent"]["file"])
+    if not pp.is_file() or RP._sha256(pp) != a["parent"]["sha256"]:
+        errs.append(f"the p22b index {pp.name} is missing or changed since the p22e index was built")
+    else:
+        try:
+            out["p22b"] = p22b_gates(pp)
+        except P21GateError as exc:
+            errs.append(f"the p22b parent's gates: {exc}")
+        if idx["frames"][:a["parent"]["frames"]] != json.loads(pp.read_text())["frames"]:
+            errs.append("the index's non-r6l frames are not the parent's")
+    fk = a["fakes"]
+    kept: set[str] = set()
+    for key, sk in (("manifest", "sha256"), ("kept", "kept_sha256")):
+        p = Path(fk[key])
+        if not p.is_file() or RP._sha256(p) != fk[sk]:
+            errs.append(f"{p.name} is missing or changed since the index was built")
+    if not errs:
+        kept = set(json.loads(Path(fk["kept"]).read_text())["kept"])
+    fakes = [f for f in idx["frames"] if f["kind"] == "r6l"]
+    twins = [f for f in idx["frames"] if f["kind"] == "r6lc"]
+    if a.get("frames_after") != len(idx["frames"]) or (len(fakes), len(twins)) != (fk["r6l"], fk["r6lc"]) \
+            or {f["id"] for f in fakes} != {f["id"] for f in twins}:
+        errs.append("the index's r6l / r6lc entries are not the ones recorded, or not paired")
+    if {f["id"] for f in fakes} - kept:
+        errs.append("an r6l fake is not in kept.json")
+    by = Counter((f["kind"], f["split"]) for f in fakes + twins)
+    if any(not by.get((k, s)) for k in R6L_KINDS for s in ("train", "val")):
+        errs.append(f"r6l / r6lc are needed in train and val, the index has {dict(by)}")
+    ef = Path(a["leak"]["e2_exclude"]["file"])
+    if ef.name != E2_EXCLUDE_NAME or not ef.is_file() or RP._sha256(ef) != a["leak"]["e2_exclude"]["sha256"]:
+        errs.append(f"{ef.name} is missing or changed since the leak check: rebuild the index")
+    else:
+        leaks = _r6l_leaks(fakes, load_e2_exclude(ef))
+        if leaks:
+            errs.append(f"{len(leaks)} r6l fakes fail the leak check (e.g. {sorted(leaks.items())[:2]})")
+        out["leak"] = {"checked": len(fakes), "failed": len(leaks)}
+    for f in fakes + twins:
+        if len(errs) > 8:
+            break
+        for key, shak in (("path", "sha256"), ("alpha", "alpha_sha256")):
+            if key in f and (not Path(f[key]).is_file() or RP._sha256(Path(f[key])) != f[shak]):
+                errs.append(f"{f['kind']}:{f['id']}: {key} is missing or changed")
+    if errs:
+        raise P21GateError(f"{ip.name}: " + "; ".join(errs[:9]))
+    out["fakes"] = {"r6l": len(fakes), "r6lc": len(twins), "by_split": {f"{k}:{s}": n for (k, s), n in sorted(by.items())}}
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# p22f (P21_PLAN A13): p22b plus r6l / r6lc (round 1 + round 2 light) and r6x / r6xc (round 2 close)
+# --------------------------------------------------------------------------- #
+
+P22F_SCHEMA = "asg.p22f_index/1"
+P22F_RULE = ("P21_PLAN A13: the p22b index unchanged plus r6l / r6lc (p22e's gated light fakes and, when its pool "
+             "passes, fakes_light2's) and r6x / r6xc (fakes_close2's, when its pool passes), cut as b' cuts them, after "
+             "the E2_EXCLUDE check; a clip that the parent already holds as ccn / ccr keeps that split")
+P22F_MIN_KEPT = 40
+#: round 1's close fakes (mirrored geometry): the folder and its sims s100-s115.
+P22F_REFUSED_DIR = "fakes_close"
+_P22F_ROUND1_SIM = re.compile(r"^s1(0\d|1[0-5])$")
+P22F_KINDS = ("r6l", "r6lc", "r6x", "r6xc")
+
+
+def _p22f_pool(folder: str | Path, kind: str, gated: bool) -> dict[str, Any]:
+    """One pool folder's manifest and kept list; refuses round 1's close fakes and, for a round-2 pool (*gated*), a
+    missing or failed gate.json, a kept list other than the gated one, or fewer than P22F_MIN_KEPT kept."""
+    d = Path(folder).resolve()
+    if d.name == P22F_REFUSED_DIR:
+        raise ValueError(f"{d.name}: round 1's close fakes have mirrored geometry and are excluded (A13)")
+    manifest, kept = d / "fakes" / "fakes.json", d / "kept.json"
+    rows = {r["id"]: r for r in json.loads(manifest.read_text())["fakes"]}
+    ids = _pass_ids(kept)
+    if kind == "r6x":
+        bad = sorted(i for i in ids if _P22F_ROUND1_SIM.match(str((rows.get(i) or {}).get("sim_id", ""))))
+        if bad:
+            raise ValueError(f"{d.name}: {bad[:3]} come from round 1's close sims (excluded, A13)")
+    out = {"dir": str(d), "kind": kind, "manifest": str(manifest), "sha256": RP._sha256(manifest),
+           "kept": str(kept), "kept_sha256": RP._sha256(kept), "kept_ids": len(ids), "ids": sorted(ids)}
+    if gated:
+        gate = d / "gate.json"
+        if not gate.is_file():
+            raise ValueError(f"{d.name}: no gate.json")
+        g = json.loads(gate.read_text())
+        if g.get("pass") is not True or g.get("kept_sha256") != out["kept_sha256"] or len(ids) < P22F_MIN_KEPT:
+            raise ValueError(f"{d.name}: the pool is not usable (gate pass {g.get('pass')}, kept {len(ids)}, or "
+                             f"gate.json was made for another kept list)")
+        out.update(gate=str(gate), gate_sha256=RP._sha256(gate))
+    return out
+
+
+def _clip_key(group: str) -> str:
+    """A stock background's group (``pexels:<id>`` or a video id) as ccn / ccr's clip id."""
+    return str(group).replace("pexels:", "pexels_", 1)
+
+
+def _parent_clip_splits(frames: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    return {str(f["video"]): f["split"] for f in frames if f["kind"] in P22_KINDS and f.get("video")}
+
+
+def build_p22f_index(p22b_index: str | Path, light_dir: str | Path, out_path: str | Path, bg_grids: str | Path,
+                     fake_grids: str | Path, *, light2_dir: str | Path | None = None,
+                     close2_dir: str | Path | None = None, e2_exclude: str | Path,
+                     device: str | None = None) -> dict[str, Any]:
+    """The p22f tile index: every frame of the p22b index as it is, plus r6l / r6lc from *light_dir* (and
+    *light2_dir*) and r6x / r6xc from *close2_dir*.  The mix is p22fKD with a close pool, else p22fLKD."""
+    parent, out_path = Path(p22b_index), Path(out_path)
+    pidx = json.loads(parent.read_text())
+    if (pidx.get("p22b") or {}).get("schema") != P22B_SCHEMA or pidx.get("p22e") is not None \
+            or pidx.get("p22f") is not None:
+        raise ValueError(f"{parent}: give the p22b index (real_frames p22b index)")
+    pools = {"light": _p22f_pool(light_dir, "r6l", False)}
+    if light2_dir is not None:
+        pools["light2"] = _p22f_pool(light2_dir, "r6l", True)
+    if close2_dir is not None:
+        pools["close2"] = _p22f_pool(close2_dir, "r6x", True)
+    mix = P22F_MIX if "close2" in pools else P22FL_MIX
+    kinds = sorted({p["kind"] for p in pools.values()})
+    seen: Counter = Counter(i for p in pools.values()
+                            for i in (r["id"] for r in json.loads(Path(p["manifest"]).read_text())["fakes"]))
+    seen.update({f["id"] for f in pidx["frames"] if f["kind"] == "r6c"})
+    twice = sorted(i for i, n in seen.items() if n > 1)
+    if twice:
+        raise ValueError(f"fake ids collide across pools (or with r6c): {twice[:5]}")
+    ex = load_e2_exclude(e2_exclude)
+    tmp = out_path.parent / "r6_bprime.json"
+    build_bprime_index(pidx["p18_index"]["file"],
+                       {k: [p["manifest"] for p in pools.values() if p["kind"] == k] for k in kinds},
+                       {k: [p["kept"] for p in pools.values() if p["kind"] == k] for k in kinds},
+                       bg_grids, fake_grids, None, tmp, None, device=device)
+    want = {k for f in kinds for k in (f, TWIN_OF[f])}
+    new = [f for f in json.loads(tmp.read_text())["frames"] if f["kind"] in want]
+    leaks: dict[str, str] = {}
+    for k in kinds:
+        leaks.update(_r6l_leaks(new, ex, k))
+    new = [f for f in new if f["id"] not in leaks]
+    clips, moved = _parent_clip_splits(pidx["frames"]), {}
+    for f in new:
+        if f["kind"] in ("r6x", "r6xc"):
+            split = clips.get(_clip_key(f["source"]))
+            if split and split != f["split"]:
+                moved[f["id"]] = f"{f['split']}->{split}"
+                f["split"] = split
+    by = Counter((f["kind"], f["split"]) for f in new)
+    if any(not by.get((k, s)) for k in want for s in ("train", "val")):
+        raise ValueError(f"{sorted(want)} are in {dict(by)} only: train and val are needed")
+    n = Counter(f["kind"] for f in new)
+    rec = {"schema": P22F_SCHEMA, "mix": mix, "shares": P22_MIXES[mix], "rule": P22F_RULE,
+           "parent": {"file": str(parent.resolve()), "sha256": RP._sha256(parent), "frames": len(pidx["frames"])},
+           "pools": pools, "n": dict(n), "by_split": {f"{k}:{s}": v for (k, s), v in sorted(by.items())},
+           "dropped_leak": leaks, "split_aligned_to_clip": moved,
+           "bprime_tmp": {"file": str(tmp.resolve()), "sha256": RP._sha256(tmp)},
+           "leak": {"e2_exclude": {"file": ex["file"], "sha256": ex["sha256"], "frames": len(ex["refs"]),
+                                   "ids": len(ex["ids"]), "scheme": E2X_PHASH_SCHEME},
+                    "match": {"ph_max": LEAK_PH_MAX, "dh_max": LEAK_DH_MAX}},
+           "frames_after": len(pidx["frames"]) + len(new)}
+    res = {k: v for k, v in pidx.items() if k != "frames"}
+    res.update(p22f=rec, frames=pidx["frames"] + new, counts={**pidx.get("counts", {}), **dict(n)},
+               by_kind_split={**pidx.get("by_kind_split", {}), **rec["by_split"]})
+    out_path.write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def p22f_gates(index_path: str | Path) -> dict[str, Any]:
+    """The p22f index's pre-training gates: the unchanged p22b parent passes every p22b gate; mix and shares are the
+    code's; every pool's manifest, kept list and gate.json are unchanged (and the round-2 gates passed); the fakes are
+    kept ids, paired with their twins, unchanged on disk; every source (vehicle / clip) is on one split, matching the
+    parent's ccn / ccr split of the clip; the E2 check passes again.  Raises :class:`P21GateError`."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    a = idx.get("p22f")
+    if not isinstance(a, dict) or a.get("schema") != P22F_SCHEMA:
+        raise P21GateError(f"{ip.name}: not a p22f index")
+    errs: list[str] = []
+    mix = a.get("mix")
+    out: dict[str, Any] = {"index_sha256": RP._sha256(ip), "mix": mix, "rule": P22F_RULE}
+    pools = a["pools"]
+    want_mix = P22F_MIX if "close2" in pools else P22FL_MIX
+    if mix != want_mix or a.get("shares") != P22_MIXES[want_mix]:
+        errs.append("the index was built for other p22f shares")
+    pp = Path(a["parent"]["file"])
+    n_parent = a["parent"]["frames"]
+    if not pp.is_file() or RP._sha256(pp) != a["parent"]["sha256"]:
+        errs.append(f"the p22b index {pp.name} is missing or changed since the p22f index was built")
+    else:
+        try:
+            out["p22b"] = p22b_gates(pp)
+        except P21GateError as exc:
+            errs.append(f"the p22b parent's gates: {exc}")
+        if idx["frames"][:n_parent] != json.loads(pp.read_text())["frames"]:
+            errs.append("the index's parent frames are not the parent's")
+    kept: dict[str, set[str]] = {}
+    for name, p in pools.items():
+        try:
+            now = _p22f_pool(p["dir"], p["kind"], name != "light")
+        except (OSError, ValueError, KeyError) as exc:
+            errs.append(f"pool {name}: {exc}")
+            continue
+        if now != p:
+            errs.append(f"pool {name}: manifest, kept list or gate changed since the index was built")
+        kept.setdefault(p["kind"], set()).update(now["ids"])
+    new = idx["frames"][n_parent:]
+    if a.get("frames_after") != len(idx["frames"]) or dict(Counter(f["kind"] for f in new)) != a["n"] \
+            or any(f["kind"] not in P22F_KINDS for f in new):
+        errs.append("the index's fake entries are not the ones recorded")
+    clips = _parent_clip_splits(idx["frames"][:n_parent])
+    by_source: dict[str, set[str]] = {}
+    for f in new:
+        by_source.setdefault(f["source"], set()).add(f["split"])
+        if f["kind"] in ("r6x", "r6xc") and clips.get(_clip_key(f["source"]), f["split"]) != f["split"]:
+            errs.append(f"{f['kind']}:{f['id']}: its clip is on the other split in ccn / ccr")
+    if any(len(v) > 1 for v in by_source.values()):
+        errs.append("a background vehicle / clip has fakes on both splits")
+    by = Counter((f["kind"], f["split"]) for f in new)
+    for kind in ("r6l", "r6x"):
+        fakes = [f for f in new if f["kind"] == kind]
+        if {f["id"] for f in fakes} != {f["id"] for f in new if f["kind"] == TWIN_OF[kind]}:
+            errs.append(f"{kind} and {TWIN_OF[kind]} are not paired")
+        if {f["id"] for f in fakes} - kept.get(kind, set()):
+            errs.append(f"a {kind} fake is in no kept.json")
+        if (kind == "r6l" or "close2" in pools) and any(not by.get((k, s)) for k in (kind, TWIN_OF[kind])
+                                                         for s in ("train", "val")):
+            errs.append(f"{kind} / {TWIN_OF[kind]} are needed in train and val, the index has {dict(by)}")
+    ef = Path(a["leak"]["e2_exclude"]["file"])
+    if ef.name != E2_EXCLUDE_NAME or not ef.is_file() or RP._sha256(ef) != a["leak"]["e2_exclude"]["sha256"]:
+        errs.append(f"{ef.name} is missing or changed since the leak check: rebuild the index")
+    else:
+        ex = load_e2_exclude(ef)
+        leaks = {**_r6l_leaks(new, ex, "r6l"), **_r6l_leaks(new, ex, "r6x")}
+        if leaks:
+            errs.append(f"{len(leaks)} fakes fail the leak check (e.g. {sorted(leaks.items())[:2]})")
+        out["leak"] = {"checked": sum(f["kind"] in ("r6l", "r6x") for f in new), "failed": len(leaks)}
+    for f in new:
+        if len(errs) > 8:
+            break
+        for key, shak in (("path", "sha256"), ("alpha", "alpha_sha256")):
+            if key in f and (not Path(f[key]).is_file() or RP._sha256(Path(f[key])) != f[shak]):
+                errs.append(f"{f['kind']}:{f['id']}: {key} is missing or changed")
+    if errs:
+        raise P21GateError(f"{ip.name}: " + "; ".join(errs[:9]))
+    out["fakes"] = {**a["n"], "by_split": a["by_split"], "pools": sorted(pools)}
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# p23 (P23_PLAN A6): p22f plus new YouTube frames (ytr / ytc / hcn) and photos (phr / hcn)
+# --------------------------------------------------------------------------- #
+
+P23_SCHEMA = "asg.p23_index/1"
+P23_PHOTO_SCHEMA = "asg.p23_photo_labels/1"
+P23_LEAK_SCHEMA = "asg.p23_leak/1"
+P23_RULE = ("P23_PLAN A6: the p22f index unchanged plus the p23 labels -- YouTube smoky windows ytr, clean windows of "
+            "smoky-intent videos ytc, clean windows of clean-intent videos and clean photos hcn, smoky photos phr -- "
+            "after the E2_EXCLUDE check, the known-id check (YouTube frames only) and the near-duplicate check; a "
+            "YouTube video or a photo source with one leaking frame is out whole")
+#: Beside the index, made for it: G7 (DEV scoring, calibration and G7 lists), G7b (the sealed reserve), the audit.
+P23_GATE_FILES = {"g7": "g7_p23.json", "g7b": "g7b_p23.json", "audit": "darkness_audit_p23.json"}
+P23_NEW_KINDS = P21_KINDS + P23_KINDS
+#: P21_PLAN section 3: a YouTube label-QA round samples at least this many frames (or all of them).
+P23_QA_MIN = 60
+
+
+def _p23_labels(labels_path: str | Path, qa_path: str | Path, photos: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The labelled frames ``{id: record}`` of one label set and its provenance.  Its own QA log must pass
+    (:func:`_p21_label_qa`) with every photo, or at least P23_QA_MIN YouTube frames, in the sample."""
+    lp, qp = Path(labels_path), Path(qa_path)
+    doc, sha, qa = _p21_label_qa(lp, qp, P23_PHOTO_SCHEMA if photos else P21_LABELS_SCHEMA)
+    items = {i: r for i, r in doc["frames"].items() if r.get("status") == "labelled"}
+    unknown = sorted({str(r.get("kind")) for r in items.values()} - set(P23_KINDS if photos else P21_KINDS))
+    if unknown:
+        raise ValueError(f"{lp.name}: unknown kinds {unknown}")
+    need = len(items) if photos else min(P23_QA_MIN, len(items))
+    for n in qa["rounds"]:
+        if int(json.loads((qp.parent / f"qa_r{n}.json").read_text())["n"]) < need:
+            raise P21GateError(f"{lp.name}: QA round {n} sampled fewer than {need} frames")
+    return items, {"labels": {"file": str(lp.resolve()), "sha256": sha}, "label_qa": qa}
+
+
+def _p23_unit(item: Mapping[str, Any]) -> str:
+    """What a leak drops whole: a YouTube video, or a photo's source."""
+    return str(item["source"]) if item["photo"] else f"yt:{item['video_id']}"
+
+
+def _frame_video(f: Mapping[str, Any]) -> str | None:
+    m = _YT_VIDEO_SOURCE.match(str(f.get("source", "")))
+    return m.group(1) if m else (str(f["video"]) if f.get("video") else None)
+
+
+def _p23_leaks(items: Sequence[Mapping[str, Any]], ex: Mapping[str, Any], known: frozenset,
+               parent_videos: Iterable[str]) -> dict[str, str]:
+    """``{unit: why}``: a YouTube video the parent or the known ids hold; any video, channel or page in E2_EXCLUDE;
+    any frame matching one of its frame hashes."""
+    out: dict[str, str] = {}
+    held = set(parent_videos)
+    for it in items:
+        u, v, ch = _p23_unit(it), it.get("video_id"), it.get("channel_id")
+        why = None
+        if not it["photo"]:
+            why = "base_index" if v in held else "known_id" if v in known else None
+        if why is None and (str(v).lower() in ex["ids"] or str(it["source"]).lower() in ex["ids"]):
+            why = "e2_id"
+        if why is None and ch and {str(ch).lower(), f"yt:{ch}".lower()} & ex["ids"]:
+            why = "e2_channel"
+        if why:
+            out.setdefault(u, why)
+    for it in items:
+        if _p23_unit(it) not in out and _leak_rows(_image_hashes(it["path"]), ex):
+            out[_p23_unit(it)] = "e2_phash"
+    return out
+
+
+def _hash_table(paths: Sequence[str]) -> dict[str, Any]:
+    """The flipped-variant hashes of *paths* in :func:`_leak_rows`'s form (row = position in *paths*)."""
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    def one(p: str) -> list[tuple[int, int]]:
+        g = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+        if g is None:
+            raise OSError(f"unreadable {p}")
+        return hash_variants(g, True)
+    with ThreadPoolExecutor(6) as pool:
+        hs = list(pool.map(one, paths))
+    return {"ph": np.array([a for h in hs for a, _b in h], np.uint64),
+            "dh": np.array([b for h in hs for _a, b in h], np.uint64),
+            "row": np.array([i for i, h in enumerate(hs) for _ in h], np.int64)}
+
+
+def _p23_near_duplicates(items: Sequence[Mapping[str, Any]], parent_frames: Sequence[Mapping[str, Any]]
+                         ) -> dict[str, str]:
+    """``{unit: why}``: units with a frame matching a parent frame (anchors aside), then units matching a unit kept
+    before them (smoky before clean, then by id).  Frames of one unit may look alike."""
+    out: dict[str, str] = {}
+    hashes = {it["id"]: _image_hashes(it["path"]) for it in items}
+    table = _hash_table(sorted({str(f["path"]) for f in parent_frames if f["kind"] != "anc"}))
+    for it in items:
+        if _p23_unit(it) not in out and _leak_rows(hashes[it["id"]], table):
+            out[_p23_unit(it)] = "near_duplicate_index"
+    order = {"ytr": 0, "phr": 1, "hcn": 2, "ytc": 3}
+    units: dict[str, list[Mapping[str, Any]]] = {}
+    for it in sorted(items, key=lambda i: (order[i["kind"]], i["id"])):
+        units.setdefault(_p23_unit(it), []).append(it)
+    left = [i for u, its in units.items() if u not in out for i in its]
+    own = _hash_table([str(i["path"]) for i in left])
+    kept: set[str] = set()
+    for u, its in units.items():
+        if u in out:
+            continue
+        if any(_p23_unit(left[r]) in kept for i in its for r in _leak_rows(hashes[i["id"]], own)):
+            out[u] = "near_duplicate_new"
+        else:
+            kept.add(u)
+    return out
+
+
+def _p23_photo_splits(items: Sequence[Mapping[str, Any]], frames: Sequence[Mapping[str, Any]],
+                      channels: Mapping[str, Any]) -> dict[str, str | None]:
+    """``{photo source: split}``: the split its video, else its channel, already has in *frames* (the parent's and the
+    new YouTube frames) or among the photos before it, else :func:`p7_split` of the source.  None: the index holds
+    that video or channel on both sides (the photo is left out)."""
+    video: dict[str, set[str]] = {}
+    channel: dict[str, set[str]] = {}
+    for f in frames:
+        v = _frame_video(f)
+        src = str(f.get("source", ""))
+        ch = src[3:] if f["kind"] in P23_NEW_KINDS and src.startswith("yt:UC") else (channels.get(v) or {}).get("channel_id")
+        if v:
+            video.setdefault(v, set()).add(f["split"])
+        if ch:
+            channel.setdefault(str(ch), set()).add(f["split"])
+    out: dict[str, str | None] = {}
+    for it in sorted(items, key=lambda i: i["id"]):
+        src = str(it["source"])
+        if src in out:
+            continue
+        held = video.get(str(it.get("video_id"))) or channel.get(str(it.get("channel_id"))) or {p7_split(src)}
+        out[src] = next(iter(held)) if len(held) == 1 else None
+        if it.get("channel_id") and out[src]:
+            channel.setdefault(str(it["channel_id"]), set()).add(str(out[src]))
+    return out
+
+
+def _p23_entry(it: Mapping[str, Any], split: str, sha: str, grids_dir: str | Path) -> dict[str, Any] | None:
+    """One index entry, boxes and fallback as :func:`_p21_extend` makes them (phr as ytr, hcn as ytc); None for a
+    smoky frame with no 255 pixel."""
+    smoky = it["kind"] in ("ytr", "phr")
+    mp = Path(it["mask"])
+    if sha != it["sha256"] or RP._sha256(mp) != it["mask_sha256"]:
+        raise ValueError(f"{it['id']}: the frame or its mask differs from its labelled sha256")
+    m = cv2.imread(str(mp), cv2.IMREAD_GRAYSCALE)
+    if m is None:
+        raise OSError(f"{it['id']}: mask unreadable")
+    shape = tuple(int(v) for v in m.shape)
+    smoke = m == MASK_SMOKE
+    if smoky and not smoke.any():
+        return None
+    if not smoky and m.any():
+        raise ValueError(f"{it['id']}: a clean mask is not all 0")
+    grid = load_grid(grids_dir, it["ref"], shape)
+    boxes = {tag: _box_list(b for b, inside, _r in frame_regions(grid, shape, thr)
+                            if not smoky or smoke[b[1]:b[3], b[0]:b[2]][inside].any()) for tag, thr, _s in GEOMETRY}
+    if smoky:
+        ys, xs = np.nonzero(smoke)
+        x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        px, py = int(P21_CORE_PAD * (x1 - x0)), int(P21_CORE_PAD * (y1 - y0))
+        fallback = [[max(0, x0 - px), max(0, y0 - py), min(shape[1], x1 + px), min(shape[0], y1 + py)]]
+    else:
+        fallback = p21_peak_boxes(it["teacher_peak_xy"], shape)
+    return {"kind": it["kind"], "id": it["id"], "ref": it["ref"], "path": str(it["path"]), "sha256": sha,
+            "shape": list(shape), "source": it["source"], "group": it["source"], "split": split,
+            "mask": str(mp.resolve()), "mask_sha256": it["mask_sha256"], "boxes": boxes, "p21_fallback": fallback,
+            "rear": [], "video": it.get("video_id") or "", "window": it.get("wid") or "", "photo": it["photo"],
+            "channel": it.get("channel_id") or "", "smoke_px": int(smoke.sum()),
+            "ignore_px": int((m == MASK_IGNORE).sum())}
+
+
+def p23_minimums(parent_frames: Sequence[Mapping[str, Any]], new: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The arm's bars (``P23_ARM["min_new_train"]``): per kind, the train sources the parent does not hold in that
+    kind.  ``{"new_train_sources", "need", "pass"}``."""
+    def srcs(fs: Sequence[Mapping[str, Any]], k: str) -> set[str]:
+        return {str(f["source"]) for f in fs if f["kind"] == k and f["split"] == "train"}
+    need = dict(P23_ARM["min_new_train"])
+    got = {k: len(srcs(new, k) - srcs(parent_frames, k)) for k in need}
+    return {"new_train_sources": got, "need": need, "pass": all(got[k] >= n for k, n in need.items())}
+
+
+def build_p23_index(p22f_index: str | Path, yt_labels: str | Path, yt_qa: str | Path, candidates: str | Path,
+                    photo_labels: str | Path, photo_qa: str | Path, grids_dir: str | Path, out_path: str | Path, *,
+                    e2_exclude: str | Path, known_ids: str | Path, channel_map: str | Path,
+                    drop_ids: Sequence[str | Path] = (), device: str | None = None) -> dict[str, Any]:
+    """The p23 tile index (``P23_RULE``).  *candidates*: the frozen p23 video list (``id``, ``want`` = the search
+    intent, which sends a clean window to ytc or hcn).  *drop_ids*: G7 / G7b results whose matches are left out.
+    The minimums are recorded here and enforced by :func:`p23_gates`."""
+    parent, out_path = Path(p22f_index), Path(out_path)
+    pidx = json.loads(parent.read_text())
+    if (pidx.get("p22f") or {}).get("schema") != P22F_SCHEMA or pidx.get("p23") is not None:
+        raise ValueError(f"{parent}: give the p22f index (real_frames p22f index)")
+    want = {str(r["id"]): r["want"] for r in json.loads(Path(candidates).read_text())}
+    yt, yt_rec = _p23_labels(yt_labels, yt_qa, False)
+    ph, ph_rec = _p23_labels(photo_labels, photo_qa, True)
+    items: list[dict[str, Any]] = []
+    for fid, r in sorted(yt.items()):
+        if want.get(str(r["video_id"])) not in ("smoky", "clean"):
+            raise ValueError(f"{fid}: its video is not in {Path(candidates).name}")
+        kind = "hcn" if r["kind"] == "ytc" and want[str(r["video_id"])] == "clean" else r["kind"]
+        items.append({**r, "id": fid, "ref": _p21_ref(r), "kind": kind, "photo": False,
+                      "source": f"yt:{r['channel_id']}"})
+    items += [{**r, "id": fid, "ref": fid, "photo": True} for fid, r in sorted(ph.items())]
+    ex = load_e2_exclude(e2_exclude)
+    known, known_sha = _known_youtube_ids(known_ids)
+    vids = {v for f in pidx["frames"] for v in [_frame_video(f)] if v}
+    drops = [load_drop_ids(p) for p in drop_ids]
+    listed = {i for d in drops for i in d["ids"]}
+    unknown = listed - {i["id"] for i in items}
+    if unknown:
+        raise ValueError(f"--drop-ids names frames the labels do not hold: {sorted(unknown)[:3]}")
+    dropped = {_p23_unit(i): "drop_ids" for i in items if i["id"] in listed}
+    dropped.update({u: w for u, w in _p23_leaks(items, ex, known, vids).items() if u not in dropped})
+    left = [i for i in items if _p23_unit(i) not in dropped]
+    dropped.update(_p23_near_duplicates(left, pidx["frames"]))
+    left = [i for i in left if _p23_unit(i) not in dropped]
+    shas = _fresh_grids(grids_dir, {i["ref"]: Path(i["path"]) for i in left}, device)
+    new: list[dict[str, Any]] = []
+    no_core: list[str] = []
+
+    def add(it: Mapping[str, Any], split: str) -> None:
+        e = _p23_entry(it, split, shas[it["ref"]], grids_dir)
+        if e is None:
+            no_core.append(it["id"])
+        else:
+            new.append(e)
+    for it in left:
+        if not it["photo"]:
+            add(it, p7_split(it["source"]))
+    photos = [i for i in left if i["photo"]]
+    splits = _p23_photo_splits(photos, pidx["frames"] + new, json.loads(Path(channel_map).read_text()))
+    for it in photos:
+        sp = splits[it["source"]]
+        if sp is None:
+            dropped[_p23_unit(it)] = "split_conflict"
+        else:
+            add(it, sp)
+    by = Counter((f["kind"], f["split"]) for f in new)
+    if any(not by.get((k, s)) for k in P23_KINDS for s in ("train", "val")):
+        raise ValueError(f"{P23_KINDS} are in {dict(by)} only: train and val are needed")
+    n = Counter(f["kind"] for f in new)
+    files = {"candidates": candidates, "known_ids": known_ids, "channel_map": channel_map}
+    rec = {"schema": P23_SCHEMA, **P23_ARM, "rule": P23_RULE,
+           "parent": {"file": str(parent.resolve()), "sha256": RP._sha256(parent), "frames": len(pidx["frames"])},
+           "youtube": yt_rec, "photos": ph_rec,
+           "inputs": {k: {"file": str(Path(p).resolve()), "sha256": RP._sha256(Path(p))} for k, p in files.items()},
+           "n": dict(n), "by_split": {f"{k}:{s}": v for (k, s), v in sorted(by.items())},
+           "sources": {f"{k}:{s}": len({f["source"] for f in new if (f["kind"], f["split"]) == (k, s)})
+                       for k, s in sorted(by)},
+           "minimums": p23_minimums(pidx["frames"], new), "no_core": sorted(no_core),
+           "leak": {"e2_exclude": {"file": ex["file"], "sha256": ex["sha256"], "frames": len(ex["refs"]),
+                                   "ids": len(ex["ids"]), "scheme": E2X_PHASH_SCHEME},
+                    "known_ids_sha256": known_sha, "match": {"ph_max": LEAK_PH_MAX, "dh_max": LEAK_DH_MAX},
+                    "checked": len(items), "drop_ids": drops, "dropped": dict(sorted(dropped.items()))},
+           "frames_after": len(pidx["frames"]) + len(new)}
+    res = {k: v for k, v in pidx.items() if k != "frames"}
+    tot = Counter((f["kind"], f["split"]) for f in pidx["frames"] + new)
+    res.update(p23=rec, frames=pidx["frames"] + new,
+               counts={**pidx.get("counts", {}), **{k: tot[(k, "train")] + tot[(k, "val")] for k in n}},
+               by_kind_split={**pidx.get("by_kind_split", {}), **{f"{k}:{s}": v for (k, s), v in sorted(tot.items())
+                                                                  if k in n}})
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(res))
+    return {k: v for k, v in res.items() if k != "frames"}
+
+
+def p23_darkness_audit_record(index_path: str | Path, kept_path: str | Path) -> dict[str, Any]:
+    """P21_PLAN A4.7 on p23KD: ``darkness_audit_p23.json`` beside the index (the bar binds only if p18A fails it)."""
+    ip = Path(index_path)
+    p18 = json.loads(ip.read_text())["p18_index"]["file"]
+    return _paired_audit_record(ip, p18, kept_path, P23_ARM["mix"], ip.parent / P23_GATE_FILES["audit"],
+                                n=DARKNESS_AUDIT_N, seed=DARKNESS_AUDIT_SEED, tiles_seed=DARKNESS_TILES_SEED,
+                                schema="asg.p23_darkness_audit/1", rule="BPRIME_DESIGN 4.8 on p23KD (P21_PLAN A4.7)")
+
+
+def _gate_p23_leak_file(ip: Path, sha: str, gate: str, n_new: int, errs: list[str], out: dict[str, Any]) -> None:
+    p = ip.parent / P23_GATE_FILES[gate]
+    if not p.is_file():
+        errs.append(f"{p.name} missing")
+        return
+    d = json.loads(p.read_text())
+    if (d.get("schema"), d.get("gate"), d.get("index_sha256")) != (P23_LEAK_SCHEMA, gate, sha):
+        errs.append(f"{p.name} was made for another gate or index")
+    elif d.get("checked") != n_new:
+        errs.append(f"{p.name} checked {d.get('checked')} frames, the index has {n_new} new ones")
+    elif d.get("pass") is not True or d.get("matches") != 0:
+        errs.append(f"{p.name}: {d.get('matches')} matches: rebuild the index with --drop-ids and rerun G7 / G7b")
+    else:
+        out[gate] = {"file": str(p.resolve()), "sha256": RP._sha256(p)}
+
+
+def p23_gates(index_path: str | Path) -> dict[str, Any]:
+    """The p23 index's pre-training gates: the unchanged p22f parent passes every p22f gate; mix, shares and minimums
+    are ``P23_ARM``'s and the minimums are met; both label sets are unchanged and each passed its own QA; the new
+    frames are the recorded ones, unchanged, with valid masks, every source and photo video on one split; the E2 and
+    known-id check passes again; G7, G7b and the darkness audit were made for this index and pass.  Raises
+    :class:`P21GateError`."""
+    ip = Path(index_path)
+    idx = json.loads(ip.read_text())
+    a = idx.get("p23")
+    if not isinstance(a, dict) or a.get("schema") != P23_SCHEMA:
+        raise P21GateError(f"{ip.name}: not a p23 index")
+    errs: list[str] = []
+    sha = RP._sha256(ip)
+    out: dict[str, Any] = {"index_sha256": sha, "mix": P23_ARM["mix"], "rule": P23_RULE}
+    if {k: a.get(k) for k in P23_ARM} != P23_ARM:
+        errs.append("the index was built for another p23 mix or other minimums")
+    pp, n_parent = Path(a["parent"]["file"]), a["parent"]["frames"]
+    if not pp.is_file() or RP._sha256(pp) != a["parent"]["sha256"]:
+        errs.append(f"the p22f index {pp.name} is missing or changed since the p23 index was built")
+    else:
+        try:
+            out["p22f"] = p22f_gates(pp)
+        except P21GateError as exc:
+            errs.append(f"the p22f parent's gates: {exc}")
+        if idx["frames"][:n_parent] != json.loads(pp.read_text())["frames"]:
+            errs.append("the index's parent frames are not the parent's")
+    for name in ("youtube", "photos"):
+        try:
+            now = _p23_labels(a[name]["labels"]["file"], a[name]["label_qa"]["file"], name == "photos")[1]
+            if now["labels"] != a[name]["labels"]:
+                errs.append(f"the {name} labels changed since the index was built")
+            out[f"{name}_qa"] = now["label_qa"]
+        except (OSError, ValueError, KeyError, P21GateError) as exc:
+            errs.append(f"the {name} labels: {exc}")
+    for name, r in a["inputs"].items():
+        if not Path(r["file"]).is_file() or RP._sha256(Path(r["file"])) != r["sha256"]:
+            errs.append(f"{name} is missing or changed since the index was built")
+    new = idx["frames"][n_parent:]
+    if a.get("frames_after") != len(idx["frames"]) or dict(Counter(f["kind"] for f in new)) != a["n"] \
+            or any(f["kind"] not in P23_NEW_KINDS for f in new):
+        errs.append("the index's new frames are not the ones recorded")
+    by = Counter((f["kind"], f["split"]) for f in new)
+    if any(not by.get((k, s)) for k in P23_KINDS for s in ("train", "val")):
+        errs.append(f"{P23_KINDS} are needed in train and val, the index has {dict(by)}")
+    mins = p23_minimums(idx["frames"][:n_parent], new)
+    if not mins["pass"]:
+        errs.append(f"too few new train sources: {mins['new_train_sources']}, needed {mins['need']}")
+    sides: dict[str, set[str]] = {}
+    held: dict[str, set[str]] = {}
+    for f in idx["frames"][:n_parent]:
+        if _frame_video(f):
+            held.setdefault(str(_frame_video(f)), set()).add(f["split"])
+    for f in new:
+        sides.setdefault(f["source"], set()).add(f["split"])
+        if f["photo"] and held.get(f["video"], {f["split"]}) != {f["split"]}:
+            errs.append(f"{f['id']}: its video is on the other split in the parent")
+    if any(len(v) > 1 for v in sides.values()):
+        errs.append("a new source is on both splits")
+    ef, kf = Path(a["leak"]["e2_exclude"]["file"]), Path(a["inputs"]["known_ids"]["file"])
+    if ef.name != E2_EXCLUDE_NAME or not ef.is_file() or RP._sha256(ef) != a["leak"]["e2_exclude"]["sha256"]:
+        errs.append(f"{ef.name} is missing or changed since the leak check: rebuild the index")
+    elif kf.is_file():
+        items = [{"id": f["id"], "path": f["path"], "photo": f["photo"], "source": f["source"],
+                  "video_id": f["video"] or None, "channel_id": f["channel"] or None} for f in new]
+        leaks = _p23_leaks(items, load_e2_exclude(ef), _known_youtube_ids(kf)[0], held)
+        if leaks:
+            errs.append(f"{len(leaks)} new sources fail the leak check (e.g. {sorted(leaks.items())[:2]})")
+        out["leak"] = {"checked": len(items), "failed": len(leaks)}
+    for f in new:
+        if len(errs) > 8:
+            break
+        if any(not Path(f[k]).is_file() or RP._sha256(Path(f[k])) != f[s]
+               for k, s in (("path", "sha256"), ("mask", "mask_sha256"))):
+            errs.append(f"{f['id']}: the frame or its mask is missing or changed")
+            continue
+        m = cv2.imread(f["mask"], cv2.IMREAD_GRAYSCALE)
+        ok = list(m.shape) == list(f["shape"]) and (
+            set(np.unique(m).tolist()) <= {MASK_SMOKE, MASK_IGNORE} and bool((m == MASK_SMOKE).any())
+            if f["kind"] in ("ytr", "phr") else not m.any())
+        if not ok:
+            errs.append(f"{f['id']}: not a valid {f['kind']} mask")
+    for gate in ("g7", "g7b"):
+        _gate_p23_leak_file(ip, sha, gate, len(new), errs, out)
+    _gate_p21_audit(ip, sha, P23_ARM["mix"], P23_GATE_FILES["audit"], "real_frames p23 audit", errs, out)
+    if errs:
+        raise P21GateError(f"{ip.name}: " + "; ".join(errs[:9]))
+    out.update(minimums=mins, frames={**a["n"], "by_split": a["by_split"]})
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
 
@@ -3877,6 +4846,64 @@ def main(argv: Sequence[str] | None = None) -> int:
     a.add_argument("--device", default=None)
     a = p22as.add_parser("gates", help="every p22a pre-training gate (p22a_gates); exit 3 when one fails")
     a.add_argument("--index", required=True)
+    p22bp = sub.add_parser("p22b", help="p22b (P21_PLAN A9): the p22a index plus ccr region crops")
+    p22bs = p22bp.add_subparsers(dest="p22bcmd", required=True)
+    a = p22bs.add_parser("index", help="the p22b tile index, after the ccr leak check")
+    a.add_argument("--p22a-index", required=True)
+    a.add_argument("--ccr-dir", required=True, help="p22/ccr (clips.json, regions.jsonl, clips/)")
+    a.add_argument("--e2-exclude", required=True, help=f"p19/E2/{E2_EXCLUDE_NAME} (read only)")
+    a.add_argument("--known-ids", required=True)
+    a.add_argument("--out", required=True)
+    p22ep = sub.add_parser("p22e", help="p22e (P21_PLAN A12): the p22b index plus the gated light fakes r6l / r6lc")
+    p22es = p22ep.add_subparsers(dest="p22ecmd", required=True)
+    a = p22es.add_parser("index", help="the p22e tile index")
+    a.add_argument("--p22b-index", required=True)
+    a.add_argument("--fakes", required=True, help="the light fakes manifest (fakes.json)")
+    a.add_argument("--kept", required=True, help="kept.json (the gated ids)")
+    a.add_argument("--bg-grids", required=True)
+    a.add_argument("--fake-grids", required=True)
+    a.add_argument("--e2-exclude", required=True)
+    a.add_argument("--out", required=True)
+    a.add_argument("--device", default=None)
+    a = p22es.add_parser("gates", help="every p22e pre-training gate (p22e_gates); exit 3 when one fails")
+    a.add_argument("--index", required=True)
+    a = p22bs.add_parser("gates", help="every p22b pre-training gate (p22b_gates); exit 3 when one fails")
+    a.add_argument("--index", required=True)
+    p22fp = sub.add_parser("p22f", help="p22f (P21_PLAN A13): the p22b index plus light and close fakes")
+    p22fs = p22fp.add_subparsers(dest="p22fcmd", required=True)
+    a = p22fs.add_parser("index", help="the p22f tile index")
+    a.add_argument("--p22b-index", required=True)
+    a.add_argument("--light", required=True, help="p22/fakes_light (fakes/fakes.json, kept.json)")
+    a.add_argument("--light2", default=None, help="p22/fakes_light2, only when its gate.json passed")
+    a.add_argument("--close2", default=None, help="p22/fakes_close2, only when its gate.json passed")
+    a.add_argument("--bg-grids", required=True)
+    a.add_argument("--fake-grids", required=True)
+    a.add_argument("--e2-exclude", required=True)
+    a.add_argument("--out", required=True)
+    a.add_argument("--device", default=None)
+    a = p22fs.add_parser("gates", help="every p22f pre-training gate (p22f_gates); exit 3 when one fails")
+    a.add_argument("--index", required=True)
+    p23p = sub.add_parser("p23", help="p23 (P23_PLAN A6): the p22f index plus new YouTube frames and photos")
+    p23s = p23p.add_subparsers(dest="p23cmd", required=True)
+    a = p23s.add_parser("index", help="the p23 tile index, after the leak and near-duplicate checks")
+    a.add_argument("--p22f-index", required=True)
+    a.add_argument("--labels", required=True, help="the p23 YouTube labels.json (p21 labels.py)")
+    a.add_argument("--qa", required=True, help="their label-QA rounds log")
+    a.add_argument("--candidates", required=True, help="p23/train_candidates.json (id, want)")
+    a.add_argument("--photo-labels", required=True, help="p23/photo_labels/labels.json")
+    a.add_argument("--photo-qa", required=True, help="the photos' own label-QA rounds log")
+    a.add_argument("--grids", required=True)
+    a.add_argument("--e2-exclude", required=True, help=f"p19/E2/{E2_EXCLUDE_NAME} (read only)")
+    a.add_argument("--known-ids", required=True)
+    a.add_argument("--channel-map", required=True, help="p19/dedup/channel_map.json")
+    a.add_argument("--drop-ids", nargs="*", default=[], help="G7 / G7b results whose matches are left out")
+    a.add_argument("--out", required=True)
+    a.add_argument("--device", default=None)
+    a = p23s.add_parser("audit", help="the darkness audit of p23KD, beside the index")
+    a.add_argument("--index", required=True)
+    a.add_argument("--kept", required=True)
+    a = p23s.add_parser("gates", help="every p23 pre-training gate (p23_gates); exit 3 when one fails")
+    a.add_argument("--index", required=True)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.cmd == "grids":
@@ -3920,6 +4947,51 @@ def main(argv: Sequence[str] | None = None) -> int:
                                        e2_exclude=args.e2_exclude, known_ids=args.known_ids, device=args.device)
             else:
                 res = p22a_gates(args.index)
+        except (P21GateError, FileExistsError) as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 3
+    elif args.cmd == "p22e":
+        try:
+            if args.p22ecmd == "index":
+                res = build_p22e_index(args.p22b_index, args.fakes, args.kept, args.bg_grids, args.fake_grids, args.out,
+                                       e2_exclude=args.e2_exclude, device=args.device)
+            else:
+                res = p22e_gates(args.index)
+        except (P21GateError, FileExistsError) as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 3
+    elif args.cmd == "p22f":
+        try:
+            if args.p22fcmd == "index":
+                res = build_p22f_index(args.p22b_index, args.light, args.out, args.bg_grids, args.fake_grids,
+                                       light2_dir=args.light2, close2_dir=args.close2, e2_exclude=args.e2_exclude,
+                                       device=args.device)
+            else:
+                res = p22f_gates(args.index)
+        except (P21GateError, FileExistsError) as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 3
+    elif args.cmd == "p23":
+        try:
+            if args.p23cmd == "index":
+                res = build_p23_index(args.p22f_index, args.labels, args.qa, args.candidates, args.photo_labels,
+                                      args.photo_qa, args.grids, args.out, e2_exclude=args.e2_exclude,
+                                      known_ids=args.known_ids, channel_map=args.channel_map, drop_ids=args.drop_ids,
+                                      device=args.device)
+            elif args.p23cmd == "audit":
+                res = p23_darkness_audit_record(args.index, args.kept)
+            else:
+                res = p23_gates(args.index)
+        except P21GateError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 3
+    elif args.cmd == "p22b":
+        try:
+            if args.p22bcmd == "index":
+                res = build_p22b_index(args.p22a_index, args.ccr_dir, args.out, e2_exclude=args.e2_exclude,
+                                       known_ids=args.known_ids)
+            else:
+                res = p22b_gates(args.index)
         except (P21GateError, FileExistsError) as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 3

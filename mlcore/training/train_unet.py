@@ -128,12 +128,17 @@ GROUP_POS, GROUP_CLEAN, GROUP_ANC, GROUP_POS_STRICT = 0, 1, 2, 3
 #: BPRIME_DESIGN §3.3 / P21_PLAN A1.7: the schedule bpKD and p21KD run unless ``--override-design``.
 RUN_DESIGN: dict[str, float | int] = {"lr": 1e-4, "epochs": 8, "warmup_epochs": 1, "patience": 1000,
                                       "train_tiles": 5000}
-DESIGN_MIXES = ("bpKD", "p21KD", "p21KDa", "p22aKD")
+DESIGN_MIXES = ("bpKD", "p21KD", "p21KDa", "p22aKD", "p22bKD", "p22cKD", "p22eKD", "p22fKD", "p22fLKD",
+                "p23KD")
 #: The CLI's defaults for every other run (unchanged).
 RUN_LEGACY: dict[str, float | int] = {"lr": 1e-3, "epochs": 60, "warmup_epochs": 3, "patience": 10, "train_tiles": 4000}
 #: p20 b' (BPRIME_DESIGN §3.3): the clean-target cap, the anchor and up-only KL weights, the teacher-logit clamp, and
 #: shipped's p* (a POS tile shipped confirms; the drift's thresholds).
 TAU_CLEAN, LAM_ANCHOR, LAM_POS, TEACHER_CLAMP = 0.1, 1.0, 0.5, 9.0
+#: P21_PLAN A10 (p22cKD only): weight of L_max = softplus(max logit over a clean tile's non-ignore pixels).
+LAM_MAX = 1.0
+#: P21_PLAN A13 (p22fKD / p22fLKD; p23KD keeps it): lambda_max is fixed at 0.3.
+P22F_LAM_MAX = 0.3
 CONFIRM_P, QUIET_P = 0.5, 0.1
 #: The shipped segmenter (``ml_assets/smoke_unet.pt``): every b' arm's teacher and init outside --bprime-test-mode.
 SHIPPED_SHA256 = "1d2b1de19102d8d66584bf7440839cfb04d7a8ffb449d5f1fdfce9c0692a354f"
@@ -673,8 +678,11 @@ class DistillLoss(nn.Module):
 
     def __init__(self, tau_clean: float = TAU_CLEAN, lam_anchor: float = LAM_ANCHOR, lam_pos: float = LAM_POS,
                  soft_clean: bool = True, teacher_clamp: float = TEACHER_CLAMP, smooth: float = 1.0,
-                 bce_weight: float = 0.5) -> None:
+                 bce_weight: float = 0.5, lam_max: float = 0.0) -> None:
         super().__init__()
+        if float(lam_max) < 0:
+            raise ValueError(f"lam_max must be >= 0, got {lam_max}")
+        self.lam_max = float(lam_max)
         if not 0.0 < float(tau_clean) < 1.0:
             raise ValueError(f"tau_clean must be in (0, 1), got {tau_clean}")
         if float(lam_anchor) < 0 or float(lam_pos) < 0:
@@ -689,10 +697,13 @@ class DistillLoss(nn.Module):
         return self.soft_clean or self.lam_anchor > 0 or self.lam_pos > 0
 
     def config(self) -> dict[str, Any]:
-        return {"tau_clean": self.tau_clean, "lam_anchor": self.lam_anchor, "lam_pos": self.lam_pos,
-                "soft_clean": self.soft_clean, "hard_targets": not self.soft_clean,
-                "teacher_clamp": self.teacher_clamp, "temperature": 1.0, "confirm_p": CONFIRM_P,
-                "bce_weight": self.base.bce_weight, "smooth": self.base.smooth}
+        cfg = {"tau_clean": self.tau_clean, "lam_anchor": self.lam_anchor, "lam_pos": self.lam_pos,
+               "soft_clean": self.soft_clean, "hard_targets": not self.soft_clean,
+               "teacher_clamp": self.teacher_clamp, "temperature": 1.0, "confirm_p": CONFIRM_P,
+               "bce_weight": self.base.bce_weight, "smooth": self.base.smooth}
+        if self.lam_max:   # p22cKD only: every other config is unchanged
+            cfg["lam_max"] = self.lam_max
+        return cfg
 
     @staticmethod
     def kl(u: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
@@ -742,7 +753,26 @@ class DistillLoss(nn.Module):
             loss = loss + self.lam_anchor * l_anc
         if self.lam_pos:
             loss = loss + self.lam_pos * l_pos
-        return {"loss": loss, "gt": l_gt, "anchor_kl": l_anc, "pos_kl": l_pos}
+        out = {"loss": loss, "gt": l_gt, "anchor_kl": l_anc, "pos_kl": l_pos}
+        if self.lam_max:   # P21_PLAN A10 (p22cKD only)
+            out["max"] = self.max_term(logits, target, group)
+            out["loss"] = loss + self.lam_max * out["max"]
+        return out
+
+    @staticmethod
+    def max_term(logits: torch.Tensor, target: torch.Tensor, group: torch.Tensor) -> torch.Tensor:
+        """L_max (P21_PLAN A10): the mean over the batch's clean tiles -- no label-1 pixel, not an anchor -- of
+        softplus(max over the tile's non-ignore pixels of the logit z); 0 when there is none.  Smoky and anchor tiles
+        (and ignore pixels) get no gradient."""
+        n = logits.shape[0]
+        g = torch.as_tensor(group, device=logits.device).view(n)
+        tgt, z = target.reshape(n, -1), logits.reshape(n, -1)
+        ign = tgt == IGNORE_INDEX
+        tile = ~(tgt == 1.0).any(dim=1) & (g != GROUP_ANC) & ~ign.all(dim=1)
+        if not bool(tile.any()):
+            return logits.new_zeros(())
+        zmax = z.masked_fill(ign, float("-inf")).amax(dim=1)[tile]
+        return nn.functional.softplus(zmax).mean()
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor, group: torch.Tensor,  # noqa: D102
                 teacher_logits: torch.Tensor | None = None) -> torch.Tensor:
@@ -920,7 +950,7 @@ def _evaluate_distill(model: nn.Module, loader: DataLoader, criterion: DistillLo
                       anchor_loader: DataLoader | None) -> tuple[float, dict[str, Any]]:
     model.eval()
     accumulator = ConfusionAccumulator()
-    gt, pos_kl, batches = 0.0, 0.0, 0
+    gt, pos_kl, max_l, batches = 0.0, 0.0, 0.0, 0
     for images, targets, groups in loader:
         images = images.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
@@ -930,6 +960,8 @@ def _evaluate_distill(model: nn.Module, loader: DataLoader, criterion: DistillLo
         t = criterion.terms(logits, targets, groups, u)
         gt += float(t["gt"])
         pos_kl += float(t["pos_kl"])
+        if "max" in t:
+            max_l += float(t["max"])
         batches += 1
         accumulator.update(torch.sigmoid(logits).float().cpu(), targets.float().cpu(), threshold)
     anc_kl, anc_batches = 0.0, 0
@@ -953,6 +985,8 @@ def _evaluate_distill(model: nn.Module, loader: DataLoader, criterion: DistillLo
         objective = objective + criterion.lam_pos * val_pos
     if criterion.lam_anchor:
         objective = objective + criterion.lam_anchor * val_anc
+    if criterion.lam_max:   # p22cKD only
+        objective = objective + criterion.lam_max * (max_l / max(batches, 1))
     metrics: dict[str, Any] = dict(accumulator.metrics())
     metrics.update(loss_gt=val_gt, kl_pos=val_pos, kl_anchor=val_anc, objective=objective,
                    anchor_drift=anchor_drift(np.concatenate(p_s) if p_s else [], np.concatenate(p_t) if p_t else []))
@@ -1182,6 +1216,11 @@ def train(
             P21A_MIX,
             P22_MIXES,
             P22A_MIX,
+            P22B_MIX,
+            P22C_MIX,
+            P22E_MIX,
+            P22F_MIXES,
+            P23_ARM,
             P7_MIXES,
             P7_TILE,
             P18_MIN_FAKES,
@@ -1190,11 +1229,16 @@ def train(
             p21_gates,
             p21a_gates,
             p22a_gates,
+            p22b_gates,
+            p22e_gates,
+            p22f_gates,
+            p23_gates,
             p18_gates,
         )
 
         opts = dict(composite or {})
         mix_name = str(opts["mix"])
+        lam03_mixes = (*P22F_MIXES, P23_ARM["mix"])   # lambda_max fixed at P22F_LAM_MAX
         mixes = {**P7_MIXES, **P21_MIXES, **P22_MIXES}
         if mix_name not in mixes:
             raise ValueError(f"unknown p7 mix {mix_name!r} (one of {sorted(mixes)})")
@@ -1233,7 +1277,7 @@ def train(
             if mix_name == "bpD" and not (hard and lam_a == 0.0 and lam_p == 0.0):
                 raise ValueError(f"bpD requires --hard-targets --lam-anchor 0 --lam-pos 0 (got hard_targets={hard}, "
                                  f"lam_anchor={lam_a}, lam_pos={lam_p})")
-            if mix_name in ("bpKD", "p21KD", P21A_MIX, P22A_MIX) and (hard or lam_a <= 0.0):
+            if mix_name in ("bpKD", "p21KD", P21A_MIX, P22A_MIX, P22B_MIX, P22C_MIX, P22E_MIX, *lam03_mixes) and (hard or lam_a <= 0.0):
                 raise ValueError(f"{mix_name} trains with soft clean targets and lam_anchor > 0 (got "
                                  f"hard_targets={hard}, "
                                  f"lam_anchor={lam_a})")
@@ -1245,7 +1289,17 @@ def train(
                                      or Path(out_path).name.startswith(("smoke_unet.candidate_bp",
                                                                         "smoke_unet.candidate_p21"))):
                 raise ValueError(f"--bprime-test-mode refuses to write a b' candidate: {out_path}")
-            if mix_name == P22A_MIX:   # p22a: p21KDa's gates on its parent + the ccn gates
+            if mix_name == P23_ARM["mix"]:   # p23 (P23_PLAN A6): p22f's gates on its parent + the new frames' gates
+                gates = p23_gates(opts["index"])
+            elif mix_name in P22F_MIXES:   # p22f (A13): p22b's gates on its parent + the fake pools' gates
+                gates = p22f_gates(opts["index"])
+                if gates["mix"] != mix_name:
+                    raise ValueError(f"the p22f index was built for {gates['mix']}, not {mix_name}")
+            elif mix_name == P22E_MIX:   # p22e (A12): p22b's gates on its parent + the r6l gates
+                gates = p22e_gates(opts["index"])
+            elif mix_name in (P22B_MIX, P22C_MIX):   # p22b (A9): p22a's gates on its parent + the ccr gates
+                gates = p22b_gates(opts["index"])
+            elif mix_name == P22A_MIX:   # p22a: p21KDa's gates on its parent + the ccn gates
                 gates = p22a_gates(opts["index"])
             elif mix_name == P21A_MIX:   # P21_PLAN A4: the p18 base, no b' fakes -- its own gate path
                 gates = p21a_gates(opts["index"])
@@ -1270,11 +1324,18 @@ def train(
             run_design = {"design": dict(RUN_DESIGN) if mix_name in DESIGN_MIXES else None, "effective": effective,
                           "overridden": overridden, "override_design": bool(override_design)}
             criterion_kwargs = {"tau_clean": tau, "lam_anchor": lam_a, "lam_pos": lam_p, "soft_clean": not hard}
+            lam_dflt = P22F_LAM_MAX if mix_name in lam03_mixes else LAM_MAX if mix_name in (P22C_MIX, P22E_MIX) else 0.0
+            lam_mx = float(distill.get("lam_max", lam_dflt))
+            if lam_mx and mix_name not in (P22C_MIX, P22E_MIX, *lam03_mixes):
+                raise ValueError(f"lam_max is for p22cKD / p22eKD only, and the p22f / p23 mixes (got {lam_mx} on {mix_name})")
+            if lam_mx:
+                criterion_kwargs["lam_max"] = lam_mx
             n_anc_val = min(ANCHOR_VAL_TILES, max(4, int(limit) // 4)) if limit else ANCHOR_VAL_TILES
             bprime_record = {"gates": gates, "test_mode": bool(bprime_test_mode), "mix": mix_name,
                              "teacher_sha256": teacher_record["sha256"], "init_sha256": init_sha,
                              "anchor_val_tiles": n_anc_val, "run_design": run_design,
-                             "design": "p21/P21_PLAN.md" if mix_name in P21_MIXES or mix_name in P22_MIXES else "p20/BPRIME_DESIGN.md"}
+                             "design": "p23/P23_PLAN.md" if mix_name == P23_ARM["mix"] else
+                             "p21/P21_PLAN.md" if mix_name in P21_MIXES or mix_name in P22_MIXES else "p20/BPRIME_DESIGN.md"}
         is_p18 = not bprime and bool(shares.get("r6c") or shares.get("r6cc"))
         p18_record = None
         if p18_test_mode and not is_p18:
@@ -1624,7 +1685,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--real-index", type=str, default=None, help="real_frames: the p7 tile index")
     parser.add_argument("--real-kept", type=str, default=None, help="real_frames: the QA-kept list (real_frames kept)")
     parser.add_argument("--real-mix", choices=("p7A", "p7B", "p8A", "p8B", "p18A", "p18B", "bpD", "bpKD", "p21KD",
-                                               "p21KDa", "p22aKD"),
+                                               "p21KDa", "p22aKD", "p22bKD", "p22cKD", "p22eKD",
+                                               "p22fKD", "p22fLKD", "p23KD"),
                         default=None,
                         help="real_frames: the prereg's mix (p8: with the index's N8 negatives; p18: with the "
                              "index's r6c fakes and r6cc backgrounds, v2 share 0; b' bpD / bpKD: a b' index, "
@@ -1646,6 +1708,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help=f"b': weight of the two-sided KL on the anchors (default {LAM_ANCHOR}; bpD: 0)")
     parser.add_argument("--lam-pos", type=float, default=None,
                         help=f"b': weight of the up-only KL on confirmed plume pixels (default {LAM_POS}; bpD: 0)")
+    parser.add_argument("--lam-max", type=float, default=None,
+                        help=f"p22cKD / p22eKD / p22f / p23: weight of softplus(max logit) on clean tiles (default {LAM_MAX}; "
+                             f"p22f and p23 {P22F_LAM_MAX})")
     parser.add_argument("--tau-clean", type=float, default=None,
                         help=f"b': cap of the soft clean target min(p_teacher, tau) (default {TAU_CLEAN})")
     parser.add_argument("--hard-targets", action="store_true",
@@ -1705,7 +1770,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.real_index or args.real_kept or args.real_mix:
         raise SystemExit("--real-index / --real-kept / --real-mix are real_frames options")
     distill = None
-    if args.real_mix in ("bpD", "bpKD", "p21KD", "p21KDa", "p22aKD"):
+    if args.real_mix in ("bpD", "bpKD", "p21KD", "p21KDa", "p22aKD", "p22bKD", "p22cKD", "p22eKD", "p22fKD",
+                         "p22fLKD", "p23KD"):
         if not (args.distill_teacher and args.distill_sha):
             raise SystemExit("--real-mix bpD / bpKD / p21KD / p21KDa needs --distill-teacher and --distill-sha")
         distill = {"teacher": args.distill_teacher, "teacher_sha": args.distill_sha,
@@ -1713,8 +1779,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                    "lam_pos": LAM_POS if args.lam_pos is None else args.lam_pos,
                    "tau_clean": TAU_CLEAN if args.tau_clean is None else args.tau_clean,
                    "hard_targets": bool(args.hard_targets)}
+        if args.real_mix in ("p22cKD", "p22eKD"):
+            distill["lam_max"] = LAM_MAX if args.lam_max is None else args.lam_max
+        elif args.real_mix in ("p22fKD", "p22fLKD", "p23KD"):
+            distill["lam_max"] = P22F_LAM_MAX if args.lam_max is None else args.lam_max
+        elif args.lam_max is not None:
+            raise SystemExit("--lam-max is for --real-mix p22cKD / p22eKD only")
     elif (args.distill_teacher or args.distill_sha or args.hard_targets or args.bprime_test_mode
-          or any(v is not None for v in (args.lam_anchor, args.lam_pos, args.tau_clean))):
+          or any(v is not None for v in (args.lam_anchor, args.lam_pos, args.tau_clean, args.lam_max))):
         raise SystemExit("--distill-teacher / --distill-sha / --lam-anchor / --lam-pos / --tau-clean / --hard-targets "
                          "/ --bprime-test-mode are b' options (--real-mix bpD / bpKD / p21KD / p21KDa)")
     if args.dataset == "composite":
