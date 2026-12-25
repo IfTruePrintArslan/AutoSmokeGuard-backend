@@ -8,14 +8,17 @@ UC-01/UC-04 (upload), UC-08-adjacent list/detail/delete, UC-09 (runtime
 policy changes take effect immediately), de-duplication, ownership isolation,
 pagination, and the 3-second acknowledgement NFR.
 """
+import io
 import os
 import time
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
+from PIL import Image
 from rest_framework.test import APIClient
 
 from analysis.models import STATUS_QUEUED, AnalysisResult
+from system_config.models import SystemSetting
 from uploads.models import UploadedMedia
 
 from .conftest import (
@@ -65,6 +68,78 @@ class TestTC06RejectedUploads:
         assert response.status_code == 400
         assert response.data['code'] == 'corrupt_file'
         assert response.data['detail']
+
+
+def _photo(size=(320, 240)):
+    """A detailed image, so its compressed size is spread over every row."""
+    return Image.effect_noise(size, 60).convert('RGB')
+
+
+def _encode(image, image_format, **options):
+    buffer = io.BytesIO()
+    image.save(buffer, format=image_format, **options)
+    return buffer.getvalue()
+
+
+@pytest.mark.django_db
+class TestIncompleteImages:
+    """
+    An image cut off part-way has an intact header and signature, and OpenCV
+    paints the missing rows grey instead of failing, so without a full decode
+    at upload it was analysed and reported as clean.
+    """
+
+    @pytest.mark.parametrize('kept', [0.3, 0.5, 0.9, 0.99])
+    @pytest.mark.parametrize('progressive', [False, True])
+    def test_a_truncated_jpeg_is_rejected(self, auth_client, tmp_media, kept, progressive):
+        data = _encode(_photo(), 'JPEG', progressive=progressive)
+
+        response = upload_file(auth_client, 'cut.jpg', data[:int(len(data) * kept)])
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'corrupt_file'
+        assert 'incomplete' in response.data['detail']
+        assert not UploadedMedia.objects.exists()
+        assert not [p for p in tmp_media.rglob('*') if p.is_file()]
+
+    @pytest.mark.parametrize('image_format, extension', [
+        ('PNG', 'png'), ('BMP', 'bmp'), ('WEBP', 'webp'),
+    ])
+    def test_other_truncated_formats_are_rejected(
+        self, auth_client, image_format, extension,
+    ):
+        row = SystemSetting.get_solo()
+        row.allowed_image_formats = 'jpg,png,bmp,webp'
+        row.save()
+        data = _encode(_photo(), image_format)
+
+        response = upload_file(auth_client, f'cut.{extension}', data[:len(data) // 2])
+
+        assert response.status_code == 400
+        assert response.data['code'] == 'corrupt_file'
+
+    @pytest.mark.parametrize('name, data', [
+        ('progressive.jpg', lambda: _encode(_photo(), 'JPEG', progressive=True)),
+        ('grey.jpg', lambda: _encode(_photo().convert('L'), 'JPEG')),
+        ('cmyk.jpg', lambda: _encode(_photo().convert('CMYK'), 'JPEG')),
+        ('one-pixel.jpg', lambda: _encode(_photo((1, 1)), 'JPEG')),
+        ('restart-markers.jpg', lambda: _encode(_photo(), 'JPEG', restart_marker_rows=1)),
+        ('trailing-bytes.jpg', lambda: _encode(_photo(), 'JPEG') + b'maker data' * 50),
+        ('multi-picture.jpg', lambda: _encode(
+            _photo(), 'MPO', save_all=True, append_images=[_photo((32, 24))])),
+        # Some cameras omit the two-byte end marker; every pixel is there.
+        ('no-end-marker.jpg', lambda: _encode(_photo(), 'JPEG')[:-2]),
+        ('no-end-marker-progressive.jpg',
+         lambda: _encode(_photo(), 'JPEG', progressive=True)[:-2]),
+        ('palette.png', lambda: _encode(_photo().convert('P'), 'PNG')),
+        ('one-bit.png', lambda: _encode(_photo().convert('1'), 'PNG')),
+        ('sixteen-bit.png', lambda: _encode(_photo().convert('I;16'), 'PNG')),
+        ('transparent.png', lambda: _encode(_photo().convert('RGBA'), 'PNG')),
+    ])
+    def test_unusual_but_complete_images_are_accepted(self, auth_client, name, data):
+        response = upload_file(auth_client, name, data())
+
+        assert response.status_code in (200, 201), response.data
 
 
 # ===========================================================================
