@@ -16,7 +16,7 @@ import os
 import time
 import traceback
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -39,7 +39,7 @@ from .intensity import (
 # imported inside the functions that use them (_plate_gate, _run_plate_reader),
 # so importing this module -- and with it ``mlcore`` -- never loads
 # ``mlcore.plates.runtime``.
-from .plates.crops import CropBank, crop_quality
+from .plates.crops import CropBank, crop_quality, touches_image_edge, whole_plate_area
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .tracking import VehicleTracker, persistent_tracks
@@ -1027,7 +1027,10 @@ def _offer_plate_crop(bank: CropBank, track_index: int, raw_frame: np.ndarray, b
     try:
         patch = crop_region(raw_frame, bbox)
         if patch.size:
-            bank.offer(track_index, patch, crop_quality(patch))
+            # crop_region clamps the box to the frame the same way.
+            origin = (max(0, int(bbox["x"])), max(0, int(bbox["y"])))
+            bank.offer(track_index, patch, crop_quality(patch),
+                       whole_plate_area(raw_frame.shape[:2], *origin))
     except Exception as exc:  # noqa: BLE001
         logger.debug("Could not keep a plate crop for track %s: %s", track_index, type(exc).__name__)
 
@@ -1319,7 +1322,8 @@ def _run_plate_reader(
             # point (a cancel is a BaseException and passes straight through).
             _emit(progress_cb, 76 + (13 * position) // len(smoky), PLATE_STAGE)
             crops = bank.crops(track) if bank is not None else []
-            results[track] = reader.read_vehicle(crops)
+            areas = bank.whole_areas(track) if bank is not None else []
+            results[track] = _check_cut_off_plate(reader.read_vehicle(crops), areas)
             if bank is not None:
                 bank.drop(track)
         # Images only once every vehicle is read, so a failed or cancelled
@@ -1336,6 +1340,19 @@ def _run_plate_reader(
             _unlink_artifact(out_root, entry.get("image_path"))
         return "failed", f"plate reading failed ({type(exc).__name__})", {}
     return "ran", "", plates
+
+
+def _check_cut_off_plate(result: Any, whole_areas: Sequence[Any]) -> Any:
+    """``read`` -> ``uncertain`` when the plate box reaches the edge of the picture.
+
+    The OCR's confidence covers only the characters it can see; the rest of
+    such a plate may be outside the picture, so an officer has to check it.
+    """
+    if result.status != "read" or result.box is None or result.crop_index is None:
+        return result
+    if touches_image_edge(result.box, whole_areas[result.crop_index]):
+        return replace(result, status="uncertain")
+    return result
 
 
 #: Statuses a reader may return (``skipped`` is the pipeline's own).
