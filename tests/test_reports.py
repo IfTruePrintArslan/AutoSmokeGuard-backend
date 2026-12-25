@@ -1647,3 +1647,72 @@ class TestPlatesInPdf:
         analysis = _make_analysis(auth_client.user, plate_run_status=status,
                                   plate_run_reason=reason)
         assert expected in _report_text(analysis)
+
+
+# ===========================================================================
+# The report names the smoke detector that really ran
+# ===========================================================================
+
+EXHAUST_ROI = 'smokeunet_exhaust_roi'
+
+
+def _in_pdf(phrase, text):
+    """The extractor drops the breaks between cells and wrapped lines: compare without whitespace."""
+    return ''.join(phrase.split()) in ''.join(text.split())
+
+
+def _smoke_source_text(user, kind, source, segmenter_mode='unet'):
+    analysis = _make_analysis(user, media=_make_media(user, kind=kind))
+    runtime = {'device': 'cpu', 'segmenter_mode': segmenter_mode}
+    if source is not None:
+        runtime['smoke_source'] = source
+    analysis.settings_snapshot = {**analysis.settings_snapshot, '_runtime': runtime}
+    analysis.save(update_fields=['settings_snapshot'])
+    return _report_text(analysis)
+
+
+@pytest.mark.django_db
+class TestSmokeDetectorInPdf:
+
+    def test_video_analysed_with_dbnet(self, auth_client):
+        text = _smoke_source_text(auth_client.user, 'video', {
+            'status': 'dbnet_confirmed', 'detector': 'dbnet+smokeunet', 'reason': '', 'dbnet_stride': 1})
+        assert _in_pdf('Smoke detector DB-Net regions confirmed by SmokeUNet', text)
+        assert not _in_pdf('exhaust ROI', text)
+
+    @pytest.mark.parametrize('kind, note', [
+        ('image', 'still image'), ('video', 'video with a single sampled frame')])
+    def test_single_frame(self, auth_client, kind, note):
+        text = _smoke_source_text(auth_client.user, kind, {
+            'status': 'still_image', 'detector': EXHAUST_ROI, 'reason': 'x', 'dbnet_stride': None})
+        assert _in_pdf(f'Smoke detector SmokeUNet exhaust ROI ({note})', text)
+        assert not _in_pdf('DB-Net', text)
+
+    def test_fallback_names_the_detector_and_the_whole_reason(self, auth_client):
+        reason = ('DB-Net failed during the run (RuntimeError) at frame 40; that frame and the rest used the '
+                  'SmokeUNet exhaust-ROI path, the 8 earlier frames DB-Net')
+        text = _smoke_source_text(auth_client.user, 'video', {
+            'status': 'fallback', 'detector': EXHAUST_ROI, 'reason': reason, 'dbnet_stride': None})
+        assert _in_pdf(f'Smoke detector SmokeUNet exhaust ROI (fallback: {reason})', text)
+
+    def test_switched_off(self, auth_client):
+        text = _smoke_source_text(auth_client.user, 'video', {
+            'status': 'off', 'detector': EXHAUST_ROI, 'reason': 'x', 'dbnet_stride': None})
+        assert _in_pdf('Smoke detector SmokeUNet exhaust ROI (DB-Net switched off)', text)
+
+    def test_no_frame_analysed(self, auth_client):
+        text = _smoke_source_text(auth_client.user, 'video', {
+            'status': 'fallback', 'detector': 'none', 'reason': 'no frame ran', 'dbnet_stride': None})
+        assert _in_pdf('Smoke detector None (no frame ran)', text)
+
+    def test_classical_segmenter_is_not_called_smokeunet(self, auth_client):
+        text = _smoke_source_text(auth_client.user, 'image', {
+            'status': 'still_image', 'detector': EXHAUST_ROI, 'reason': 'x', 'dbnet_stride': None},
+            segmenter_mode='classical')
+        assert _in_pdf('Smoke detector Classical exhaust ROI (still image)', text)
+        assert not _in_pdf('SmokeUNet', text)
+
+    @pytest.mark.parametrize('source', [None, {}, 'text', {'detector': 'something new'}])
+    def test_an_analysis_without_the_record_does_not_guess(self, auth_client, source):
+        text = _smoke_source_text(auth_client.user, 'video', source)
+        assert _in_pdf('Smoke detector Not recorded for this analysis', text)
