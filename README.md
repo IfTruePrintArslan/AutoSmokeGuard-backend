@@ -11,15 +11,37 @@ For the one-command launcher (`start.py` / `START.command` / `START.bat`),
 see [`backend/scripts/README.md`](scripts/README.md) — it is not repeated
 here.
 
-**Database: PostgreSQL, in every environment** — development, tests, CI and
+## Requirements
+
+- **Python 3.12 or newer**
+- **PostgreSQL 14 or newer** (developed and tested on 16). It is required and
+  is the only supported database: the server, the tests and `manage.py` all
+  stop without it. Install PostgreSQL locally, or have Docker running and the
+  launcher starts a PostgreSQL container for you.
+
+To set up the backend without the launcher:
+
+```bash
+# once, as a PostgreSQL superuser (CREATEDB is for the test database)
+psql -d postgres -c "CREATE ROLE asg LOGIN CREATEDB PASSWORD 'asg-local-dev'"
+psql -d postgres -c "CREATE DATABASE autosmokeguard OWNER asg"
+
+cd backend
+python -m venv .venv
+source .venv/bin/activate        # or .venv\Scripts\activate on Windows
+pip install -r requirements.txt
+python manage.py migrate
+python tools/seed.py             # demo accounts and default settings
+python manage.py runserver
+```
+
+**One database everywhere** — development, tests, CI and
 Docker. `DATABASE_URL` selects the server; with `DEBUG=True` and no
 `DATABASE_URL` the settings fall back to the local development database
 `postgresql://asg:asg-local-dev@127.0.0.1:5432/autosmokeguard`. The launcher
 finds a local PostgreSQL server (creating that role and database), or starts
 a `postgres:16-alpine` container on `127.0.0.1:55432`, and writes the URL it
-chose into `backend/.env` so `manage.py` and `pytest` use it too. An old
-`backend/db.sqlite3` from before the switch is imported once
-(`manage.py import_sqlite`, see below) and then ignored.
+chose into `backend/.env` so `manage.py` and `pytest` use it too.
 
 ## Architecture
 
@@ -200,11 +222,6 @@ this can never mask a real bug by silently repeating it.
 `tests/test_dev_database.py` holds the 10-concurrent-users requirement
 (NFR) to this on the real server: ten threads writing at once, zero lock
 errors.
-
-(Until the move to PostgreSQL the default was a single SQLite file, which
-serialises writers across the whole database; WAL mode, a 20 s busy timeout
-and `BEGIN IMMEDIATE` were what kept that workable. None of it applies any
-more and it has been removed.)
 
 **The process-wide inference lock, and why MPS made it necessary.** `mlcore`
 caches one Ultralytics YOLO model and one `SmokeUNet` per (weights, device)
@@ -649,7 +666,10 @@ throwaway per-test directory. `tests/test_*.py` map onto the project's TC-01
 through TC-15 test-design IDs; see `docs/TRACEABILITY.md` for the exact
 function names and pass/fail status.
 
-### Importing an old SQLite database
+### Importing data from an old version
+
+Only needed for a copy of the project from before it used PostgreSQL, which
+kept its data in a `db.sqlite3` file. SQLite is not supported as a database.
 
 ```bash
 python manage.py migrate
