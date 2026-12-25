@@ -35,6 +35,7 @@ from .intensity import (
     severity_score,
     smoke_density,
 )
+from .listing import best_plate, duplicate_tracks
 # Only the crop bank here: the plate runtime and the ONNX wrappers are
 # imported inside the functions that use them (_plate_gate, _run_plate_reader),
 # so importing this module -- and with it ``mlcore`` -- never loads
@@ -552,8 +553,8 @@ def analyze_media(
         A JSON-serialisable result dict (see the module docstring of the
         project spec).  All paths are relative to *output_dir*.  Plate
         reading adds ``vehicles[i]["track_index"]``, ``identified_vehicles``
-        (one entry per tracked vehicle) and ``plate_run``; see
-        :func:`_read_plates`.
+        (one entry per tracked vehicle, duplicates merged) and ``plate_run``;
+        see :func:`_read_plates` and :func:`_list_duplicates_once`.
 
     Raises:
         MLPipelineError: The media could not be opened/decoded, or the output
@@ -829,6 +830,7 @@ def _analyze_media(
     # After the verdict, so only vehicles that keep a smoke region are read.
     identified_vehicles, plate_run = _read_plates(all_vehicles, plate_bank, plate_gate, cfg, out_root, progress_cb)
     del plate_bank  # release the crops before the artifact pass
+    identified_vehicles = _list_duplicates_once(all_vehicles, identified_vehicles, single_frame, out_root)
 
     # -- artifacts --------------------------------------------------------- #
     _emit(progress_cb, 90, "writing artifacts")
@@ -912,8 +914,8 @@ def _analyze_media(
             "discarded_regions": discarded_regions,
             "confirmed": [track.as_dict() for track in confirmed],
         },
-        # One entry per tracked vehicle, and whether/why plates were read.
-        # See _read_plates for the shapes.
+        # One entry per listed vehicle, and whether/why plates were read.
+        # See _read_plates for the shapes and _list_duplicates_once for the merge.
         "identified_vehicles": identified_vehicles,
         "plate_run": plate_run,
         # Which smoke detector produced the evidence, and why (see _smoke_gate).
@@ -1437,6 +1439,48 @@ def _identified_vehicle(
         "crop_path": records[representative].get("crop_path"),
         "plate": dict(plate) if plate is not None else dict(_SKIPPED_PLATE),
     }
+
+
+def _list_duplicates_once(
+    records: Sequence[dict[str, Any]],
+    identified: list[dict[str, Any]],
+    single_frame: bool,
+    out_root: Path,
+) -> list[dict[str, Any]]:
+    """Merge the ``identified_vehicles`` entries that are one vehicle (:mod:`mlcore.listing`).
+
+    The merged entry is built from the rows of all its tracks exactly like any
+    other entry, with the best plate reading among them.  The rows of a merged
+    track get the survivor's ``track_index``, so whatever links detections to
+    vehicles agrees; nothing else in them changes.  A plate image no entry uses
+    any more is deleted.  ``smoke_persistence`` keeps the tracker's own ids.
+    """
+    plates = {entry["track_index"]: entry["plate"] for entry in identified}
+    listed_as = duplicate_tracks(records, plates, single_frame=single_frame)
+    if not listed_as:
+        return identified
+
+    members: dict[int, list[int]] = {}
+    for track in plates:
+        members.setdefault(listed_as.get(track, track), []).append(track)
+    for record in records:
+        record["track_index"] = listed_as.get(record["track_index"], record["track_index"])
+
+    rows = _rows_by_track(records)
+    merged: list[dict[str, Any]] = []
+    for entry in identified:
+        track = entry["track_index"]
+        if track in listed_as:
+            continue
+        if len(members[track]) > 1:
+            plate = best_plate([plates[member] for member in members[track]])
+            entry = _identified_vehicle(track, rows[track], records, plate)
+            for member in members[track]:
+                if plates[member] is not plate:
+                    _unlink_artifact(out_root, plates[member].get("image_path"))
+        merged.append(entry)
+    logger.info("%d duplicate track(s) merged: %d vehicle(s) listed.", len(listed_as), len(merged))
+    return merged
 
 
 class _ArtifactBudget:
