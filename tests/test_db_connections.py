@@ -11,6 +11,7 @@ import gc
 import http.client
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -40,13 +41,16 @@ def dev_server(monkeypatch):
 
     original = basehttp.WSGIServer.serve_forever
     monkeypatch.setattr(basehttp.WSGIServer, 'serve_forever', serve_forever)
+    # http.server looks up the host's name while binding; on a machine with slow
+    # reverse DNS (macOS CI runners) that alone takes longer than this test.
+    monkeypatch.setattr(socket, 'getfqdn', lambda name='': name)
     thread = threading.Thread(
         target=basehttp.run, args=('127.0.0.1', 0, get_wsgi_application()),
         kwargs={'threading': True, 'server_cls': Command.server_cls},
         daemon=True,
     )
     thread.start()
-    assert ready.wait(10), 'the development server did not start'
+    assert ready.wait(30), 'the development server did not start'
     server = started['server']
     yield SimpleNamespace(port=server.server_port)
     server.shutdown()
