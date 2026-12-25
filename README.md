@@ -568,7 +568,7 @@ DB-Net path off.
 | `ASG_THROTTLE_REGISTER` | `20/hour` | per client address, `POST /api/register` |
 | `ASG_THROTTLE_PASSWORD_RESET` | `5/hour` | per client address, `POST /api/password-reset` |
 | `DATABASE_URL` | unset → `postgresql://asg:asg-local-dev@127.0.0.1:5432/autosmokeguard` with `DEBUG=True`; **required** with `DEBUG=False` | must be `postgres://`/`postgresql://` (anything else, `sqlite://` included, refuses to boot). Query parameters (`?sslmode=require`) go to psycopg; `connect_timeout` defaults to 10 s. With `DEBUG=False` the `.env.example` placeholder and the development password both refuse to boot. The launcher writes the URL it provisions into `backend/.env` |
-| `DB_CONN_MAX_AGE` | `60` | PostgreSQL connection reuse, seconds (health-checked before reuse) |
+| `DB_CONN_MAX_AGE` | `0` (`60` under gunicorn, set by `docker/entrypoint.sh`) | seconds a PostgreSQL connection stays open for reuse (health-checked first). Keep `0` with `runserver`/the launcher: it starts a new thread per connection, so kept connections pile up until PostgreSQL refuses new ones |
 | `ASG_TEST_DB_NAME` | `test_<database name>` | name of the database the test runner creates on the same server |
 | `ASG_DEV_PG_PORT`, `ASG_DEV_DOCKER_PORT`, `ASG_DEV_DB_NAME`, … | see `tools/dev_db.py` | launcher-only overrides for where it looks for / provisions the development database |
 | `ASG_WORKER_THREADS` | `2` | analysis worker pool size |
