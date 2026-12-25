@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import io
 import os
+import ssl
 import stat
 import subprocess
 import sys
@@ -347,3 +348,79 @@ def test_a_created_download_directory_is_0755_whatever_the_umask(tmp_path):
     os.chmod(existing, 0o700)
     fetch_dbnet.fetch(existing / 'Coarse2fine.pth', opener=Opener(Response(PAYLOAD)), **PINS)
     assert stat.S_IMODE(existing.stat().st_mode) == 0o700, 'an existing directory keeps its mode'
+
+
+# --------------------------------------------------------------------------- #
+# trusted certificates (python.org's Python for macOS ships without any)
+# --------------------------------------------------------------------------- #
+def an_empty_store(monkeypatch):
+    """What ``ssl.create_default_context()`` returns when Python has no certificate store."""
+    monkeypatch.setattr(ssl, 'create_default_context', lambda *_a, **_k: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+
+
+def real_bundle():
+    certifi = pytest.importorskip('certifi')
+    return Path(certifi.where())
+
+
+def assert_verifies(context):
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname is True
+
+
+def test_an_empty_certificate_store_is_filled_from_a_trusted_bundle(monkeypatch):
+    bundle = real_bundle()
+    an_empty_store(monkeypatch)
+    monkeypatch.setattr(fetch_dbnet, 'ca_bundles', lambda: [Path('/does/not/exist.pem'), bundle])
+    context = fetch_dbnet.trusted_context()
+    assert context.cert_store_stats()['x509_ca'] > 50
+    assert_verifies(context)
+
+
+def test_a_working_certificate_store_is_used_as_it_is(monkeypatch, tmp_path):
+    own = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    own.load_verify_locations(cafile=str(real_bundle()))
+    monkeypatch.setattr(ssl, 'create_default_context', lambda *_a, **_k: own)
+    monkeypatch.setattr(fetch_dbnet, 'ca_bundles', lambda: pytest.fail('the own store is enough'))
+    assert fetch_dbnet.trusted_context() is own
+
+
+def test_without_any_bundle_checking_stays_on(monkeypatch, tmp_path):
+    an_empty_store(monkeypatch)
+    broken = tmp_path / 'broken.pem'
+    broken.write_text('not a certificate')
+    monkeypatch.setattr(fetch_dbnet, 'ca_bundles', lambda: [broken])
+    context = fetch_dbnet.trusted_context()
+    assert context.cert_store_stats()['x509_ca'] == 0
+    assert_verifies(context)
+
+
+@pytest.mark.parametrize('layout', ['lib/python3.14/site-packages', 'Lib/site-packages'])
+def test_the_backend_virtualenv_bundle_is_found_without_certifi(monkeypatch, tmp_path, layout):
+    """The launcher's own Python has no certifi; the virtualenv it just built does."""
+    bundle = tmp_path / '.venv' / layout / 'certifi' / 'cacert.pem'
+    bundle.parent.mkdir(parents=True)
+    bundle.write_text('x')
+    monkeypatch.setattr(fetch_dbnet, 'BACKEND_DIR', tmp_path)
+    monkeypatch.setitem(sys.modules, 'certifi', None)       # import certifi -> ImportError
+    assert fetch_dbnet.ca_bundles()[0].samefile(bundle)
+
+
+def test_the_download_uses_the_trusted_context(monkeypatch, tmp_path):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    monkeypatch.setattr(fetch_dbnet, 'trusted_context', lambda: context)
+    seen = []
+
+    def urlopen(request, timeout=None, context=None):
+        seen.append(context)
+        return Response(CONFIRM_PAGE, 'text/html') if len(seen) == 1 else Response(PAYLOAD)
+
+    monkeypatch.setattr(fetch_dbnet.urllib.request, 'urlopen', urlopen)
+    fetch_dbnet.fetch(tmp_path / 'Coarse2fine.pth', **PINS)
+    assert seen == [context, context], 'both the first request and the confirmed one'
+
+
+def test_a_certificate_failure_is_recognisable(tmp_path):
+    error = urllib.error.URLError(ssl.SSLCertVerificationError(1, 'CERTIFICATE_VERIFY_FAILED'))
+    with pytest.raises(fetch_dbnet.CertificateError, match='CERTIFICATE_VERIFY_FAILED'):
+        fetch_dbnet.fetch(tmp_path / 'Coarse2fine.pth', opener=Opener(error), **PINS)
+    assert issubclass(fetch_dbnet.CertificateError, fetch_dbnet.FetchError)

@@ -193,3 +193,58 @@ def test_an_interpolated_env_value_is_not_guessed(dbnet_launcher, monkeypatch, t
     assert 'ASG_ML_ASSETS' not in kwargs['env'] or kwargs['env']['ASG_ML_ASSETS'] != '${HOME}/asg-assets'
     warned = [w for w in launcher.warnings if 'interpolation' in w]
     assert len(warned) == 1, 'warned once, not per lookup'
+
+
+# --------------------------------------------------------------------------- #
+# the end-of-start-up message
+# --------------------------------------------------------------------------- #
+def ready_banner(launcher, capsys):
+    capsys.readouterr()
+    launcher.print_ready_banner()
+    return capsys.readouterr().out
+
+
+def test_the_ready_banner_says_the_weaker_detector_is_in_use_and_how_to_fix_it(dbnet_launcher, capsys):
+    launcher = dbnet_launcher(present=False, output=FALLBACK,
+                              fetch_error=fetch_dbnet.FetchError('download failed: offline'))
+    run_phase(launcher)
+    out = ready_banner(launcher, capsys)
+    assert 'The WEAKER smoke detector is in use for videos' in out
+    assert 'Why: download failed: offline' in out
+    assert 'start the app again' in out
+    assert 'https://drive.google.com/file/d/%s' % fetch_dbnet.DBNET_DRIVE_ID in out
+    assert dev_runner.rel(dev_runner.DBNET_WEIGHTS) in out
+    assert 'certificate' not in out
+
+
+def test_a_certificate_failure_explains_the_certificate_fix(dbnet_launcher, capsys):
+    launcher = dbnet_launcher(present=False, output=FALLBACK,
+                              fetch_error=fetch_dbnet.CertificateError('CERTIFICATE_VERIFY_FAILED'))
+    run_phase(launcher)
+    out = ready_banner(launcher, capsys)
+    assert 'Install Certificates.command' in out and 'SSL_CERT_FILE' in out
+
+
+def test_a_fallback_without_a_download_problem_gives_the_backend_reason(dbnet_launcher, capsys):
+    launcher = dbnet_launcher(output='smoke detector: SmokeUNet exhaust ROI (fallback: DB-Net check failed '
+                                     '(RuntimeError))\n')
+    run_phase(launcher)
+    out = ready_banner(launcher, capsys)
+    assert 'The WEAKER smoke detector is in use for videos' in out
+    assert 'Why: DB-Net check failed (RuntimeError)' in out
+    assert 'drive.google.com' not in out, 'the weights are there; downloading them again would not help'
+
+
+@pytest.mark.parametrize('kwargs', [{}, {'present': False}], ids=['already-present', 'downloaded'])
+def test_no_such_message_when_dbnet_is_ready(dbnet_launcher, capsys, kwargs):
+    launcher = dbnet_launcher(**kwargs)
+    run_phase(launcher)
+    assert 'WEAKER' not in ready_banner(launcher, capsys)
+
+
+def test_an_unknown_detector_is_not_called_weaker(dbnet_launcher, capsys):
+    launcher = dbnet_launcher(output='Traceback')
+    run_phase(launcher)
+    out = ready_banner(launcher, capsys)
+    assert 'WEAKER' not in out
+    assert 'smoke detector: unknown (the status check failed)' in out

@@ -18,6 +18,10 @@ hidden fields (``id``, ``export``, ``confirm``, ``uuid``) must be sent back to g
 the file itself.  :func:`fetch` handles that step; the form may only send it to
 an https Google host.
 
+The server's certificate is always checked.  python.org's Python for macOS has no
+trusted certificates until its "Install Certificates" step is run, so an empty
+store is filled from a bundle already on the machine (:func:`trusted_context`).
+
 Usage::
 
     python tools/fetch_dbnet.py                     # -> <ml assets>/dbnet/Coarse2fine.pth
@@ -31,10 +35,13 @@ verified, 1 otherwise (message on stderr).
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import html
+import importlib
 import os
 import re
+import ssl
 import stat
 import sys
 import tempfile
@@ -62,6 +69,14 @@ INSTALLED_MODE = 0o644
 DIR_MODE = 0o755
 #: Cap on how much of an HTML interstitial page is read.
 _MAX_PAGE_BYTES = 2_000_000
+#: Where operating systems keep their own CA bundle (macOS and the BSDs,
+#: Debian/Ubuntu/Alpine, Fedora/RHEL, openSUSE).
+SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+)
 
 
 def ml_assets_dir() -> Path:
@@ -74,6 +89,51 @@ DEFAULT_DEST = ml_assets_dir() / "dbnet" / "Coarse2fine.pth"
 
 class FetchError(RuntimeError):
     """The checkpoint could not be downloaded or did not verify."""
+
+
+class CertificateError(FetchError):
+    """The server's certificate could not be checked against a trusted one."""
+
+
+def ca_bundles() -> list[Path]:
+    """CA bundles that may exist on this machine, best first.
+
+    certifi of the running Python, then of the backend virtualenv (the launcher
+    runs on the system Python but has built the virtualenv by now), then the
+    operating system's own bundle.
+    """
+    bundles = []
+    try:
+        bundles.append(Path(importlib.import_module("certifi").where()))
+    except Exception:  # noqa: BLE001 - not installed, or broken: the next one may work
+        pass
+    for site in ("lib/python*/site-packages", "Lib/site-packages"):
+        bundles.extend(sorted((BACKEND_DIR / ".venv").glob(site + "/certifi/cacert.pem")))
+    bundles.extend(Path(name) for name in SYSTEM_CA_BUNDLES)
+    return bundles
+
+
+def trusted_context() -> ssl.SSLContext:
+    """A certificate-checking TLS context that has certificates to check against.
+
+    Python's own store (which honours ``SSL_CERT_FILE``) is used as it is when it
+    holds any; otherwise the first usable bundle of :func:`ca_bundles` is added.
+    Checking is never switched off: with no bundle at all the download fails.
+    """
+    context = ssl.create_default_context()
+    if context.cert_store_stats()["x509_ca"]:
+        return context
+    for bundle in ca_bundles():
+        try:
+            context.load_verify_locations(cafile=str(bundle))
+        except (OSError, ssl.SSLError):  # missing or not a bundle
+            continue
+        break
+    return context
+
+
+def _is_certificate_failure(exc: BaseException) -> bool:
+    return isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError)
 
 
 def sha256_of(path: Path) -> str:
@@ -175,7 +235,7 @@ def _is_html(response) -> bool:
 
 def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: str = DBNET_SHA256,
           size: int = DBNET_SIZE_BYTES, timeout: float = 120.0, deadline_s: float = DEADLINE_SECONDS,
-          opener=urllib.request.urlopen, progress=None, clock=time.monotonic) -> int:
+          opener=None, progress=None, clock=time.monotonic) -> int:
     """Download, verify and atomically install the checkpoint at *dest*; return its size.
 
     Raises :class:`FetchError` with a readable message on any failure (network,
@@ -183,8 +243,12 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
     *deadline_s*); a partial or unverified file is never left behind.  The
     download goes to a temporary file of its own next to *dest*, so two fetches
     at once cannot mix their bytes, and the file is hashed again on disk before
-    it is moved into place.
+    it is moved into place.  *opener* defaults to ``urlopen`` with
+    :func:`trusted_context`; a certificate that cannot be checked raises
+    :class:`CertificateError`.
     """
+    if opener is None:
+        opener = functools.partial(urllib.request.urlopen, context=trusted_context())
     dest = Path(dest)
     deadline = clock() + float(deadline_s)
     url = DOWNLOAD_URL + "?" + urllib.parse.urlencode({"id": file_id, "export": "download"})
@@ -239,7 +303,8 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
     except FetchError:
         raise
     except Exception as exc:  # noqa: BLE001 - network, HTTP protocol (http.client.HTTPException), disk
-        raise FetchError(f"download failed: {type(exc).__name__}: {exc}") from exc
+        kind = CertificateError if _is_certificate_failure(exc) else FetchError
+        raise kind(f"download failed: {type(exc).__name__}: {exc}") from exc
     finally:
         if part is not None and not installed:
             try:
