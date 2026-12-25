@@ -1198,6 +1198,7 @@ class Launcher:
         self.processes = []
         self.warnings = []
         self.failures = []
+        self.smoke_detector_notice = []  # lines for the ready banner (phase_dbnet)
         self.stop_requested = threading.Event()
         self.shutdown_done = threading.Event()
         self.started_at = time.monotonic()
@@ -1686,6 +1687,7 @@ class Launcher:
             step.skip('--skip-ml')
             return
         weights = self.dbnet_weights()
+        problem = None
         try:
             if fetch_dbnet.verified(weights):
                 info('DB-Net: %s already present (sha256 verified)' % weights.name)
@@ -1697,14 +1699,42 @@ class Launcher:
                 info('DB-Net: saved %s (%s, sha256 verified)' % (
                     rel(weights), human_bytes(weights.stat().st_size)))
         except Exception as exc:  # noqa: BLE001 - this phase never fails the launch
+            problem = exc
             self.warn('DB-Net weights: %s' % (exc if isinstance(exc, (fetch_dbnet.FetchError, OSError))
                                               else '%s: %s' % (type(exc).__name__, exc)))
             note('  Re-run the launcher to retry, or download the file from the link '
                  'above and save it as %s (it is checked against a pinned sha256).'
                  % rel(weights))
         line = self._report_smoke_detector()
+        self.smoke_detector_notice = self._weaker_detector_notice(line, problem, weights)
         step.done('DB-Net confirmed (video)' if line == SMOKE_STATUS_READY
                   else 'shipped smoke path (fallback)')
+
+    @staticmethod
+    def _weaker_detector_notice(line, problem, weights):
+        """What the ready banner says when videos do not get DB-Net, else ``[]``.
+
+        *line* is the backend's status line, *problem* the download error if any.
+        """
+        fallback = re.search(r'\(fallback: (.*)\)$', line)
+        if fallback is None:            # DB-Net, or unknown (already a warning)
+            return []
+        notice = ['The WEAKER smoke detector is in use for videos (DB-Net is not available).',
+                  'Results will be less reliable until this is fixed.',
+                  'Why: %s' % (problem or fallback.group(1))]
+        if problem is None:
+            notice.append('Fix: solve the reason above, then stop and start the app again.')
+            return notice
+        notice.append('Fix: check the internet connection, then stop and start the app again; '
+                      'it retries the download.')
+        if isinstance(problem, fetch_dbnet.CertificateError):
+            notice.append('     This Python could not check the site\'s certificate. On macOS, first run '
+                          '"Install Certificates.command" in Applications > Python 3.x; on a network with '
+                          'its own certificate, set SSL_CERT_FILE to that certificate file.')
+        notice.append('     Or download it in a browser from https://drive.google.com/file/d/%s'
+                      % fetch_dbnet.DBNET_DRIVE_ID)
+        notice.append('     save it as %s and start the app again.' % rel(weights))
+        return notice
 
     def ml_assets_env(self):
         """``{'ASG_ML_ASSETS': ...}`` when it is set only in backend/.env, else ``{}``.
@@ -2547,6 +2577,11 @@ class Launcher:
             emit('  ' + style('Warnings raised during startup:', 'yellow'))
             for item in self.warnings:
                 emit(style('    - ' + item, 'yellow'))
+        if self.smoke_detector_notice:
+            emit('')
+            emit('  ' + style(self.smoke_detector_notice[0], 'bold', 'red'))
+            for item in self.smoke_detector_notice[1:]:
+                emit('    ' + style(item, 'yellow'))
         emit(line)
         if self.wants_backend and self.wants_frontend:
             stop = 'Press Ctrl-C to stop both servers.'

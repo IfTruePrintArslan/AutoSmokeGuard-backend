@@ -555,7 +555,11 @@ build never copies a local copy in, see `.dockerignore`) or by
 `backend/.env`, but not `${VAR}` interpolation there — write the path out), and kept only if its size and sha256 match the
 pins (`mlcore/config.py`, provenance in `ml_assets/dbnet/SOURCE.md`). It is
 read once and loaded from the verified bytes with `weights_only=True` and
-`strict=True`. When it is missing, fails
+`strict=True`. The download always checks the server's certificate; when Python
+has no trusted certificates of its own (python.org's Python for macOS), it uses
+certifi's from the virtualenv or the operating system's. If the download fails,
+the launcher's closing summary says that the weaker detector is in use and how
+to fix it. When the checkpoint is missing, fails
 its pin or cannot be loaded, or the SmokeUNet checkpoint is unavailable (the
 classical fallback segmenter is not a validated confirmer), **every media uses
 the exhaust-ROI path** and the
