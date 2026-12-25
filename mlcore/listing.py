@@ -27,8 +27,9 @@ Two smoking tracks are the same vehicle when their boxes overlap by at least
   pairs over 90% in the demo photos and videos were one vehicle, checked by eye.
 
 Chains merge (A = B and B = C lists A, B and C once, even if A and C never
-share a frame), unless two of the tracks were seen apart in any frame.  Tracks
-whose plates were read with different texts are never merged.
+share a frame), unless two of the tracks were seen apart in any frame.  Two
+different plates with status ``read`` are never merged; an ``uncertain`` reading
+does not block a merge, and :func:`best_plate` picks the one that is listed.
 """
 
 from __future__ import annotations

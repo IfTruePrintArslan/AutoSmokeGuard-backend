@@ -24,7 +24,7 @@ from .test_analysis import (  # noqa: F401  (fixtures + helpers)
     FakePipeline, analyze, fake_mlcore, inline_worker, media, media_factory,
 )
 from .test_plate_pipeline import (  # noqa: F401  (fixture + helpers)
-    plate_files, plate_result, plates, run,
+    SECRET_PLATE, plate_files, plate_result, plates, run,
 )
 from .test_reports import _report_text
 from .test_smoke_persistence import detection
@@ -224,6 +224,97 @@ def test_photo_with_a_double_box_lists_one_vehicle(monkeypatch, tmp_path, plates
     result = run(monkeypatch, tmp_path, picture, kind='image')
     assert [e['track_index'] for e in result['identified_vehicles']] == [0, 2]
     assert result['total_smoke'] == 3, 'the smoke regions themselves are untouched'
+
+
+# ---------------------------------------------------------------------------
+# An error in the merge never fails the analysis
+# ---------------------------------------------------------------------------
+
+class RefusesRelabel(dict):
+    """A row that cannot be given another track."""
+
+    def __setitem__(self, key, value):
+        if key == 'track_index' and value != self['track_index']:
+            raise RuntimeError(f'broken row, plate {SECRET_PLATE}')
+        super().__setitem__(key, value)
+
+
+def break_rule(patch):
+    def broken(*args, **kwargs):
+        raise RuntimeError(f'broken rule, plate {SECRET_PLATE}')
+    patch.setattr(P, 'duplicate_tracks', broken)
+
+
+def break_entry(patch):
+    real = P._list_duplicates_once
+
+    def wrapped(*args, **kwargs):
+        def broken(*a, **kw):
+            raise RuntimeError(f'broken entry, plate {SECRET_PLATE}')
+        with patch.context() as inner:
+            inner.setattr(P, '_identified_vehicle', broken)
+            return real(*args, **kwargs)
+    patch.setattr(P, '_list_duplicates_once', wrapped)
+
+
+def break_last_relabel(patch):
+    real = P._list_duplicates_once
+
+    def wrapped(records, *args, **kwargs):
+        last = max(i for i, row in enumerate(records) if row['track_index'] == 2)
+        records[last] = RefusesRelabel(records[last])
+        return real(records, *args, **kwargs)
+    patch.setattr(P, '_list_duplicates_once', wrapped)
+
+
+@pytest.mark.parametrize('break_it', [break_rule, break_entry, break_last_relabel],
+                         ids=['early', 'building-the-entry', 'late-relabelling'])
+def test_error_in_the_merge_keeps_the_unmerged_result(monkeypatch, tmp_path, plates, caplog, break_it):
+    readings = [plate_result('unreadable'), plate_result('not_found'), plate_result('read')]
+    with monkeypatch.context() as patch:
+        patch.setattr(P, 'duplicate_tracks', lambda *a, **kw: {})
+        plates.results = list(readings)
+        unmerged = run(patch, tmp_path, pickup(), out='unmerged')
+    plates.results = list(readings)
+    caplog.clear()
+    with monkeypatch.context() as patch:
+        break_it(patch)
+        result = run(patch, tmp_path, pickup(), out='failed')
+
+    assert result['vehicles'] == unmerged['vehicles'], 'no row is half-relabelled'
+    assert result['identified_vehicles'] == unmerged['identified_vehicles']
+    assert len(result['identified_vehicles']) == 3
+    assert without_listing(result) == without_listing(unmerged)
+    for entry in result['identified_vehicles']:
+        for path in (entry['crop_path'], entry['plate']['image_path']):
+            assert path is None or (tmp_path / 'failed' / path).is_file()
+    assert len(plate_files(tmp_path, 'failed')) == 2
+
+    logged = [r for r in caplog.records if 'duplicate vehicles' in r.getMessage()]
+    assert len(logged) == 1
+    text = logged[0].getMessage()
+    assert 'RuntimeError' in text and 'Traceback' in text and '_merge_duplicates' in text
+    assert SECRET_PLATE not in caplog.text
+
+
+def test_failed_image_cleanup_keeps_the_merged_result(monkeypatch, tmp_path, plates):
+    """Cleanup comes last: the merge is complete, only a stray file stays."""
+    plates.results = [plate_result('unreadable'), plate_result('not_found'), plate_result('read')]
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('cannot delete')
+    monkeypatch.setattr(P, '_unlink_artifact', broken)
+    result = run(monkeypatch, tmp_path, pickup())
+    assert [e['track_index'] for e in result['identified_vehicles']] == [0, 1]
+    assert {row['track_index'] for row in result['vehicles']} == {0, 1}
+    assert (tmp_path / 'out' / result['identified_vehicles'][0]['plate']['image_path']).is_file()
+
+
+def test_uncertain_plates_do_not_block_a_merge(monkeypatch, tmp_path, plates):
+    plates.results = [plate_result('uncertain', confidence=0.5), plate_result('not_found'),
+                      plate_result('uncertain', text='LEB5678', confidence=0.8)]
+    result = run(monkeypatch, tmp_path, pickup())
+    assert [e['plate']['text'] for e in result['identified_vehicles']] == ['LEB5678', '']
 
 
 # ---------------------------------------------------------------------------

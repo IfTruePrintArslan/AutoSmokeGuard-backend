@@ -1454,33 +1454,72 @@ def _list_duplicates_once(
     track get the survivor's ``track_index``, so whatever links detections to
     vehicles agrees; nothing else in them changes.  A plate image no entry uses
     any more is deleted.  ``smoke_persistence`` keeps the tracker's own ids.
+
+    Never raises an ``Exception``: the smoke result is already computed, so an
+    error here is logged and *identified* is returned unmerged, with every row
+    as it was.
+    """
+    try:
+        merged, unused_images = _merge_duplicates(records, identified, single_frame)
+    except Exception as exc:  # noqa: BLE001 - the listing must never fail the analysis
+        # The stack without the exception's message, which could carry plate text.
+        logger.error("Could not merge duplicate vehicles (%s); they are listed unmerged.\nTraceback:\n%s",
+                     type(exc).__name__, "".join(traceback.format_tb(exc.__traceback__)))
+        return identified
+
+    # Only once the merge is complete: a deleted image cannot be restored.
+    for image_path in unused_images:
+        try:
+            _unlink_artifact(out_root, image_path)
+        except Exception as exc:  # noqa: BLE001 - a stray file is harmless
+            logger.warning("Could not remove an unused plate image: %s", type(exc).__name__)
+    return merged
+
+
+def _merge_duplicates(
+    records: Sequence[dict[str, Any]],
+    identified: Sequence[dict[str, Any]],
+    single_frame: bool,
+) -> tuple[list[dict[str, Any]], list[str | None]]:
+    """``(merged entries, plate images no longer used)``; relabels *records* last.
+
+    Everything is computed before the first row changes, and an error while
+    relabelling restores the rows, so a failure leaves *records* untouched.
     """
     plates = {entry["track_index"]: entry["plate"] for entry in identified}
     listed_as = duplicate_tracks(records, plates, single_frame=single_frame)
     if not listed_as:
-        return identified
+        return list(identified), []
 
     members: dict[int, list[int]] = {}
     for track in plates:
         members.setdefault(listed_as.get(track, track), []).append(track)
-    for record in records:
-        record["track_index"] = listed_as.get(record["track_index"], record["track_index"])
 
     rows = _rows_by_track(records)
     merged: list[dict[str, Any]] = []
+    unused_images: list[str | None] = []
     for entry in identified:
         track = entry["track_index"]
         if track in listed_as:
             continue
         if len(members[track]) > 1:
             plate = best_plate([plates[member] for member in members[track]])
-            entry = _identified_vehicle(track, rows[track], records, plate)
-            for member in members[track]:
-                if plates[member] is not plate:
-                    _unlink_artifact(out_root, plates[member].get("image_path"))
+            together = sorted(row for member in members[track] for row in rows[member])
+            entry = _identified_vehicle(track, together, records, plate)
+            unused_images += [plates[member].get("image_path") for member in members[track]
+                              if plates[member] is not plate]
         merged.append(entry)
+
+    relabel = [(record, record["track_index"]) for record in records if record["track_index"] in listed_as]
+    try:
+        for record, track in relabel:
+            record["track_index"] = listed_as[track]
+    except Exception:
+        for record, track in relabel:
+            record["track_index"] = track
+        raise
     logger.info("%d duplicate track(s) merged: %d vehicle(s) listed.", len(listed_as), len(merged))
-    return merged
+    return merged, unused_images
 
 
 class _ArtifactBudget:
