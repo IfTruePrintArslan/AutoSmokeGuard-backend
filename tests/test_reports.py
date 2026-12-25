@@ -11,10 +11,14 @@ rest cover force-regeneration semantics, ownership, edge cases and the UC-07
 30-second NFR.
 """
 import base64
+import os
 import re
+import subprocess
+import sys
 import time
 import uuid
 import zlib
+import zoneinfo
 from datetime import datetime, timezone as dt_timezone
 from io import BytesIO
 from pathlib import Path
@@ -40,6 +44,7 @@ from analysis.models import (
 )
 from common.storage import analysis_artifact_dir, from_media_relative
 from reports import pdf as report_pdf
+from reports import report_timezone
 from reports import services as reports_services
 from reports.models import GeneratedReport
 from reports.services import ReportNotReady, generate_report_for_analysis
@@ -691,7 +696,7 @@ class TestDetectionRowCap:
                 'full data in the AutoSmokeGuard web app / API.')
         assert note in text
         # Stated before the table, not after its last row several pages on.
-        assert text.index(note) < text.index('Vehicle')
+        assert text.index(note) < text.index('Timestamp')
         # Exactly one note -- not one per page the table spills onto.
         assert text.count('Showing the first') == 1
         assert report.page_count > 1
@@ -853,34 +858,134 @@ _INSTANT = datetime(2026, 11, 28, 2, 14, 11, tzinfo=dt_timezone.utc)
 
 
 class TestTimestampsAreZoneLabelled:
+    """Same shape as the web page ("Nov 28, 2026, 07:14"), plus the zone."""
 
-    def test_utc_is_labelled(self):
-        assert report_pdf._fmt_dt(_INSTANT) == '2026-11-28 02:14:11 UTC'
+    def test_utc_is_labelled(self, settings):
+        settings.ASG_REPORT_TIME_ZONE = 'UTC'
+        assert report_pdf._fmt_dt(_INSTANT) == 'Nov 28, 2026, 02:14 UTC'
 
-    def test_a_configured_zone_is_converted_and_labelled(self):
-        with timezone.override('Asia/Karachi'):
-            assert report_pdf._fmt_dt(_INSTANT) == '2026-11-28 07:14:11 PKT'
+    def test_a_configured_zone_is_converted_and_labelled(self, settings):
+        settings.ASG_REPORT_TIME_ZONE = 'Asia/Karachi'
+        assert report_pdf._fmt_dt(_INSTANT) == 'Nov 28, 2026, 07:14 PKT'
 
-    def test_a_zone_without_an_abbreviation_is_labelled_by_offset(self):
-        with timezone.override('Asia/Kathmandu'):
-            assert report_pdf._fmt_dt(_INSTANT) == '2026-11-28 07:59:11 UTC+05:45'
+    def test_the_day_is_not_zero_padded_and_minutes_are_not_rounded_up(self, settings):
+        settings.ASG_REPORT_TIME_ZONE = 'UTC'
+        value = datetime(2026, 11, 5, 9, 7, 59, tzinfo=dt_timezone.utc)
+        assert report_pdf._fmt_dt(value) == 'Nov 5, 2026, 09:07 UTC'
+
+    def test_a_zone_without_an_abbreviation_is_labelled_by_offset(self, settings):
+        settings.ASG_REPORT_TIME_ZONE = 'Asia/Kathmandu'
+        assert report_pdf._fmt_dt(_INSTANT) == 'Nov 28, 2026, 07:59 UTC+05:45'
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows has no zone file')
+    def test_the_default_is_the_zone_of_this_machine(self, settings, monkeypatch):
+        """
+        Django sets this process's TZ to UTC, so the machine's zone has to come
+        from its zone file and not from the C library.
+        """
+        karachi = next(Path(root, 'Asia/Karachi') for root in zoneinfo.TZPATH
+                       if Path(root, 'Asia/Karachi').is_file())
+        settings.ASG_REPORT_TIME_ZONE = ''
+        monkeypatch.setattr(report_timezone, 'LOCALTIME_FILE', karachi)
+        assert report_pdf._fmt_dt(_INSTANT) == 'Nov 28, 2026, 07:14 PKT'
+
+    @pytest.mark.skipif(os.name == 'nt', reason='Windows has no zone file')
+    def test_a_machine_without_a_zone_file_uses_utc(self, settings, monkeypatch, tmp_path):
+        settings.ASG_REPORT_TIME_ZONE = ''
+        monkeypatch.setattr(report_timezone, 'LOCALTIME_FILE', tmp_path / 'missing')
+        assert report_pdf._fmt_dt(_INSTANT) == 'Nov 28, 2026, 02:14 UTC'
+
+    def test_an_unknown_zone_refuses_to_boot(self):
+        env = dict(os.environ, ASG_REPORT_TIME_ZONE='Mars/Olympus')
+        result = subprocess.run(
+            [sys.executable, '-c', 'import config.settings'], env=env,
+            cwd=Path(__file__).resolve().parent.parent,
+            capture_output=True, text=True, timeout=60)
+        assert result.returncode != 0
+        assert 'ASG_REPORT_TIME_ZONE' in result.stderr
 
     def test_a_missing_value_is_still_an_em_dash(self):
         assert report_pdf._fmt_dt(None) == '—'
 
     @pytest.mark.django_db
-    def test_no_unlabelled_timestamp_reaches_the_pdf(self, auth_client):
+    def test_no_unlabelled_timestamp_reaches_the_pdf(self, auth_client, settings):
+        settings.ASG_REPORT_TIME_ZONE = 'Asia/Karachi'
         analysis = _make_analysis(auth_client.user)
         _populate_vehicles(analysis, 3)
 
         report = generate_report_for_analysis(analysis)
         text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
 
-        stamp = r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}'
-        assert re.search(rf'Generated: {stamp} UTC', text)
+        # Table cells wrap, so any whitespace may be a line break.
+        stamp = r'[A-Z][a-z]{2}\s+\d{1,2},\s+\d{4},\s+\d{2}:\d{2}'
+        assert re.search(rf'Generated: {stamp} PKT', text)
         # Generated, Uploaded, Analysis started, Analysis ended.
-        assert len(re.findall(rf'{stamp} UTC', text)) >= 4
-        assert not re.search(rf'{stamp}(?! UTC)', text)
+        assert len(re.findall(rf'{stamp}\s+PKT', text)) >= 4
+        assert not re.search(rf'{stamp}(?!\s+PKT)', text)
+
+
+# ===========================================================================
+# The PDF and the results page describe one analysis: same words, same numbers.
+# ===========================================================================
+
+class TestReportMatchesTheResultsPage:
+
+    @pytest.mark.parametrize('value, shown', [
+        # The page uses JavaScript's toFixed(1): exact halves go up, where
+        # Python's own formatting picks the even digit (0.25 -> 0.2).
+        (0.25, '0.3s'), (1.25, '1.3s'), (0.75, '0.8s'), (2.5, '2.5s'),
+        # 1.45 is stored slightly below 1.45, so both round it down.
+        (1.45, '1.4s'), (0.0, '0.0s'), (12, '12.0s'),
+        (None, '—'), ('x', '—'), (float('nan'), '—'),
+    ])
+    def test_timestamps_round_like_the_page(self, value, shown):
+        assert report_pdf._fmt_seconds(value) == shown
+
+    @pytest.mark.parametrize('value, shown', [
+        (0.913, '0.91'), (0.125, '0.13'), (0.0, '0.00'), (None, '—'),
+    ])
+    def test_confidence_is_shown_as_on_the_page(self, value, shown):
+        assert report_pdf._fmt_fixed(value, 2) == shown
+
+    @pytest.mark.parametrize('value, shown', [
+        (12.4, '0:12'), (12.5, '0:13'), (75, '1:15'), (600, '10:00'), (None, '—'),
+    ])
+    def test_video_length_is_shown_as_on_the_page(self, value, shown):
+        assert report_pdf._fmt_length(value) == shown
+
+    @pytest.mark.django_db
+    def test_the_summary_uses_the_words_of_the_page(self, auth_client):
+        analysis = _make_analysis(auth_client.user)
+        _populate_vehicles(analysis, 3)
+        AnalysisResult.objects.filter(pk=analysis.pk).update(avg_confidence=0.913)
+        analysis.refresh_from_db()
+
+        report = generate_report_for_analysis(analysis)
+        text = ' '.join(extract_pdf_text(
+            from_media_relative(report.report_path).read_bytes()).split())
+
+        assert 'Total vehicles' not in text
+        assert re.search(r'Vehicle detections\s*3\D', text)
+        assert 'not unique vehicles' in text
+        assert re.search(r'Avg\. confidence\s*0\.91', text)
+        for label in ('Smoke regions', 'Video length', 'Processing time'):
+            assert label in text
+
+    @pytest.mark.django_db
+    def test_a_photo_has_no_detection_times(self, auth_client):
+        """The page leaves the column out for photos; "0.0s" means nothing."""
+        media = _make_media(auth_client.user, filename='photo.jpg', kind='image')
+        analysis = _make_analysis(auth_client.user, media=media)
+        _add_vehicle(analysis, frame_number=0, timestamp=0.0)
+        _write_frame(analysis, 0)
+
+        report = generate_report_for_analysis(analysis)
+        text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
+
+        assert 'Frame 0 ·' in text
+        assert not re.search(r'Frame 0 · 0\.0s', text)
+        assert 'Timestamp' not in text
+        assert 'sampled frames' not in text
 
 
 # ===========================================================================

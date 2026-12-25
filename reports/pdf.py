@@ -55,6 +55,7 @@ import logging
 import os
 import re
 import tempfile
+from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
 from pathlib import Path
 from xml.sax.saxutils import escape as _xml_escape
@@ -94,6 +95,9 @@ from analysis.models import (
     public_severity,
 )
 from common.storage import analysis_artifact_dir, from_media_relative
+from uploads.models import MEDIA_TYPE_IMAGE
+
+from .report_timezone import to_report_time
 
 logger = logging.getLogger('asg.reports')
 
@@ -515,10 +519,10 @@ def _truncate(text, limit=52, field_name='filename', fontname=UNICODE_FONT_BOLD,
 
 def _fmt_dt(value):
     """
-    ``2026-09-21 14:03:11 UTC`` -- in the configured ``TIME_ZONE``, always
-    labelled with that zone, since the web UI shows the same instants in the
-    viewer's local time and an unlabelled clock time cannot be reconciled
-    with it -- or an em dash.
+    ``Nov 28, 2026, 14:05 PKT`` -- the web page's own shape, in the zone
+    :mod:`reports.report_timezone` picks -- or an em dash. The zone is always
+    named: a PDF gets passed on to people in other places, who could not tell
+    otherwise.
     """
     if not value:
         return '—'
@@ -526,8 +530,8 @@ def _fmt_dt(value):
         # Only reachable with USE_TZ off, where Django defines a naive value
         # as being in the default time zone.
         value = timezone.make_aware(value, timezone.get_default_timezone())
-    local = timezone.localtime(value)
-    return f"{local.strftime('%Y-%m-%d %H:%M:%S')} {_zone_label(local)}"
+    local = to_report_time(value)
+    return f"{local:%b} {local.day}, {local:%Y, %H:%M} {_zone_label(local)}"
 
 
 def _zone_label(value):
@@ -553,12 +557,36 @@ def _fmt_pct(value):
         return '—'
 
 
-def _fmt_seconds(value):
-    """``12.4`` -> ``12.4s``, or an em dash for a missing value."""
+def _fmt_fixed(value, digits):
+    """
+    *value* with exactly *digits* decimals, or an em dash.
+
+    Rounds exact halves up, as JavaScript's ``toFixed`` does on the web page.
+    Python's own formatting picks the even digit, so a detection at 0.25 s
+    would read 0.2s here and 0.3s there.
+    """
     try:
-        return f'{float(value):.1f}s'
+        number = Decimal(float(value))
     except (TypeError, ValueError):
         return '—'
+    if not number.is_finite():
+        return '—'
+    return str(number.quantize(Decimal(1).scaleb(-digits), ROUND_HALF_UP))
+
+
+def _fmt_seconds(value):
+    """``12.4`` -> ``12.4s``, or an em dash for a missing value."""
+    text = _fmt_fixed(value, 1)
+    return text if text == '—' else f'{text}s'
+
+
+def _fmt_length(value):
+    """A video's length as the web page shows it: ``75.2`` -> ``1:15``."""
+    text = _fmt_fixed(value, 0)
+    if text == '—':
+        return text
+    minutes, seconds = divmod(int(text), 60)
+    return f'{minutes}:{seconds:02d}'
 
 
 def _dominant_severity(severities):
@@ -845,7 +873,7 @@ def _cover_section(analysis, report_id, generated_at):
 def _summary_section(analysis, media):
     styles = _styles()
     resolution = f'{media.width}x{media.height}' if media.width and media.height else '—'
-    duration = _fmt_seconds(media.duration_seconds) if media.duration_seconds else '—'
+    length = _fmt_length(media.duration_seconds) if media.duration_seconds else '—'
     elapsed = analysis.duration_seconds
     col = CONTENT_WIDTH / 4.0
     filename_style = styles['kv_value_unicode']
@@ -863,15 +891,15 @@ def _summary_section(analysis, media):
         ), 'kv_value_unicode'),
         ('Media type', _esc((media.media_type or '').title() or '—'), 'kv_value'),
         ('Resolution', resolution, 'kv_value'),
-        ('Duration', duration, 'kv_value'),
+        ('Video length', length, 'kv_value'),
         ('Uploaded', _esc(_fmt_dt(media.upload_timestamp)), 'kv_value'),
         ('Analysis started', _esc(_fmt_dt(analysis.start_time)), 'kv_value'),
         ('Analysis ended', _esc(_fmt_dt(analysis.end_time)), 'kv_value'),
-        ('Elapsed', _esc(_fmt_seconds(elapsed) if elapsed is not None else '—'), 'kv_value'),
+        ('Processing time', _esc(_fmt_seconds(elapsed) if elapsed is not None else '—'), 'kv_value'),
         ('Frames processed', str(analysis.frames_processed), 'kv_value'),
-        ('Total vehicles', str(analysis.total_vehicles), 'kv_value'),
-        ('Total smoke regions', str(analysis.total_smoke), 'kv_value'),
-        ('Avg. confidence', _fmt_pct(analysis.avg_confidence), 'kv_value'),
+        ('Vehicle detections', str(analysis.total_vehicles), 'kv_value'),
+        ('Smoke regions', str(analysis.total_smoke), 'kv_value'),
+        ('Avg. confidence', _fmt_fixed(analysis.avg_confidence, 2), 'kv_value'),
     ]
 
     rows = []
@@ -905,7 +933,14 @@ def _summary_section(analysis, media):
         ('LEFTPADDING', (0, 0), (-1, -1), 0),
     ]))
 
-    return _kept_with_heading('Summary', styles, [table, Spacer(1, 2 * mm), severity_row])
+    blocks = [table, Spacer(1, 2 * mm), severity_row]
+    if not _is_image(analysis):
+        blocks[1:1] = [Spacer(1, 1.5 * mm), Paragraph(
+            'Vehicle detections are counted across the sampled frames; they '
+            'are not unique vehicles. The same vehicle is usually detected in '
+            'more than one frame.', styles['muted'],
+        )]
+    return _kept_with_heading('Summary', styles, blocks)
 
 
 def _severity_section(analysis):
@@ -1002,8 +1037,14 @@ def _gather_annotated_frames(analysis, limit=MAX_ANNOTATED_FRAMES):
     return items
 
 
+def _is_image(analysis):
+    """A photo has no timeline, so its detections have no time to show."""
+    return analysis.media.media_type == MEDIA_TYPE_IMAGE
+
+
 def _evidence_section(analysis):
     styles = _styles()
+    is_image = _is_image(analysis)
 
     try:
         frames = _gather_annotated_frames(analysis)
@@ -1032,7 +1073,7 @@ def _evidence_section(analysis):
             bits = []
             if item['frame_number'] is not None:
                 bits.append(f"Frame {item['frame_number']}")
-            if item['timestamp'] is not None:
+            if item['timestamp'] is not None and not is_image:
                 bits.append(_fmt_seconds(item['timestamp']))
             bits.append((item['severity'] or 'no smoke').title())
             cell = [image, Spacer(1, 1.5 * mm), Paragraph(_esc(' · '.join(bits)), styles['caption'])]
@@ -1084,7 +1125,7 @@ def _detections_section(analysis):
         .prefetch_related('smoke_regions').all()[:MAX_DETECTION_ROWS]
     )
 
-    header = ['#', 'Vehicle', 'Plate', 'Frame', 'Time', 'Conf.', 'Severity', 'Score', 'Area']
+    header = ['#', 'Vehicle', 'Plate', 'Frame', 'Timestamp', 'Conf.', 'Severity', 'Score', 'Area']
     rows = [header]
     for index, vehicle in enumerate(vehicles, start=1):
         smoke_regions = list(vehicle.smoke_regions.all())
@@ -1095,16 +1136,22 @@ def _detections_section(analysis):
             Paragraph(_plate_cell(vehicle.identified_vehicle), styles['cell']),
             str(vehicle.frame_number) if vehicle.frame_number is not None else '—',
             _fmt_seconds(vehicle.timestamp_seconds) if vehicle.timestamp_seconds is not None else '—',
-            _fmt_pct(vehicle.confidence),
+            _fmt_fixed(vehicle.confidence, 2),
             _chip_drawing(primary.severity, width=20 * mm, height=5 * mm, font_size=7) if primary
                 else Paragraph('none', styles['cell']),
-            f'{primary.intensity:.2f}' if primary else '—',
+            _fmt_fixed(primary.intensity, 2) if primary else '—',
             _fmt_pct(primary.area_ratio) if primary else '—',
         ])
 
     col_widths = [
         0.05, 0.12, 0.17, 0.08, 0.10, 0.09, 0.17, 0.10, 0.12,
     ]
+    if _is_image(analysis):
+        time_column = header.index('Timestamp')
+        for row in rows:
+            del row[time_column]
+        # The freed width goes to the plate, the column that wraps first.
+        col_widths[header.index('Plate')] += col_widths.pop(time_column)
     col_widths = [CONTENT_WIDTH * w for w in col_widths]
 
     base_style = [
