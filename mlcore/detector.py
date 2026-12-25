@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from .config import DEFAULT_YOLO_WEIGHTS, MLConfig, device_string, get_device
+from .tracking import iou
 
 logger = logging.getLogger("asg.ml")
 
@@ -26,6 +27,18 @@ COCO_VEHICLE_CLASSES: dict[int, str] = {
     5: "bus",
     7: "truck",
 }
+
+#: A helper box overlapping a kept box this much is the same vehicle (any class).
+HELPER_DUPLICATE_IOU = 0.5
+#: So is one of two boxes that lies inside the other: this share of the smaller box is
+#: in the larger.  Set by geometry, not tuned.  A box on a part of a vehicle lies
+#: inside the vehicle's box up to detector jitter; 5 % of each side leaves 0.95 ** 2 =
+#: 0.90.  A small vehicle *in front of* a large one is closer to the camera, so it
+#: meets the ground lower in the image and sticks out below the larger box: by
+#: (camera height / its height) x (1 - its distance / the other's distance) of its
+#: own height, 30 % for a car 14 m away before a lorry 20 m away, camera at roof
+#: height.  A vehicle wholly inside another's box cannot be told from a part of it.
+HELPER_CONTAINED_SHARE = 0.9
 
 #: Fraction of the vehicle box height, measured from the bottom, that can
 #: plausibly contain a tailpipe.
@@ -103,6 +116,16 @@ def clear_model_cache() -> None:
         _MODEL_CACHE.clear()
 
 
+def _same_vehicle(a: dict[str, int], b: dict[str, int]) -> bool:
+    """Whether two boxes are one vehicle: a large overlap, or one box inside the other."""
+    if iou(a, b) >= HELPER_DUPLICATE_IOU:
+        return True
+    w = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+    h = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
+    smaller = min(a["w"] * a["h"], b["w"] * b["h"])
+    return w > 0 and h > 0 and w * h >= HELPER_CONTAINED_SHARE * smaller
+
+
 class VehicleDetector:
     """Thin wrapper around Ultralytics YOLO restricted to COCO vehicle classes."""
 
@@ -164,6 +187,29 @@ class VehicleDetector:
             the model is unavailable or nothing matched -- this method never
             raises.
         """
+        return [d for _score, d in self._scored(frame_bgr, conf)]
+
+    def detect_with_helpers(
+        self, frame_bgr: np.ndarray, helper_conf: float
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """``(detections, helpers)`` from one forward pass.
+
+        ``detections`` is what :meth:`detect` returns.  ``helpers`` are the boxes
+        from *helper_conf* up to ``config.conf_threshold``, without those that are the
+        same vehicle as a detection or a more confident helper (:func:`_same_vehicle`).
+        """
+        threshold = float(self.config.conf_threshold)
+        scored = self._scored(frame_bgr, min(float(helper_conf), threshold))
+        # The raw score decides: 0.34998 is reported as 0.35 but is no detection.
+        detections = [d for score, d in scored if score >= threshold]
+        helpers: list[dict[str, Any]] = []
+        for score, d in scored:
+            if score < threshold and not any(_same_vehicle(d["bbox"], k["bbox"]) for k in detections + helpers):
+                helpers.append(d)
+        return detections, helpers
+
+    def _scored(self, frame_bgr: np.ndarray, conf: float | None) -> list[tuple[float, dict[str, Any]]]:
+        """``[(raw score, detection)]`` by descending (rounded) confidence; see :meth:`detect`."""
         model = self._ensure_model()
         if model is None or frame_bgr is None or frame_bgr.size == 0:
             return []
@@ -197,7 +243,7 @@ class VehicleDetector:
             return []
 
         frame_h, frame_w = frame_bgr.shape[:2]
-        detections: list[dict[str, Any]] = []
+        scored: list[tuple[float, dict[str, Any]]] = []
         for (x1, y1, x2, y2), cls_id, score in zip(xyxy, cls_ids, confs):
             label = COCO_VEHICLE_CLASSES.get(int(cls_id))
             if label is None or score < threshold:
@@ -206,16 +252,17 @@ class VehicleDetector:
             y = int(max(0, min(round(float(y1)), frame_h - 1)))
             w = int(max(1, min(round(float(x2)) - x, frame_w - x)))
             h = int(max(1, min(round(float(y2)) - y, frame_h - y)))
-            detections.append(
+            scored.append((
+                float(score),
                 {
                     "bbox": {"x": x, "y": y, "w": w, "h": h},
                     "vehicle_type": label,
                     "confidence": round(float(score), 4),
-                }
-            )
+                },
+            ))
 
-        detections.sort(key=lambda d: d["confidence"], reverse=True)
-        return detections
+        scored.sort(key=lambda item: item[1]["confidence"], reverse=True)
+        return scored
 
     # -- geometry ---------------------------------------------------------- #
 

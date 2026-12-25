@@ -245,6 +245,12 @@ class MLConfig:
     cver_confirm_min_prob: float = 0.5
     #: IoU for carrying a confirmed region onto a skipped frame (stride 2).
     cver_carry_iou: float = 0.3
+    #: Helper boxes (mlcore.smoke_helpers), videos on the DB-Net path only: vehicle
+    #: boxes from ``smoke_helper_min_conf`` up to ``conf_threshold`` take part in the
+    #: smoke step alone, and reach the result only when confirmed as smoking.  Off:
+    #: chosen after seeing tuning-pool results, not yet confirmed on fresh footage.
+    smoke_helper_boxes: bool = False
+    smoke_helper_min_conf: float = 0.15
 
     # -- construction ------------------------------------------------------ #
 
@@ -322,6 +328,8 @@ class MLConfig:
         self.cver_confirm_min_pixels = max(1, int(self.cver_confirm_min_pixels))
         self.cver_confirm_min_prob = float(min(max(self.cver_confirm_min_prob, 0.01), 0.99))
         self.cver_carry_iou = float(min(max(self.cver_carry_iou, 0.0), 1.0))
+        self.smoke_helper_boxes = bool(self.smoke_helper_boxes)
+        self.smoke_helper_min_conf = float(min(max(self.smoke_helper_min_conf, 0.01), self.conf_threshold))
         return self
 
 

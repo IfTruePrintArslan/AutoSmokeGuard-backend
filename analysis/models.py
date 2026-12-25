@@ -151,6 +151,8 @@ VEHICLE_TYPE_CHOICES = (
     ('truck', 'Truck'),
     ('bus', 'Bus'),
     ('motorcycle', 'Motorcycle'),
+    # Known only from low-confidence boxes (mlcore.smoke_helpers): type not certain.
+    ('vehicle', 'Vehicle'),
 )
 
 
