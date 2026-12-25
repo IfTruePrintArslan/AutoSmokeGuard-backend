@@ -669,6 +669,10 @@ def _styles():
             'cell', fontName='Helvetica', fontSize=8.5,
             textColor=INK, leading=11, alignment=TA_CENTER,
         ),
+        'cell_left': ParagraphStyle(
+            'cell_left', fontName='Helvetica', fontSize=8.5,
+            textColor=INK, leading=11,
+        ),
         'disclaimer': ParagraphStyle(
             'disclaimer', fontName='Helvetica', fontSize=8,
             textColor=MUTED, leading=11.5,
@@ -1399,6 +1403,37 @@ def _runtime_info(analysis):
     return device, segmenter_mode
 
 
+def _smoke_detector_name(analysis, segmenter_mode):
+    """
+    The smoke detector *this* analysis used, from the worker's record of the run
+    (``settings_snapshot['_runtime']['smoke_source']``; written by
+    ``mlcore.pipeline``).  Worded like the launcher and the README.  Rows without
+    that record say so: today's configuration does not tell what ran then.
+    """
+    runtime = (analysis.settings_snapshot or {}).get(_RUNTIME_SNAPSHOT_KEY)
+    source = runtime.get('smoke_source') if isinstance(runtime, dict) else None
+    source = source if isinstance(source, dict) else {}
+    detector = source.get('detector')
+    reason = str(source.get('reason') or '')
+    if detector == 'dbnet+smokeunet':
+        return 'DB-Net regions confirmed by SmokeUNet'
+    if detector == 'none':
+        return f'None ({reason})' if reason else 'None'
+    if detector != 'smokeunet_exhaust_roi':
+        return 'Not recorded for this analysis'
+
+    name = ('Classical' if segmenter_mode == 'classical' else 'SmokeUNet') + ' exhaust ROI'
+    status = source.get('status')
+    if status == 'still_image':
+        is_video = analysis.media.media_type == 'video'
+        return f"{name} ({'video with a single sampled frame' if is_video else 'still image'})"
+    if status == 'off':
+        return f'{name} (DB-Net switched off)'
+    if status == 'fallback':
+        return f'{name} (fallback: {reason})' if reason else f'{name} (fallback)'
+    return name
+
+
 def _methodology_section(analysis):
     styles = _styles()
     device, segmenter_mode = _runtime_info(analysis)
@@ -1417,7 +1452,9 @@ def _methodology_section(analysis):
         if key in snapshot:
             rows.append([label, _esc(snapshot[key])])
     rows.append(['Vehicle detector', 'YOLO (Ultralytics)'])
-    rows.append(['Smoke segmenter', 'SmokeUNet'])
+    # A Paragraph, because a fallback reason can need more than one line.
+    rows.append(['Smoke detector',
+                 Paragraph(_esc(_smoke_detector_name(analysis, segmenter_mode)), styles['cell_left'])])
     rows.append(['Segmenter mode', _esc(segmenter_mode)])
     rows.append(['Compute device', _esc(device)])
 
