@@ -17,6 +17,7 @@ import os
 import re
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
@@ -481,6 +482,18 @@ AUTH_PASSWORD_VALIDATORS = [
 LANGUAGE_CODE = 'en-us'
 
 TIME_ZONE = 'UTC'
+
+# Zone the PDF report prints its times in, e.g. Asia/Karachi.  Blank uses the
+# zone of the machine the server runs on (see reports/report_timezone.py).
+ASG_REPORT_TIME_ZONE = os.environ.get('ASG_REPORT_TIME_ZONE', '').strip()
+if ASG_REPORT_TIME_ZONE:
+    try:
+        ZoneInfo(ASG_REPORT_TIME_ZONE)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise ImproperlyConfigured(
+            f'ASG_REPORT_TIME_ZONE={ASG_REPORT_TIME_ZONE!r} is not a known '
+            f'time zone; use a name like Asia/Karachi.'
+        ) from exc
 
 USE_I18N = True
 

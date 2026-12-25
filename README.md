@@ -579,6 +579,7 @@ DB-Net path off.
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely. The launcher's setup steps (`migrate`, `import_sqlite`, `tools/seed.py`, sample media) always set it, so only the servers start the worker |
+| `ASG_REPORT_TIME_ZONE` | blank → the server machine's zone | time zone printed in PDF reports, e.g. `Asia/Karachi`. The web page uses the viewer's own zone, so set this when the server runs elsewhere (a container is normally on UTC). An unknown name refuses to boot |
 | `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |
 | `ASG_MEDIA_URL_TTL_SECONDS` | `21600` (6 h) | minimum lifetime of a signed `/media/` link. Positive integer; anything else refuses to boot |
 | `ASG_MEDIA_URL_BUCKET_SECONDS` | `3600` | a link's `exp` is rounded *up* to a multiple of this so responses within one bucket return identical (cacheable) URLs; a link lives between TTL and TTL + bucket. Positive integer; anything else refuses to boot |

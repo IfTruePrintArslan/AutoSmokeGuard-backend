@@ -11,7 +11,6 @@ import logging
 
 from django.core.exceptions import SuspiciousFileOperation
 from django.http import FileResponse
-from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import generics, permissions
@@ -26,6 +25,7 @@ from common.storage import from_media_relative
 from .serializers import ReportDetailSerializer, ReportListSerializer
 from .services import ReportNotReady, generate_report_for_analysis
 from .models import GeneratedReport
+from .report_timezone import to_report_time
 
 logger = logging.getLogger('asg.reports')
 
@@ -165,7 +165,7 @@ class ReportDownloadView(APIView):
                 return error_response('Report not ready yet.', 'report_not_ready', 409)
             absolute = from_media_relative(report.report_path)
 
-        stamp = timezone.localtime(report.generated_at).strftime('%Y%m%d')
+        stamp = to_report_time(report.generated_at).strftime('%Y%m%d')
         filename = f'autosmokeguard-report-{str(report.report_id)[:8]}-{stamp}.pdf'
 
         response = FileResponse(
