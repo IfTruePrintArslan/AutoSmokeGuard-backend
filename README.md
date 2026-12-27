@@ -479,7 +479,7 @@ inside the ROI. Per sampled frame (`mlcore/smoke_cver.py`):
    risen clear of the cab).
 3. The **SmokeUNet must agree**: it runs on the region's bounding box (+10 %)
    from the enhanced frame, and the region counts when at least one of its own
-   pixels has probability ≥ 0.5.
+   pixels has probability ≥ 0.5 (≥ 0.7 in a run with helper boxes, below).
 4. From there everything is as before: the persistence rule (4 hits, a run of
    3, 30 % of the track's frames), severity from the same features (measured
    on the confirmed region only — the overlay and the mask PNG show exactly
@@ -493,6 +493,56 @@ confirmed region if its box overlaps a confirmed box with IoU ≥ 0.3
 with a rule fixed in advance (one clean false alarm counts as much as one
 missed plume).
 
+**Helper boxes, on Apple GPUs (mps) only** (`mlcore/smoke_helpers.py`). A close
+or cropped vehicle, or one the detector has no class for (a tractor), often gets
+a box, but below the vehicle threshold (0.35). Its smoke then belonged to no
+vehicle and the clip stayed silent. On mps, boxes from 0.15 up to that threshold
+now take part in the smoke step, and nowhere else:
+
+- a helper box can only get a smoke region that no normal vehicle got;
+- it is reported only when the persistence rule confirms its smoke: either under
+  a normal vehicle that it turns out to be, or as a vehicle of its own with the
+  type `vehicle`, because the detector's label is a guess at that confidence;
+- all other helper boxes are dropped, with their files;
+- in such a run the SmokeUNet must reach 0.7, not 0.5, for every region
+  (`smoke_helper_confirm_min_prob`).
+
+Final test, scored once (28 December 2026): 295 real clips, on mps, at the
+default vehicle threshold, plate reading off.
+
+| | Without helper boxes (0.5) | With helper boxes (0.7) |
+|---|---|---|
+| Smoky clips caught | 105 of 145 (72 %) | 113 of 145 (78 %) |
+| … with the alarm on the right place | 105 of 145 | 113 of 145 |
+| Clean clips with a false alarm | 30 of 141 (21 %) | 30 of 141 (21 %) |
+
+(The other 9 clips show smoke outside the intended viewing conditions and are not
+counted.) Eight more clips were caught and none was lost: 5.5 points, 95 %
+interval 1.9 to 10.0. False alarms did not change: one went away, another
+appeared, and **about one clean clip in five still raises one**. The place of an
+alarm was judged on a coarse 8×6 grid. The boxes and the threshold were tested
+together, so the gain cannot be split between them. The test covers neither CUDA
+nor CPU, where helper boxes are off, nor any other vehicle threshold.
+
+The same run took 884 s with helper boxes and 813 s without, for 8,850 frames:
+100 against 92 ms per frame, on a GPU that other jobs were using too.
+
+**Above a vehicle threshold of 0.35 helper boxes are off**, even when switched `on`.
+A stricter threshold would turn the boxes it leaves out into helper boxes and bring
+their alarms back: at 0.75 (the strict end of the upload page's slider), false alarms
+on 14 clean tuning clips, picked because they are prone to them, fell from 11 to 4
+without helper boxes and stayed at 11 with them. So a strict run also misses the
+smoke that only helper boxes would catch, as it did before they existed.
+
+`MLConfig.smoke_helper_boxes` is `auto` (on for mps, off elsewhere), `on` or
+`off`; `ASG_SMOKE_HELPER_BOXES` overrides it. They are never used for photos,
+videos with a single sampled frame, runs without DB-Net, or a vehicle threshold of
+0.15 or less (no box left to help with). Without them the SmokeUNet threshold stays
+0.5. Every result says whether they were used:
+`analyze_media(...)["smoke_helper_boxes"]` is `{"used", "failure"}`, where `failure`
+names the error if the step broke and was switched off part-way. The worker stores it
+next to `smoke_source`.
+
 **Still images keep the exhaust-ROI SmokeUNet path, always** — and so does a
 video that yields a single sampled frame. This path's evidence is multi-frame
 confirmation and it has no validation on stills.
@@ -505,7 +555,8 @@ reviewer. The two right-hand columns are what ships: DB-Net + SmokeUNet for
 the videos, the exhaust-ROI path for the protocol's still photos (3 in the
 tuning pool, 2 in the final test). Scored as DB-Net + SmokeUNet everywhere, the
 tuning pool would show one more catch (a still photo, 29/64 and 28/64) — that
-catch does not ship.
+catch does not ship. The table is older than helper boxes: its stride 1 column
+is a run without them, and its final test is a different, smaller one than above.
 
 | | Exhaust-ROI SmokeUNet (previous) | As shipped, stride 1 (GPU) | As shipped, stride 2 (CPU) |
 |---|---|---|---|
@@ -536,8 +587,8 @@ video, outside the evaluated footage (mostly 854×480).
   been re-validated** on these masks (a region crop is often a whole plume).
 - The admin **`smoke_mask_threshold` no longer affects video detection**:
   regions are confirmed at a fixed SmokeUNet probability of 0.5
-  (`cver_confirm_min_prob`); for videos the admin value only feeds the
-  severity measurement. Still images use it as before.
+  (`cver_confirm_min_prob`), or 0.7 with helper boxes; for videos the admin
+  value only feeds the severity measurement. Still images use it as before.
 - DB-Net adds memory per worker process: about +0.45 GB resident on CPU and
   +0.2 GB on mps (measured on an Apple M4 after loading and three frames).
   Every gunicorn worker loads its own copy, so the Docker default
@@ -569,7 +620,8 @@ result says why — `analyze_media(...)["smoke_source"]`:
 `{"status": "dbnet_confirmed" | "still_image" | "fallback" | "off",
 "detector", "reason", "dbnet_stride"}`, stored by the worker in the run's
 `_runtime` stash. `python -m mlcore.smoke_cver` prints the decision (the
-launcher relays it: `smoke detector: DB-Net confirmed (video)` or
+launcher relays it: `smoke detector: DB-Net confirmed (video)`, then the device,
+the stride and whether helper boxes are on; or
 `smoke detector: SmokeUNet exhaust ROI (fallback: <reason>)`), and the
 self-test prints it above its table. `ASG_SMOKE_SOURCE=unet` switches the
 DB-Net path off.
@@ -601,6 +653,7 @@ DB-Net path off.
 | `ASG_SMOKE_SOURCE` | `cver` | `cver`: videos use DB-Net regions confirmed by the SmokeUNet (stills always the exhaust-ROI path); `unet`: the exhaust-ROI path for everything |
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
+| `ASG_SMOKE_HELPER_BOXES` | unset → `auto` | Helper boxes in the video smoke step: `auto` = on for mps, off for cuda and CPU; `on`/`off` (or `true`/`false`) replaces that device rule |
 | `ASG_WORKER_BOOTSTRAP` | unset | `False` disables the boot-time model warm-up and recovery sweep entirely. The launcher's setup steps (`migrate`, `import_sqlite`, `tools/seed.py`, sample media) always set it, so only the servers start the worker |
 | `ASG_REPORT_TIME_ZONE` | blank → the server machine's zone | time zone printed in PDF reports, e.g. `Asia/Karachi`. The web page uses the viewer's own zone, so set this when the server runs elsewhere (a container is normally on UTC). An unknown name refuses to boot |
 | `ASG_FRONTEND_URL` | `http://127.0.0.1:5173` | front-end base URL used in e-mailed password-reset links |

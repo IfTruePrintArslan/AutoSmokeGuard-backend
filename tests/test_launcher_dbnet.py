@@ -14,6 +14,7 @@ from .test_launcher_plate_check import _Step
 
 READY = ('smoke detector: DB-Net confirmed (video)\n'
          'DB-Net on cpu: every other sampled frame, regions carried over in between\n'
+         'helper boxes: off\n'
          'stills: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame evidence '
          'and has no validation on still images)\n')
 FALLBACK = ('smoke detector: SmokeUNet exhaust ROI (fallback: DB-Net weights not found '
@@ -69,7 +70,7 @@ def test_present_weights_are_not_downloaded_and_ready_is_relayed(dbnet_launcher,
     out = capsys.readouterr().out
     assert 'already present (sha256 verified)' in out
     assert 'smoke detector: DB-Net confirmed (video)' in out
-    assert 'stills: SmokeUNet exhaust-ROI path' in out
+    assert 'helper boxes: off' in out and 'stills: SmokeUNet exhaust-ROI path' in out
     assert launcher.fetches == [] and launcher.warnings == []
     assert step.summary == 'DB-Net confirmed (video)' and not step.soft_failed
 

@@ -1173,6 +1173,9 @@ def _persist(analysis, result, output_dir):
         # shipped exhaust-ROI path for stills or when DB-Net is unavailable.
         'smoke_source': (result.get('smoke_source')
                          if isinstance(result.get('smoke_source'), dict) else {}),
+        # Whether low-confidence helper boxes took part (mlcore.smoke_helpers).
+        'smoke_helper_boxes': (result.get('smoke_helper_boxes')
+                               if isinstance(result.get('smoke_helper_boxes'), dict) else {}),
         'annotated_frames': [frame for frame in annotated_frames if frame],
         'elapsed_seconds': result.get('elapsed_seconds'),
         'mean_intensity': result.get('mean_intensity'),

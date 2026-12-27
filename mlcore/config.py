@@ -241,10 +241,27 @@ class MLConfig:
     #: SmokeUNet confirmation: pixels inside the region with probability >=
     #: ``cver_confirm_min_prob`` (at least ``cver_confirm_min_pixels``).  Stricter
     #: settings were in the grid and cost recall without removing false alarms.
+    #: A run with helper boxes uses ``smoke_helper_confirm_min_prob`` instead.
     cver_confirm_min_pixels: int = 1
     cver_confirm_min_prob: float = 0.5
     #: IoU for carrying a confirmed region onto a skipped frame (stride 2).
     cver_carry_iou: float = 0.3
+    #: Helper boxes (mlcore.smoke_helpers), videos on the DB-Net path only: vehicle
+    #: boxes from ``smoke_helper_min_conf`` up to ``conf_threshold`` take part in the
+    #: smoke step alone, and reach the result only when confirmed as smoking.
+    #: ``"auto"``: on for an Apple GPU (mps), off for cuda and CPU, which the final test
+    #: did not cover; ``"on"`` / ``"off"`` (or true / false) replaces that device rule.
+    #: ``ASG_SMOKE_HELPER_BOXES`` overrides.  Off above a ``conf_threshold`` of 0.35
+    #: (``smoke_helpers.MAX_VEHICLE_THRESHOLD``): a stricter one would turn the boxes it
+    #: leaves out into helper boxes and bring their alarms back.
+    #: The final test, scored once, on mps, with the threshold below: 113 of 145 smoky
+    #: clips caught, 105 without helper boxes; a false alarm on 30 of 141 clean clips
+    #: both ways.  Backend README, "Helper boxes".
+    smoke_helper_boxes: str = "auto"
+    smoke_helper_min_conf: float = 0.15
+    #: Takes the place of ``cver_confirm_min_prob``, for every region, in a run with
+    #: helper boxes.  The two were tested together, not one by one.
+    smoke_helper_confirm_min_prob: float = 0.70
 
     # -- construction ------------------------------------------------------ #
 
@@ -322,11 +339,28 @@ class MLConfig:
         self.cver_confirm_min_pixels = max(1, int(self.cver_confirm_min_pixels))
         self.cver_confirm_min_prob = float(min(max(self.cver_confirm_min_prob, 0.01), 0.99))
         self.cver_carry_iou = float(min(max(self.cver_carry_iou, 0.0), 1.0))
+        helper_boxes = os.environ.get("ASG_SMOKE_HELPER_BOXES", "").strip() or self.smoke_helper_boxes
+        self.smoke_helper_boxes = _auto_on_off(helper_boxes)
+        if not self.smoke_helper_boxes:
+            logger.warning("Unknown smoke_helper_boxes %r; using 'auto'.", helper_boxes)
+            self.smoke_helper_boxes = "auto"
+        self.smoke_helper_min_conf = float(min(max(self.smoke_helper_min_conf, 0.01), self.conf_threshold))
+        self.smoke_helper_confirm_min_prob = float(min(max(self.smoke_helper_confirm_min_prob, 0.01), 0.99))
         return self
 
 
 _TRUTHY = {"1", "true", "yes", "on", "t", "y"}
 _FALSEY = {"0", "false", "no", "off", "f", "n"}
+
+
+def _auto_on_off(value: Any) -> str:
+    """``"auto"``, ``"on"`` or ``"off"`` for a switch that may also be given as true / false; ``""``: neither."""
+    text = str(value).strip().lower()
+    if text in _TRUTHY:
+        return "on"
+    if text in _FALSEY:
+        return "off"
+    return "auto" if text == "auto" else ""
 
 
 def _coerce(name: str, declared: Any, value: Any) -> Any:

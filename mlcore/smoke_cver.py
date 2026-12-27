@@ -37,7 +37,8 @@ Per frame
 3. The SmokeUNet runs on the region's bounding box (+10 % each side) cut from the
    enhanced working frame; the region is **confirmed** when at least
    ``cver_confirm_min_pixels`` of its own pixels have probability >=
-   ``cver_confirm_min_prob``.
+   ``cver_confirm_min_prob`` (``smoke_helper_confirm_min_prob`` in a run with
+   helper boxes, :mod:`mlcore.smoke_helpers`; the pipeline sets it).
 4. A vehicle with a confirmed region gets a smoke record in the product's usual
    shape (below) and then goes through the unchanged persistence rule.
 
@@ -203,6 +204,12 @@ class CVerSource:
         self.stride = max(1, int(stride))
         self._seen = 0
         self._previous: list[tuple[Box, dict[str, Any]]] = []
+        # helper boxes (analyze_helpers): the frame's regions no vehicle got (None:
+        # DB-Net has not run on it), the vehicle regions carried onto it, and the
+        # helpers' own carry-over state.
+        self._left_over: list[dict[str, Any]] | None = None
+        self._carried_from: list[int] = []
+        self._previous_helpers: list[tuple[Box, dict[str, Any]]] = []
 
     def analyze(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
                 blob_floor: float, index: int | None = None) -> dict[int, dict[str, Any]]:
@@ -215,16 +222,18 @@ class CVerSource:
         if index is None:
             index = self._seen
         self._seen = index + 1
+        self._left_over, self._carried_from = None, []
         boxes = [_box(d) for d in detections]
         if self.stride > 1 and index % self.stride:
             carried: dict[int, dict[str, Any]] = {}
             for k, b in enumerate(boxes):
-                for prev_box, record in self._previous:
+                for j, (prev_box, record) in enumerate(self._previous):
                     if iou(b, prev_box) >= self.config.cver_carry_iou:
                         # Same evidence and measurements; only the region's position
                         # follows the vehicle so the overlay lands on this frame.
                         carried[k] = {**record, "roi": _follow(record["roi"], prev_box, b, working.shape),
                                       "carried": True}
+                        self._carried_from.append(j)
                         break
             return carried
         # Forget the last DB-Net frame first: if this one fails, nothing stale is carried.
@@ -233,18 +242,77 @@ class CVerSource:
         self._previous = [(boxes[k], rec) for k, rec in out.items()]
         return out
 
+    def analyze_helpers(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
+                        helpers: Sequence[Mapping[str, Any]], index: int) -> dict[int, dict[str, Any]]:
+        """``{helper index: smoke record}``: helper boxes on the regions no vehicle got.
+
+        Call after :meth:`analyze` on the same frame and *detections*; it never
+        changes what that returns, on this frame or a later one.  On a skipped frame
+        (stride 2) a helper carries the previous frame's region over from a helper or
+        from a vehicle, unless a vehicle already carried it.  Each region goes to one
+        helper, the one overlapping its box most, and is scored with that helper's
+        own confidence.
+        """
+        boxes = [_box(d) for d in helpers]
+        if self.stride > 1 and index % self.stride:
+            # A vehicle's region keeps its measurements but not its mask file, which
+            # is removed with that vehicle's record if its smoke is discarded.
+            sources = self._previous_helpers + [
+                (box, {**record, "_mask_artifact": None}) for j, (box, record) in enumerate(self._previous)
+                if j not in self._carried_from]
+            pairs = [(iou(b, source[0]), k, j) for k, b in enumerate(boxes) for j, source in enumerate(sources)]
+            out: dict[int, dict[str, Any]] = {}
+            used: set[int] = set()
+            for overlap, k, j in sorted(pairs, key=lambda t: (-t[0], t[1], t[2])):
+                if overlap < self.config.cver_carry_iou or k in out or j in used:
+                    continue
+                used.add(j)
+                prev_box, record = sources[j]
+                intensity = severity_score(record["features"], helpers[k].get("confidence", 0.0), working.shape)
+                out[k] = {**record, "roi": _follow(record["roi"], prev_box, boxes[k], working.shape),
+                          "intensity": intensity,
+                          "severity": classify_severity(intensity, self.config.severity_low_max,
+                                                        self.config.severity_moderate_max),
+                          "carried": True}
+            return out
+        self._previous_helpers = []
+        if not helpers:
+            return {}
+        if self._left_over is None and not detections:   # analyze() skips DB-Net on a frame without vehicles
+            self._left_over = self._regions(raw, working)
+        if not self._left_over:
+            return {}
+        owners = self._owners(self._left_over, boxes, working)
+        out = self._confirm_owned(self._left_over, owners, working, helpers)
+        self._previous_helpers = [(boxes[k], rec) for k, rec in out.items()]
+        return out
+
+    def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
+        h, w = working.shape[:2]
+        return block_regions(self.grid_fn(raw), self.config.cver_block_threshold, self.config.cver_min_blocks, h, w)
+
+    def _owners(self, regions, boxes: Sequence[Box], working: np.ndarray) -> list[int]:
+        cfg = self.config
+        h, w = working.shape[:2]
+        scale = math.sqrt(h * w / float(REF_W * REF_H))
+        return assign_regions(regions, boxes, cfg.cver_match_distance_px * scale, cfg.cver_above_rise,
+                              cfg.cver_above_side)
+
     def _confirm(self, raw, working, detections, boxes, blob_floor) -> dict[int, dict[str, Any]]:
         del blob_floor  # the confirmation counts pixels; the persistence rule does the rest
         if not detections:
             return {}
-        cfg = self.config
-        h, w = working.shape[:2]
-        regions = block_regions(self.grid_fn(raw), cfg.cver_block_threshold, cfg.cver_min_blocks, h, w)
+        regions = self._regions(raw, working)
         if not regions:
             return {}
-        scale = math.sqrt(h * w / float(REF_W * REF_H))
-        owners = assign_regions(regions, boxes, cfg.cver_match_distance_px * scale, cfg.cver_above_rise,
-                                cfg.cver_above_side)
+        owners = self._owners(regions, boxes, working)
+        self._left_over = [region for region, owner in zip(regions, owners) if owner < 0]
+        return self._confirm_owned(regions, owners, working, detections)
+
+    def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
+        """Run the SmokeUNet on every owned region; a smoke record per detection it confirms."""
+        cfg = self.config
+        h, w = working.shape[:2]
         todo = []
         for region, owner in zip(regions, owners):
             if owner < 0:
@@ -308,7 +376,8 @@ def status_lines(config: Any | None = None) -> list[str]:
     if gate.ready:
         every = ("every sampled frame" if gate.stride == 1 else
                  "every other sampled frame, regions carried over in between")
-        return [STATUS_READY, f"DB-Net on {gate.device}: {every}", STILLS_NOTE]
+        helpers = "on (low-confidence vehicle boxes, smoke step only)" if gate.helper_boxes else "off"
+        return [STATUS_READY, f"DB-Net on {gate.device}: {every}", f"helper boxes: {helpers}", STILLS_NOTE]
     return [f"{STATUS_PREFIX} SmokeUNet exhaust ROI (fallback: {gate.reason})"]
 
 
