@@ -105,9 +105,9 @@ SMOKE_SOURCES = frozenset({SMOKE_SOURCE_MAP, SMOKE_SOURCE_CVER, SMOKE_SOURCE_UNE
 #: highest (``MLConfig.smoke_map_score``, ``smoke_map_photo_score``).
 SMOKE_MAP_SCORES = frozenset({"max", "top5"})
 
-#: ``vehicle_type`` of smoke in a photo that belongs to no vehicle the detector found
-#: (``MLConfig.smoke_map_photo_unowned_threshold``).  Not a detected vehicle: no count of
-#: vehicles includes it.
+#: ``vehicle_type`` of smoke that belongs to no vehicle the detector found
+#: (``MLConfig.smoke_map_photo_unowned_threshold``, ``smoke_map_unowned_min_strength``).  Not a
+#: detected vehicle: no count of vehicles includes it.
 UNIDENTIFIED_VEHICLE_TYPE = "unidentified"
 
 SAMPLE_MEDIA_DIR: Path = BACKEND_ROOT / "sample_media"
@@ -274,14 +274,22 @@ class MLConfig:
     smoke_map_confirm_threshold: float = 0.0
     #: Persistence rule: this many rows with smoke, this many of them in a row, and this
     #: share of the vehicle's rows (what the ``MIN_SMOKE_TRACK_*`` of
-    #: :mod:`mlcore.pipeline` are for the other sources).
+    #: :mod:`mlcore.pipeline` are for the other sources).  A vehicle seen on more rows than
+    #: ``smoke_map_window_rows`` needs them on some stretch of that many in a row; 0: always
+    #: on all its rows.
     smoke_map_min_hits: int = 4
     smoke_map_min_run: int = 3
     smoke_map_min_fraction: float = 0.30
-    #: ... and this mean strength over its ``smoke_map_strength_frames`` strongest frames,
-    #: averaged as logits (over all its frames with smoke if there are fewer).  0: not asked.
-    smoke_map_min_strength: float = 0.772
+    smoke_map_window_rows: int = 60
+    #: ... and this mean strength over its strongest frames, averaged as logits (over all its
+    #: frames with smoke if there are fewer).  0: not asked.  ``smoke_map_strength_frames`` is
+    #: their number at three sampled frames a second; at more it grows with them
+    #: (:func:`mlcore.tracking.frames_per_third`).
+    smoke_map_min_strength: float = 0.85
     smoke_map_strength_frames: int = 6
+    #: Smoke without a vehicle (:mod:`mlcore.smoke_unowned`): the same for the regions on frames
+    #: without a vehicle, joined over time.  Higher, because no vehicle supports them.  0: never.
+    smoke_map_unowned_min_strength: float = 0.90
     # Photos, and videos with a single sampled frame: one look decides, so a region needs
     # the confirm threshold by itself and no persistence rule follows.  Values of their own.
     smoke_map_photo_region_threshold: float = 0.3
@@ -430,7 +438,8 @@ class MLConfig:
         self.smoke_map_stride = _stride(env_stride if env_stride in {"auto", "1", "2"} else self.smoke_map_stride)
         for name, least in (("smoke_map_region_threshold", 0.01), ("smoke_map_photo_region_threshold", 0.01),
                             ("smoke_map_confirm_threshold", 0.0), ("smoke_map_photo_confirm_threshold", 0.0),
-                            ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0)):
+                            ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0),
+                            ("smoke_map_unowned_min_strength", 0.0)):
             setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
         if self.smoke_map_yolo_weights is None:
             default = self.yolo_weights == str(DEFAULT_YOLO_WEIGHTS)
@@ -445,6 +454,7 @@ class MLConfig:
                 score = getattr(MLConfig, name)
             setattr(self, name, score)
         self.smoke_map_min_fraction = float(min(max(self.smoke_map_min_fraction, 0.0), 1.0))
+        self.smoke_map_window_rows = max(0, int(self.smoke_map_window_rows))
         self.dbnet_weights = (os.environ.get("ASG_DBNET_WEIGHTS", "").strip()
                               or (str(self.dbnet_weights) if self.dbnet_weights else str(DBNET_WEIGHTS)))
         self.dbnet_stride = _stride(os.environ.get("ASG_DBNET_STRIDE", "").strip() or self.dbnet_stride)

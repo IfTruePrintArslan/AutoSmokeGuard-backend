@@ -58,7 +58,9 @@ def test_the_shipped_operating_point(monkeypatch):
     # Videos: every region from 0.2 on counts, and the vehicle needs a mean strength.
     assert cfg.smoke_map_regions(one_frame=False) == (0.2, 2, 'max', 0.0, 0.0)
     assert (cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction) == (4, 3, 0.30)
-    assert (cfg.smoke_map_min_strength, cfg.smoke_map_strength_frames) == (0.772, 6)
+    assert (cfg.smoke_map_min_strength, cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows) == (0.85, 6, 60)
+    # ... and without a vehicle on the frame the smoke has to be stronger.
+    assert cfg.smoke_map_unowned_min_strength == 0.90
     # Photos: one look decides; without a vehicle it has to be surer.
     assert cfg.smoke_map_regions(one_frame=True) == (0.3, 2, 'top5', 0.44, 0.60)
 
@@ -327,7 +329,7 @@ def test_a_helper_box_gets_a_region_no_vehicle_got_also_without_any_vehicle():
 
 
 def test_the_regions_no_box_owns_stay_available_for_the_frame():
-    """Nothing uses them after the helper boxes yet; a rule for smoke without a vehicle box would."""
+    """Smoke without a vehicle is made of them: ``unidentified`` in a photo, ``free_regions`` in a video."""
     helper = det(100, 100, 150, 150, conf=0.2)
     grid = np.maximum(PLUME, np.maximum(plume(0.8, 0.8, row=8, column=8), plume(0.6, 0.5, row=0, column=6)))
     src, _ = source(grid, stride=2)
@@ -348,6 +350,19 @@ def test_the_regions_no_box_owns_stay_available_for_the_frame():
     clean, _ = source(np.zeros(GRID_SHAPE, np.float32))
     analyze(clean)
     assert clean.unowned == []
+
+
+def test_a_free_region_waits_for_the_end_of_the_video_without_its_mask():
+    """A mask can be as large as the picture.  It is made again, from the map of its own frame, for what is reported."""
+    src, _ = source(PLUME, np.zeros(GRID_SHAPE, np.float32))
+    found = []
+    for index in (0, 1):
+        analyze(src, [], index=index)
+        found += src.free_regions(FRAME_IMG, FRAME_IMG, [], index)
+    (region,) = found
+    owned = analyze(source(PLUME)[0])[0]
+    assert set(owned) - set(region.smoke) == {'mask'} and region.strength == owned['strength']
+    np.testing.assert_array_equal(region.mask(), owned['mask'])
 
 
 def test_the_shared_region_step_keeps_the_patch_values():

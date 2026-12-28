@@ -185,10 +185,11 @@ class DetectedVehicleSerializer(serializers.ModelSerializer):
     used as-is.  Calling ``.first()`` would issue a fresh query per vehicle
     and reintroduce the N+1 the detail view's ``prefetch_related`` removes.
 
-    Smoke in a photo that belongs to no detected vehicle comes as a row of
-    type ``unidentified`` ("Vehicle not identified"), around the smoke instead
-    of a vehicle: ``confidence``, ``crop_path`` and ``identified_vehicle_id``
-    are ``null``, and ``total_vehicles`` does not count it.
+    Smoke that belongs to no detected vehicle comes as a row of type
+    ``unidentified`` ("Vehicle not identified"), in a video one for each frame
+    with it, around the smoke instead of a vehicle: ``confidence``,
+    ``crop_path`` and ``identified_vehicle_id`` are ``null``, and
+    ``total_vehicles`` does not count it.
     """
 
     vehicle_type_label = serializers.CharField(source='get_vehicle_type_display',

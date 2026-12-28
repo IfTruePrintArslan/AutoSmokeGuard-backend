@@ -51,7 +51,8 @@ from .plates.crops import CropBank, crop_quality, touches_image_edge, whole_plat
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperVehicles, resolve_helper_boxes
-from .tracking import PersistenceRule, Track, VehicleTracker, mean_strength, persistent_tracks
+from .smoke_unowned import UnownedSmoke
+from .tracking import PersistenceRule, Track, VehicleTracker, frames_per_third, mean_strength, persistent_tracks
 
 logger = logging.getLogger("asg.ml")
 
@@ -262,7 +263,8 @@ def smoke_blob_floor(frame_shape: Sequence[int] | None) -> float:
 # strength over the vehicle's strongest frames (MLConfig.smoke_map_min_*): its hits
 # are regions of any strength, not checked one by one.  For the same reason only the
 # vehicles that pass keep their smoke there; with the other sources a clip with one
-# such vehicle also keeps the single responses of the others.
+# such vehicle also keeps the single responses of the others.  When no vehicle passes,
+# smoke on the frames without a vehicle can still be reported (mlcore.smoke_unowned).
 #
 #   MIN_SMOKE_TRACK_HITS      Firing observations on one vehicle.  Rejects
 #       the vehicle that fired once or twice while crossing a shadow.  At the
@@ -456,6 +458,9 @@ class _FrameAnalyzer:
         #: Smoke of the last frame that belongs to no box, as a vehicle record: photos on the
         #: smoke map only, and only when no box has smoke.
         self.unidentified: dict[str, Any] | None = None
+        #: The last frame's smoke for mlcore.smoke_unowned: videos on the smoke map only, and
+        #: only on a frame without a vehicle.
+        self.free_regions: list[Any] = []
 
     def process(self, frame_bgr: np.ndarray) -> tuple[list[dict[str, Any]], np.ndarray]:
         """Detect vehicles in *frame_bgr* and segment smoke under each one.
@@ -475,6 +480,7 @@ class _FrameAnalyzer:
                        and getattr(self, "helper_failure", None) is None)
         self.helper_vehicles = []
         self.unidentified = None
+        self.free_regions = []
         if use_helpers:
             try:
                 detections, helpers = self.detector.detect_with_helpers(working, self.config.smoke_helper_min_conf)
@@ -493,6 +499,7 @@ class _FrameAnalyzer:
                     self._analyze_helpers(cver, frame_bgr, working, detections, helpers, seq)
                 if not smoke and not any(map(_has_smoke, self.helper_vehicles)):
                     self.unidentified = cver.unidentified(frame_bgr, working)
+                self.free_regions = cver.free_regions(frame_bgr, working, detections, seq)
             except Exception as exc:  # noqa: BLE001 - keep the frame's vehicles; fall back for the run
                 # e.g. GPU out of memory or a driver reset inside one of its networks.
                 # Logged once: the source is dropped for the rest of the run and this
@@ -613,10 +620,11 @@ def analyze_media(
         project spec).  All paths are relative to *output_dir*.  Plate
         reading adds ``vehicles[i]["track_index"]``, ``identified_vehicles``
         (one entry per tracked vehicle, duplicates merged) and ``plate_run``;
-        see :func:`_read_plates` and :func:`_list_duplicates_once`.  Smoke in a
-        photo that belongs to no vehicle is a row of ``vehicles`` too, of type
-        ``UNIDENTIFIED_VEHICLE_TYPE`` with ``confidence`` and ``track_index``
-        ``None``; ``total_vehicles`` does not count it, ``total_smoke`` does.
+        see :func:`_read_plates` and :func:`_list_duplicates_once`.  Smoke that
+        belongs to no vehicle is a row of ``vehicles`` too (in a video one a
+        frame), of type ``UNIDENTIFIED_VEHICLE_TYPE`` with ``confidence`` and
+        ``track_index`` ``None``; ``total_vehicles`` does not count it,
+        ``total_smoke`` does.
 
     Raises:
         MLPipelineError: The media could not be opened/decoded, or the output
@@ -770,8 +778,10 @@ def _analyze_media(
     # apart from everything above until the verdict; see mlcore.smoke_helpers.
     helper_vehicles = (HelperVehicles(_ArtifactBudget(), cfg.plate_crops_per_track if plate_gate.ready else 0)
                        if smoke_gate.helper_boxes else None)
+    # Smoke on the frames without a vehicle, kept apart in the same way.
+    unowned = _unowned_smoke(cfg, smoke_gate, media_meta["fps"])
 
-    for frame_index, timestamp, raw_frame in frames:
+    for step, (frame_index, timestamp, raw_frame) in enumerate(frames):
         try:
             vehicles, working = analyzer.process(raw_frame)
         except Exception as exc:  # noqa: BLE001 - never let one frame kill the run
@@ -857,6 +867,13 @@ def _analyze_media(
                 _remove_written_artifacts(helper_vehicles.records(), out_root)
                 helper_vehicles = None
 
+        if unowned is not None and getattr(analyzer, "free_regions", None):
+            try:
+                unowned.add(step, int(frame_index), float(timestamp), analyzer.free_regions, working)
+            except Exception:  # noqa: BLE001 - the vehicles of the run are not affected
+                logger.warning("Smoke without a vehicle is not looked for any more in this video.", exc_info=True)
+                unowned = None
+
         # The frame (and every mask taken from it) is no longer needed.
         del raw_frame, working, vehicles, shown, lone
 
@@ -908,7 +925,7 @@ def _analyze_media(
     # that yielded exactly one decodable frame.
     single_frame = frames_processed <= 1
     tracks = tracker.tracks
-    persistence = _persistence_rule(cfg, smoke_gate)
+    persistence = _persistence_rule(cfg, smoke_gate, media_meta["fps"])
     confirmed = persistent_tracks(tracks, *persistence)
     transient = bool(smoke_regions) and not single_frame and not confirmed
     # The smoke map's rule judges every vehicle by itself, the others' the clip.
@@ -957,11 +974,16 @@ def _analyze_media(
     # Smoke without a vehicle joins after everything that judges and counts vehicles: it is
     # a finding, not a detected vehicle, so "0 vehicles, 1 smoke region" is a result.
     total_vehicles = len(all_vehicles)
-    if single_frame:
-        all_vehicles = all_vehicles + unidentified
-        smoke_regions = smoke_regions + [r["smoke"] for r in unidentified]
-    else:
+    unowned_frames: list[tuple[Any, ...]] = []
+    if not single_frame:
         _remove_written_artifacts(unidentified, out_root)
+        unidentified = []
+        # Next to a vehicle that smokes it is nearly always the smoke of that vehicle.
+        if unowned is not None and cver_failure is None and not confirmed and not helper_tracks:
+            unidentified, unowned_frames = _report_unowned(unowned, out_root)
+    if unidentified:
+        all_vehicles = sorted(all_vehicles + unidentified, key=lambda r: r["frame_number"])
+        smoke_regions = smoke_regions + [r["smoke"] for r in unidentified]
 
     summary = aggregate(smoke_regions)
 
@@ -980,6 +1002,7 @@ def _analyze_media(
     # the one that happened to hold the loudest rejected response.
     if transient or discarded_regions:
         best_frames.sort(key=lambda item: (_frame_interest(item[4]), -item[1]), reverse=True)
+    best_frames = (unowned_frames + best_frames)[:MAX_ANNOTATED_FRAMES]
 
     annotated_paths: list[str] = []
     preview_path: str | None = None
@@ -1055,6 +1078,9 @@ def _analyze_media(
             # Only in a run that uses helper boxes (mlcore.smoke_helpers).
             **({"helper_boxes": helper_vehicles.report(cfg.smoke_helper_min_conf, helper_tracks, helper_failure)}
                if helper_vehicles is not None else {}),
+            # Only in a run that looks for smoke without a vehicle (mlcore.smoke_unowned).
+            **({"unidentified": unowned.report(len(unidentified))}
+               if unowned is not None and not single_frame else {}),
         },
         # One entry per listed vehicle, and whether/why plates were read.
         # See _read_plates for the shapes and _list_duplicates_once for the merge.
@@ -1483,7 +1509,9 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
             return predict_map(net, raw, device)
 
         stride = resolve_stride(cfg.smoke_map_stride, device)
-        same = cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
+        # Smoke without a vehicle is judged on one look in a photo and over time in a video.
+        same = (cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
+                and cfg.smoke_map_unowned_min_strength <= 0)
         vehicle_detector, vehicle_detector_reason = _smoke_map_vehicle_detector(cfg)
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
@@ -1513,12 +1541,56 @@ def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, 
     return None, reason
 
 
-def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
-    """What a vehicle in a video needs to count as smoking; the smoke map has its own values."""
+def _persistence_rule(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> PersistenceRule:
+    """What a vehicle in a video of *fps* frames a second needs to count as smoking; the smoke map has its own values."""
     if gate.status == SMOKE_STATUS_MAP:
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
-                               cfg.smoke_map_min_strength, cfg.smoke_map_strength_frames)
+                               cfg.smoke_map_min_strength,
+                               cfg.smoke_map_strength_frames * frames_per_third(fps, cfg.frame_sample_rate),
+                               cfg.smoke_map_window_rows)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
+
+
+def _unowned_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> UnownedSmoke | None:
+    """The collector of smoke without a vehicle for this media; ``None``: it is not looked for."""
+    if gate.status != SMOKE_STATUS_MAP or cfg.smoke_map_unowned_min_strength <= 0:
+        return None
+    rule = _persistence_rule(cfg, gate, fps)._replace(min_strength=cfg.smoke_map_unowned_min_strength)
+    return UnownedSmoke(rule, MAX_ANNOTATED_FRAMES)
+
+
+def _report_unowned(unowned: UnownedSmoke, out_root: Path) -> tuple[list[dict[str, Any]], list[tuple[Any, ...]]]:
+    """``(result rows, frames to draw)`` of a video's smoke without a vehicle, with its mask files; never raises.
+
+    The frames have the form of the pipeline's shortlist, the strongest smoke first.
+    """
+    records: list[dict[str, Any]] = []
+    try:
+        budget = _ArtifactBudget()
+        files: dict[Any, tuple[str | None, dict[str, int] | None]] = {}
+        frames: list[tuple[Any, ...]] = []
+        for number, seen in enumerate(unowned.rows()):
+            region, frame = seen.region, unowned.frame(seen)
+            found = {"vehicle_type": UNIDENTIFIED_VEHICLE_TYPE, "bbox": region.bbox, "confidence": None,
+                     "smoke": dict(region.smoke)}
+            record = {"vehicle_type": UNIDENTIFIED_VEHICLE_TYPE, "bounding_box": region.bbox, "confidence": None,
+                      "frame_number": seen.frame_index, "timestamp_seconds": seen.timestamp,
+                      "track_index": None, "crop_path": None, "smoke": _reported_smoke(region.smoke)}
+            records.append(record)
+            if frame is not None or (region not in files and budget.masks < MAX_MASK_ARTIFACTS):
+                found["smoke"]["mask"] = region.mask()
+            if region not in files:     # else taken over from the frame before (stride 2): one file for both
+                blank = np.broadcast_to(np.uint8(0), region.shape)      # only its size is asked for
+                _write_vehicle_artifacts(record, found, blank, out_root, number, budget, prefix="u")
+                files[region] = (record["smoke"]["mask_path"], record["smoke"]["mask_box"])
+            record["smoke"]["mask_path"], record["smoke"]["mask_box"] = files[region]
+            if frame is not None:
+                frames.append((-region.strength, seen.frame_index, seen.timestamp, frame, _drawable([found])))
+        return records, sorted(frames, key=lambda entry: entry[:2])
+    except Exception:  # noqa: BLE001 - as if none had been found
+        logger.warning("Smoke without a vehicle could not be reported.", exc_info=True)
+        _remove_written_artifacts(records, out_root)
+        return [], []
 
 
 def _strength(track: Track, rule: PersistenceRule) -> dict[str, float]:

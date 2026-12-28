@@ -1,4 +1,9 @@
-# Reference answers for the smoke map (`mlcore/smoke_map.py`)
+# Fixtures of the smoke map
+
+`video_rule_cases.json`: worked cases of the rule that decides on a video (`mlcore/tracking.py`,
+`mlcore/smoke_unowned.py`), each with its reason. `tests/test_smoke_unowned.py` runs them.
+
+## Reference answers (`mlcore/smoke_map.py`)
 
 `reference.npz` holds what the original implementations answer, recorded once on a
 CPU: `timm` 1.0.32 for the vision transformer and the training code for the head.

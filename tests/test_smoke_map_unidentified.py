@@ -1,9 +1,10 @@
 """
-Smoke in a photo that belongs to no vehicle the detector found (type ``unidentified``).
+Smoke that belongs to no vehicle the detector found (type ``unidentified``).
 
 When no vehicle and no helper box in a photo has smoke, the strong regions no box owns are one
 finding.  It is a smoke region, not a vehicle: "0 vehicles, 1 smoke region" has to work in the
-result, the pictures, the API, the dashboard, the history and the PDF.  Videos never have it.
+result, the pictures, the API, the dashboard, the history and the PDF.  In a video it has one row
+for each frame; how it is found there is in ``test_smoke_unowned.py``, what becomes of it here.
 
 Networks are scripted; no model runs here.
 """
@@ -186,8 +187,8 @@ def test_the_threshold_is_a_setting(photo_networks, tmp_path, threshold):
 
 
 @pytest.mark.parametrize('promised, runs', [(8, [8]), (1, [1, None]), (None, [None])])
-def test_a_video_never_reports_it(networks, monkeypatch, tmp_path, passes, promised, runs):
-    """Not even when the first pass took it for a single picture."""
+def test_a_video_does_not_report_it_beside_a_vehicle(networks, monkeypatch, tmp_path, passes, promised, runs):
+    """Not even when the first pass took it for a single picture, where it would be a finding."""
     networks()
     monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: promised)
     result = run_video(monkeypatch, tmp_path, [([CAR_ROW], [FAR_SMOKE])] * 8)
@@ -205,7 +206,7 @@ def test_a_video_that_yields_one_frame_is_judged_like_a_photo(networks, monkeypa
 
 
 def test_a_file_that_yields_more_frames_the_second_time_loses_it(networks, monkeypatch, tmp_path, passes):
-    """Set up for one picture, three came: several frames never have such a finding."""
+    """Set up for one picture, three came: the rule for a picture does not count for several."""
     networks()
     monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: 8)
     clip = scripted_clip(monkeypatch, tmp_path, [([CAR_ROW], [FAR_SMOKE])] * 3)
@@ -255,46 +256,67 @@ def test_the_picture_shows_the_smoke_and_no_vehicle_box(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# the web layer
+# the web layer: a photo has one row, a video one for each frame with such smoke
 # --------------------------------------------------------------------------- #
-def finding_result():
+VIDEO_FRAMES = (140, 145, 155)
+
+
+def finding_result(frames=VIDEO_FRAMES[:1]):
     out = fake_result()
     smoking = next(v for v in out['vehicles'] if v['smoke'])
     out['vehicles'] = [{**smoking, 'vehicle_type': 'unidentified', 'confidence': None, 'track_index': None,
-                        'crop_path': None}]
-    out.update(total_vehicles=0, avg_confidence=0.0, identified_vehicles=[],
+                        'crop_path': None, 'frame_number': frame, 'timestamp_seconds': frame / 25}
+                       for frame in frames]
+    out.update(total_vehicles=0, total_smoke=len(frames), avg_confidence=0.0, identified_vehicles=[],
+               severity_counts={'low': 0, 'moderate': 0, 'high': len(frames)},
                plate_run={'status': 'ran', 'reason': '', 'elapsed_s': 0.0},
                smoke_source={'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '',
                              'dbnet_stride': None, 'smoke_map_stride': 1})
     return out
 
 
-@pytest.fixture
-def analysis(auth_client, media_factory, fake_mlcore):  # noqa: F811
+@pytest.fixture(params=['photo', 'video'])
+def analysis(request, auth_client, media_factory, fake_mlcore):  # noqa: F811
     from analysis.models import AnalysisResult
 
-    fake_mlcore.analyze_media = FakePipeline(result_factory=finding_result)
-    picture = media_factory(auth_client.user, filename='photo.jpg', media_type='image', extension='jpg')
-    return AnalysisResult.objects.get(pk=start_analysis(auth_client, picture).json()['analysis_id'])
+    if request.param == 'photo':
+        fake_mlcore.analyze_media = FakePipeline(result_factory=finding_result)
+        media = media_factory(auth_client.user, filename='photo.jpg', media_type='image', extension='jpg')
+    else:
+        fake_mlcore.analyze_media = FakePipeline(result_factory=lambda: finding_result(VIDEO_FRAMES))
+        media = media_factory(auth_client.user)
+    return AnalysisResult.objects.get(pk=start_analysis(auth_client, media).json()['analysis_id'])
+
+
+def frames_of(analysis):
+    return list(VIDEO_FRAMES[:1] if analysis.media.media_type == 'image' else VIDEO_FRAMES)
 
 
 @pytest.mark.django_db
-def test_no_vehicle_and_one_smoke_region_are_stored(analysis):
-    assert (analysis.status, analysis.total_vehicles, analysis.total_smoke) == ('done', 0, 1)
+def test_no_vehicle_and_its_smoke_regions_are_stored(analysis):
+    frames = frames_of(analysis)
+    assert (analysis.status, analysis.total_vehicles, analysis.total_smoke) == ('done', 0, len(frames))
     assert (analysis.overall_severity, analysis.avg_confidence) == ('high', 0.0)
-    (row,) = analysis.vehicles.all()
-    assert (row.vehicle_type, row.confidence, row.crop_path, row.identified_vehicle) == ('unidentified', 0.0, '', None)
-    assert row.smoke_regions.count() == 1 and not analysis.identified_vehicles.exists()
+    assert analysis.severity_counts['high'] == len(frames)
+    rows = list(analysis.vehicles.all())
+    assert [(row.frame_number, row.timestamp_seconds) for row in rows] == [(f, pytest.approx(f / 25)) for f in frames]
+    for row in rows:
+        assert (row.vehicle_type, row.confidence, row.crop_path, row.identified_vehicle) == (
+            'unidentified', 0.0, '', None)
+        assert row.smoke_regions.count() == 1
+    assert not analysis.identified_vehicles.exists()
 
 
 @pytest.mark.django_db
 def test_the_api_names_it_and_claims_no_vehicle(auth_client, analysis):
     body = auth_client.get(f'/api/analysis/{analysis.pk}').json()
-    assert (body['total_vehicles'], body['total_smoke']) == (0, 1)
-    (row,) = body['vehicles']
-    assert (row['vehicle_type'], row['vehicle_type_label']) == ('unidentified', 'Vehicle not identified')
-    assert row['confidence'] is row['crop_path'] is row['identified_vehicle_id'] is None
-    assert row['smoke']['severity'] == 'high' and row['bounding_box'] and row['smoke']['mask_path']
+    frames = frames_of(analysis)
+    assert (body['total_vehicles'], body['total_smoke']) == (0, len(frames))
+    assert [row['frame_number'] for row in body['vehicles']] == frames and body['identified_vehicles'] == []
+    for row in body['vehicles']:
+        assert (row['vehicle_type'], row['vehicle_type_label']) == ('unidentified', 'Vehicle not identified')
+        assert row['confidence'] is row['crop_path'] is row['identified_vehicle_id'] is None
+        assert row['smoke']['severity'] == 'high' and row['bounding_box'] and row['smoke']['mask_path']
 
 
 @pytest.mark.django_db
@@ -315,8 +337,13 @@ def test_the_dashboard_counts_the_smoke_and_no_vehicle(auth_client, analysis):
 @pytest.mark.django_db
 def test_the_report_names_it_and_claims_no_vehicle(analysis):
     text = _report_text(analysis)
-    assert _in_pdf('Vehicle detections 0 Smoke regions 1', text)
-    assert _in_pdf('Vehicle not identified — 140 — HIGH 0.74', text), 'no plate and no confidence'
+    frames = frames_of(analysis)
+    assert _in_pdf(f'Vehicle detections 0 Smoke regions {len(frames)}', text)
+    if analysis.media.media_type == 'image':
+        assert _in_pdf('Vehicle not identified — 140 — HIGH 0.74', text), 'no plate and no confidence'
+    else:
+        for frame, time in zip(frames, ('5.6s', '5.8s', '6.2s')):
+            assert _in_pdf(f'Vehicle not identified — {frame} {time} — HIGH 0.74', text)
     assert _in_pdf('It is not counted as a vehicle detection.', text)
     assert not _in_pdf('No vehicles were detected', text) and not _in_pdf('No smoke was detected', text)
 

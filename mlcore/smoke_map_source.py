@@ -28,28 +28,47 @@ for the overlay (``mask_threshold`` in the record).  ``strength``, and rounded
 Stride, carry-over on skipped frames and helper boxes are those of
 :class:`mlcore.smoke_cver.RegionSource`.
 
-A photo can show smoke whose vehicle the detector missed.  When no vehicle and no helper
-box in it has smoke, :meth:`MapSource.unidentified` reports the strong regions that belong
-to no box, as one finding of a vehicle type of its own.  Videos never do.
+The detector can miss a vehicle that smokes.  When no vehicle and no helper box in a photo
+has smoke, :meth:`MapSource.unidentified` reports the strong regions that belong to no box, as
+one finding of a vehicle type of its own.  In a video :meth:`MapSource.free_regions` hands over
+the regions of every frame without a vehicle, and :mod:`mlcore.smoke_unowned` decides after the
+scan.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import cv2
 import numpy as np
 
 from .config import UNIDENTIFIED_VEHICLE_TYPE
 from .intensity import map_severity_score
-from .smoke_cver import GridFn, RegionSource, _region_crop
+from .smoke_cver import Box, GridFn, RegionSource, _region_crop
+from .smoke_unowned import FreeRegion
 
 
 def region_strength(values: np.ndarray, how: str) -> float:
     """Strength of a region from its patches: the highest (``"max"``) or the mean of the five highest."""
     highest = np.sort(values)[::-1]
     return float(highest[0] if how == "max" else highest[:5].mean())
+
+
+def _at_pixels(grid: np.ndarray, shape: Sequence[int]) -> np.ndarray:
+    """The map *grid*, one value per pixel of a frame of *shape*."""
+    return cv2.resize(grid, (int(shape[1]), int(shape[0])), interpolation=cv2.INTER_LINEAR)
+
+
+def _region_mask(region: Mapping[str, np.ndarray], pixels: np.ndarray) -> tuple[tuple[int, int, int, int], np.ndarray]:
+    """The crop box of *region*, and in it the map (*pixels*), zero outside the region."""
+    box, inside = _region_crop(region, *pixels.shape[:2])
+    return box, np.where(inside, pixels[box[1]:box[3], box[0]:box[2]], 0.0).astype(np.float32)
+
+
+def _outline(region: Mapping[str, np.ndarray]) -> Box:
+    return (float(region["x0"].min()), float(region["y0"].min()),
+            float(region["x1"].max()), float(region["y1"].max()))
 
 
 class MapSource(RegionSource):
@@ -61,6 +80,10 @@ class MapSource(RegionSource):
     def __init__(self, config: Any, grid_fn: GridFn, stride: int, one_frame: bool = False) -> None:
         self.rule = config.smoke_map_regions(one_frame)
         super().__init__(config, grid_fn, stride, self.rule.threshold, self.rule.min_blocks)
+        #: Whether this media has a use for :meth:`free_regions`, and what they last were:
+        #: (index of the frame, regions).
+        self._collects_free = not one_frame and config.smoke_map_unowned_min_strength > 0
+        self._free: tuple[int, list[FreeRegion]] = (-1, [])
 
     def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
         largest: dict[int, dict[str, Any]] = {}
@@ -74,7 +97,7 @@ class MapSource(RegionSource):
                 largest[owner] = region
         if not largest:
             return {}
-        pixels = self._pixels(working)
+        pixels = _at_pixels(self._grid, working.shape)
         return {owner: self._map_record(region, strongest[owner], pixels, detections[owner], working)
                 for owner, region in largest.items()}
 
@@ -95,24 +118,46 @@ class MapSource(RegionSource):
         if not regions:
             return None
         whole = {side: np.concatenate([region[side] for region in regions]) for side in ("x0", "y0", "x1", "y1")}
-        x, y = int(whole["x0"].min()), int(whole["y0"].min())
+        x0, y0, x1, y1 = _outline(whole)
+        x, y = int(x0), int(y0)
         return {
-            "bbox": {"x": x, "y": y, "w": math.ceil(whole["x1"].max()) - x, "h": math.ceil(whole["y1"].max()) - y},
+            "bbox": {"x": x, "y": y, "w": math.ceil(x1) - x, "h": math.ceil(y1) - y},
             "vehicle_type": UNIDENTIFIED_VEHICLE_TYPE,
             "confidence": None,
-            "smoke": self._map_record(whole, max(strengths), self._pixels(working), None, working),
+            "smoke": self._map_record(whole, max(strengths), _at_pixels(self._grid, working.shape), None, working),
         }
 
-    def _pixels(self, working: np.ndarray) -> np.ndarray:
-        """The map of the frame in hand, one value per pixel."""
-        h, w = working.shape[:2]
-        return cv2.resize(self._grid, (w, h), interpolation=cv2.INTER_LINEAR)
+    def free_regions(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
+                     index: int) -> list[FreeRegion]:
+        """The regions no helper box owns on a video frame without a vehicle; none on any other frame.
+
+        Call it after :meth:`analyze` and :meth:`analyze_helpers`.  They have no use for the map
+        on a frame without any box, so there it runs here.  A skipped frame (stride 2) takes over
+        the regions of the frame before, unchanged, if that had no vehicle either.
+        """
+        if detections or not self._collects_free:
+            return []
+        if self.stride > 1 and index % self.stride:
+            at, regions = self._free
+            return regions if at == index - 1 else []
+        if self.unowned is None:
+            self.unowned = self._regions(raw, working)
+        grid, shape = self._grid, working.shape[:2]
+        pixels = _at_pixels(grid, shape) if self.unowned else None
+        regions = []
+        for region in self.unowned:
+            strength = region_strength(region["values"], self.rule.score)
+            smoke = self._map_record(region, strength, pixels, None, working)
+            del smoke["mask"]           # up to the size of the picture: made again for the few that are reported
+            regions.append(FreeRegion(_outline(region), strength, smoke, shape,
+                                      lambda region=region: _region_mask(region, _at_pixels(grid, shape))[1]))
+        self._free = (index, regions)
+        return regions
 
     def _map_record(self, region: Mapping[str, np.ndarray], strength: float, pixels: np.ndarray,
                     detection: Mapping[str, Any] | None, working: np.ndarray) -> dict[str, Any]:
         """The smoke record of *region* on *detection*, with the map itself (*pixels*) as its mask."""
-        box, inside = _region_crop(region, *working.shape[:2])
-        mask = np.where(inside, pixels[box[1]:box[3], box[0]:box[2]], 0.0).astype(np.float32)
+        box, mask = _region_mask(region, pixels)
         return {
             **self._record(box, mask, self.block_threshold, strength, "smoke_map", detection, working),
             "mask_threshold": self.block_threshold,

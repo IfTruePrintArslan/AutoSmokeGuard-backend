@@ -142,22 +142,8 @@ class _Vehicle:
     def evidence(self) -> Track:
         """Its rows counted as the tracker counts those of one track."""
         track = Track(track_id=min(self.joints))
-        last, run = None, 0
         for step, (frame_index, hit) in sorted(self.seen.items()):
-            track.observations += 1
-            track.first_frame = frame_index if track.first_frame is None else track.first_frame
-            track.last_frame = frame_index
-            if hit is None:
-                run = 0
-            else:
-                intensity, strength = hit
-                run = run + 1 if last == step - 1 else 1
-                track.hits += 1
-                track.longest_run = max(track.longest_run, run)
-                track.peak_intensity = max(track.peak_intensity, intensity)
-                if strength is not None:
-                    track.strengths.append(strength)
-            last = step
+            track.add(step, frame_index, hit)
         return track
 
 

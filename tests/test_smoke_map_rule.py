@@ -25,7 +25,8 @@ from .test_smoke_map_gate import CAR_ROW, CAR_SMOKE, config, files, networks, sm
 #: The rule these tests are written for, whatever the shipped numbers are.
 RULE = {'smoke_map_region_threshold': 0.2, 'smoke_map_min_blocks': 2, 'smoke_map_score': 'max',
         'smoke_map_confirm_threshold': 0.0, 'smoke_map_min_hits': 4, 'smoke_map_min_run': 3,
-        'smoke_map_min_fraction': 0.30, 'smoke_map_min_strength': 0.772, 'smoke_map_strength_frames': 6}
+        'smoke_map_min_fraction': 0.30, 'smoke_map_min_strength': 0.772, 'smoke_map_strength_frames': 6,
+        'smoke_map_window_rows': 60, 'smoke_map_unowned_min_strength': 0.9}
 
 # 320x240 frames, next to CAR_ROW: a bus elsewhere, with a place for its smoke.
 BUS_ROW, BUS_SMOKE = (200, 100, 290, 180, 0.8, BUS), (224, 176, 272, 208)
@@ -87,6 +88,25 @@ def test_a_lasting_track_must_be_strong_enough_as_well(strengths, passes):
                                    *PersistenceRule(4, 3, 0.3, 0.772, 6)), 'strength alone is not enough'
 
 
+@pytest.mark.parametrize('rows, passes', [
+    ('.' * 42 + 'x' * 18, True), ('.' * 43 + 'x' * 17, False),              # 60 rows: as a whole
+    ('.' * 30 + 'x' * 10, False),                                           # fewer: never a part of them
+    ('.' * 82 + 'x' * 18, True), ('.' * 83 + 'x' * 17, False),              # 100 rows: the last 60 ...
+    ('x' * 18 + '.' * 82, True), ('x' * 17 + '.' * 83, False),              # ... or the first
+    ('.' * 20 + 'x' * 9 + '.' * 42 + 'x' * 9 + '.' * 20, True),             # 18 hits on exactly 60 rows
+    ('.' * 20 + 'x' * 9 + '.' * 43 + 'x' * 9 + '.' * 20, False),            # ... and on 61
+    ('.' * 40 + 'xx.' * 20, False),                                         # never three in a row
+    ('.' * 40 + 'xx ' * 20 + 'xxx', True), ('.' * 40 + 'xx ' * 20, False),  # nor with a frame without the vehicle between
+])
+def test_a_vehicle_seen_for_long_needs_the_hits_on_sixty_rows_in_a_row(rows, passes):
+    """``x``: smoke, ``.``: none, blank: a sampled frame on which the vehicle was not seen, which is no row."""
+    track = Track(0)
+    for step, row in enumerate(rows):
+        if row != ' ':
+            track.add(step, 5 * step, (0.5, 0.9) if row == 'x' else None)
+    assert track_is_persistent(track, 4, 3, 0.3, window_rows=60) is passes
+
+
 def test_the_tracker_keeps_the_strength_of_every_hit():
     tracker = VehicleTracker()
     box = {'bbox': {'x': 10, 'y': 10, 'w': 50, 'h': 50}}
@@ -122,7 +142,7 @@ def test_a_vehicle_must_smoke_long_and_strongly_enough(run, strengths, alarm):
     persistence = result['smoke_persistence']
     assert persistence['rule'] == {name.removeprefix('smoke_map_'): RULE[name] for name in (
         'smoke_map_min_hits', 'smoke_map_min_run', 'smoke_map_min_fraction', 'smoke_map_min_strength',
-        'smoke_map_strength_frames')}
+        'smoke_map_strength_frames', 'smoke_map_window_rows')}
     assert [t['strength'] for t in persistence['confirmed']] == ([pytest.approx(alarm)] if alarm else [])
     assert persistence['discarded_regions'] == (0 if alarm else hits)
 

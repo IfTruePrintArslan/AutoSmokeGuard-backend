@@ -66,6 +66,7 @@ __all__ = [
     "PersistenceRule",
     "Track",
     "VehicleTracker",
+    "frames_per_third",
     "iou",
     "mean_strength",
     "track_is_persistent",
@@ -85,6 +86,9 @@ TRACK_MAX_MISSED_FRAMES = 1
 
 #: Probabilities are kept this far from 0 and 1 before their logit is taken.
 _LOGIT_MARGIN = 1e-6
+
+#: A video that states more frames a second states something else.
+MAX_FRAME_RATE = 130.0
 
 
 def iou(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
@@ -116,8 +120,9 @@ def iou(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
 class Track:
     """One vehicle followed across sampled frames, and its smoke history.
 
-    Only counters, and one number per hit, are retained.  Nothing here holds a frame,
-    a crop or a mask, so a 300-frame clip with a hundred vehicles costs a few kilobytes.
+    Only counters and one or two numbers per observation are retained.  Nothing here holds
+    a frame, a crop or a mask, so a 300-frame clip with a hundred vehicles costs a few
+    hundred kilobytes.
     """
 
     track_id: int
@@ -134,6 +139,8 @@ class Track:
     strengths: list[float] = field(default_factory=list, repr=False)
     first_frame: int | None = None
     last_frame: int | None = None
+    #: Every observation: the tracker's step, and whether it fired.
+    rows: list[tuple[int, bool]] = field(default_factory=list, repr=False)
 
     # -- association bookkeeping (not part of the verdict) ------------------ #
     _last_box: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -144,6 +151,24 @@ class Track:
     def hit_fraction(self) -> float:
         """Share of this vehicle's observations that fired, in ``[0, 1]``."""
         return (self.hits / self.observations) if self.observations else 0.0
+
+    def add(self, step: int, frame_index: int, hit: tuple[float, float | None] | None) -> None:
+        """Count one observation; *hit*: its smoke's intensity, and strength where the source states one."""
+        self.observations += 1
+        self.first_frame = frame_index if self.first_frame is None else self.first_frame
+        self.last_frame = frame_index
+        self.rows.append((step, hit is not None))
+        if hit is None:
+            self._current_run = 0
+        else:
+            intensity, strength = hit
+            self.hits += 1
+            self._current_run = self._current_run + 1 if self._last_step == step - 1 else 1
+            self.longest_run = max(self.longest_run, self._current_run)
+            self.peak_intensity = max(self.peak_intensity, intensity)
+            if strength is not None:
+                self.strengths.append(float(strength))
+        self._last_step = step
 
     def as_dict(self) -> dict[str, Any]:
         """Plain-data summary, safe to log or serialise."""
@@ -261,35 +286,20 @@ class VehicleTracker:
         frame_index: int,
     ) -> None:
         """Fold one detection into *track*'s counters."""
-        contiguous = track._last_step == step - 1
-        smoke = detection.get("smoke")
-        fired = isinstance(smoke, Mapping)
-
-        track.observations += 1
-        if track.first_frame is None:
-            track.first_frame = frame_index
-        track.last_frame = frame_index
         vehicle_type = detection.get("vehicle_type")
         if vehicle_type:
             track.vehicle_type = str(vehicle_type)
-
-        if fired:
-            track.hits += 1
-            track._current_run = track._current_run + 1 if contiguous else 1
-            track.longest_run = max(track.longest_run, track._current_run)
+        smoke = detection.get("smoke")
+        hit = None
+        if isinstance(smoke, Mapping):
             try:
                 intensity = float(smoke.get("intensity") or 0.0)
             except (TypeError, ValueError):
                 intensity = 0.0
-            track.peak_intensity = max(track.peak_intensity, intensity)
-            if smoke.get("strength") is not None:
-                track.strengths.append(float(smoke["strength"]))
-        else:
-            track._current_run = 0
-
+            hit = (intensity, smoke.get("strength"))
+        track.add(step, frame_index, hit)
         if box is not None:
             track._last_box = box
-        track._last_step = step
 
     @staticmethod
     def _box_of(detection: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -316,10 +326,17 @@ class PersistenceRule(NamedTuple):
     #: Not asked at 0.
     min_strength: float = 0.0
     strength_frames: int = 0
+    #: Rows in a row the first three are asked of; 0: of all.
+    window_rows: int = 0
 
     def as_dict(self) -> dict[str, int | float]:
-        """Plain data, without the strength condition where it is not asked."""
-        return dict(zip(self._fields, self if self.min_strength > 0 else self[:3]))
+        """Plain data, without the strength condition and the window where they are not asked."""
+        out = self._asdict()
+        if self.min_strength <= 0:
+            del out["min_strength"], out["strength_frames"]
+        if self.window_rows <= 0:
+            del out["window_rows"]
+        return out
 
 
 def track_is_persistent(
@@ -329,6 +346,7 @@ def track_is_persistent(
     min_fraction: float,
     min_strength: float = 0.0,
     strength_frames: int = 0,
+    window_rows: int = 0,
 ) -> bool:
     """Is *track*'s smoke evidence persistent enough to be believed?
 
@@ -349,15 +367,52 @@ def track_is_persistent(
       *strength_frames* strongest frames.  For a source whose hits are regions of
       any strength (the smoke map): it rejects the vehicle with a faint region on
       many frames.  Not asked at 0, nor of a track without strengths: when a source
-      fails part-way, the hits come from the path that took over.
+      fails part-way, the hits come from the path that took over.  It is asked of the whole
+      track, whatever *window_rows* is.
+
+    With *window_rows*, a track of more rows needs the first three on some stretch of that many
+    in a row: a vehicle that smokes for ten seconds and is then seen for a minute
+    without smoke still smoked.  A shorter track is judged as a whole, never on the rows so
+    far.
     """
-    return (
-        track.hits >= int(min_hits)
-        and track.longest_run >= int(min_run)
-        and track.hit_fraction >= float(min_fraction)
-        and (min_strength <= 0 or not track.strengths
-             or mean_strength(track.strengths, strength_frames) >= float(min_strength))
+    if window_rows > 0 and len(track.rows) > window_rows:
+        counts_hold = any(_counts_hold(track.rows[start:start + window_rows], min_hits, min_run, min_fraction)
+                          for start in range(len(track.rows) - window_rows + 1))
+    else:
+        counts_hold = (
+            track.hits >= int(min_hits)
+            and track.longest_run >= int(min_run)
+            and track.hit_fraction >= float(min_fraction)
+        )
+    return counts_hold and (
+        min_strength <= 0 or not track.strengths
+        or mean_strength(track.strengths, strength_frames) >= float(min_strength)
     )
+
+
+def _counts_hold(rows: Sequence[tuple[int, bool]], min_hits: int, min_run: int, min_fraction: float) -> bool:
+    """The conditions on the number of hits for these *rows* of a track alone (:attr:`Track.rows`)."""
+    hits = run = longest = 0
+    last = None
+    for step, hit in rows:
+        run = (run + 1 if last == step - 1 else 1) if hit else 0
+        longest = max(longest, run)
+        hits += hit
+        last = step
+    return hits >= int(min_hits) and longest >= int(min_run) and hits / len(rows) >= float(min_fraction)
+
+
+def frames_per_third(fps: float | None, sample_rate: int) -> int:
+    """How many sampled frames a third of a second has: 1 at 15 fps for every 5th frame, 2 at 25 and 30, 4 at 60.
+
+    What was measured on one sampled frame in a third of a second needs as many times more
+    frames where they lie closer.  A frame rate that cannot be one (some containers state
+    1000) counts as 25, as for a video that states none.
+    """
+    fps = float(fps or 0.0)
+    if not 0.1 < fps <= MAX_FRAME_RATE:
+        fps = 25.0
+    return max(1, math.floor(fps / (3 * max(1, int(sample_rate))) + 0.5))
 
 
 def persistent_tracks(tracks: Iterable[Track], *rule: float) -> list[Track]:

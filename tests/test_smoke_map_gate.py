@@ -312,7 +312,7 @@ def test_a_photo_without_the_map_gets_the_shipped_path(photo_networks, networks,
 STRICT_PHOTOS = {'smoke_map_photo_confirm_threshold': 0.95}    # the scripted smoke has 0.9
 ALIKE = {f'smoke_map{kind}_{name}': value for kind in ('', '_photo') for name, value in {
     'region_threshold': 0.3, 'min_blocks': 2, 'score': 'max', 'confirm_threshold': 0.4}.items()}
-ALIKE['smoke_map_photo_unowned_threshold'] = 0                 # videos have no such thing
+ALIKE.update(smoke_map_photo_unowned_threshold=0, smoke_map_unowned_min_strength=0)       # each has a rule of its own
 
 
 @pytest.fixture

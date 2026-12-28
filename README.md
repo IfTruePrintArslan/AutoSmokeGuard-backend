@@ -77,7 +77,7 @@ the API hand out the same identifier it stores).
 | `accounts_password_reset_token` | `PasswordResetToken` | `token_id` (UUID PK), `token` (64-hex, unique), `expires_at`, `used` | FK → `User` |
 | `uploads_media` | `UploadedMedia` | `media_id` (UUID PK), `filename`, `format`, `media_type`, `size_bytes`, `upload_timestamp`, `file`/`file_path`, `width`, `height`, `duration_seconds`, `checksum` | FK → `User` |
 | `analysis_result` | `AnalysisResult` | `analysis_id` (UUID PK), `status` (`pending`\|`queued`\|`running`\|`done`\|`failed`\|`cancelled`), `progress`, `stage`, `start_time`, `end_time`, `cancel_requested_at`, `total_vehicles`, `total_smoke`, `frames_processed`, `avg_confidence`, `overall_severity`, `severity_counts` (JSON), `settings_snapshot` (JSON), `preview_path` | FK → `UploadedMedia`, FK → `User` (denormalised — see below) |
-| `analysis_detected_vehicle` | `DetectedVehicle` | `vehicle_id` (UUID PK), `vehicle_type` (`car`\|`truck`\|`bus`\|`motorcycle`; `vehicle`: type not certain; `unidentified`: smoke in a photo without a detected vehicle, see "Smoke map"), `bounding_box` (JSON), `confidence`, `frame_number`, `timestamp_seconds`, `crop_path` | FK → `AnalysisResult` |
+| `analysis_detected_vehicle` | `DetectedVehicle` | `vehicle_id` (UUID PK), `vehicle_type` (`car`\|`truck`\|`bus`\|`motorcycle`; `vehicle`: type not certain; `unidentified`: smoke without a detected vehicle, see "Smoke map"), `bounding_box` (JSON), `confidence`, `frame_number`, `timestamp_seconds`, `crop_path` | FK → `AnalysisResult` |
 | `analysis_smoke_region` | `SmokeRegion` | `smoke_id` (UUID PK), `mask_path`, `mask_box`, `intensity` (the severity score, 0-1, that `severity` is banded from), `severity`, `confidence`, `area_ratio`, `opacity` | FK → `DetectedVehicle` |
 | `reports_generated_report` | `GeneratedReport` | `report_id` (UUID PK), `report_path`, `generated_at`, `page_count`, `file_size_bytes` | O2O → `AnalysisResult` |
 | `sysconfig_system_setting` | `SystemSetting` | singleton (`pk=1`): upload policy (`allowed_image_formats`, `allowed_video_formats`, `max_upload_mb`, `max_video_seconds`), model thresholds (`confidence_threshold`, `smoke_mask_threshold`), severity banding (`severity_low_max`, `severity_moderate_max`), `frame_sample_rate`, `auto_generate_pdf`, `updated_at`, `updated_by` | FK → `User` (`updated_by`, nullable) |
@@ -493,10 +493,15 @@ In a video **a vehicle smokes** when both hold:
 
 - *persistence*: it has a region on at least 4 frames, 3 of them in a row, and on at
   least 30 % of the frames it is seen in (`smoke_map_min_hits`, `_min_run`,
-  `_min_fraction`; the values of the other detectors);
-- *strength*: the mean over its 6 strongest frames, averaged as logits, is at least
-  0.772 (`smoke_map_min_strength`, `smoke_map_strength_frames`; over all its frames
-  with a region if there are fewer than 6).
+  `_min_fraction`; the values of the other detectors). A vehicle seen on more than 60
+  sampled frames (12 seconds at 25 frames a second) needs that on some 60 of them in a
+  row (`smoke_map_window_rows`), so that a long drive without smoke does not hide ten
+  seconds with it;
+- *strength*: the mean over its strongest frames, averaged as logits, is at least 0.85
+  (`smoke_map_min_strength`). These are 6 frames where three a second are sampled
+  (`smoke_map_strength_frames`) and as many times more where they lie closer: 12 at 25
+  or 30 frames a second, of which every fifth is sampled, and 24 at 60. If the vehicle has
+  fewer frames with a region, it is the mean over all of them.
 
 Only these vehicles keep their smoke in the result, get a plate reading and count for
 the severity. A region of another vehicle can be as faint as 0.2 and says nothing by
@@ -509,19 +514,32 @@ strength.
 (`smoke_map_photo_*`), because one look has to decide: a region from P ≥ 0.3 on is smoke
 when the mean of its five highest patches is at least 0.44.
 
-The detector can miss the vehicle altogether. So if no vehicle and no helper box in a photo
-has smoke, the regions that belong to no box count as well, from a strength of 0.60 on
-(`smoke_map_photo_unowned_threshold`, 0 switches it off). Together they are **one finding of
-the type `unidentified`, "Vehicle not identified"**: a row in `vehicles` with the box around
-the smoke, without a detector confidence, a crop or a plate reading. It is a smoke region and
-not a detected vehicle: `total_smoke` and the severity count it, `total_vehicles`, the
+**Smoke without a vehicle.** The detector can miss the vehicle altogether. So if no vehicle
+and no helper box in the photo or video has smoke, smoke that belongs to no box can count
+as well. It is then **one finding of the type `unidentified`, "Vehicle not identified"**:
+
+- *in a photo*, all regions that belong to no box and have a strength of at least 0.60,
+  together (`smoke_map_photo_unowned_threshold`, 0 switches it off);
+- *in a video*, regions on the sampled frames without any vehicle box, followed over time
+  (`mlcore/smoke_unowned.py`). A region continues one from up to three sampled frames
+  before if the two overlap or lie close together. What has 4 regions this way, 3 of them
+  on frames in a row, and a strength of at least 0.90 over its strongest ones is smoke
+  (`smoke_map_unowned_min_strength`, 0 switches it off): more than a vehicle needs, because
+  no vehicle supports it. Frames with a vehicle box are left out, because there loose
+  smoke is nearly always that vehicle's.
+
+The finding is a row in `vehicles` with the box around the smoke, without a detector
+confidence, a crop or a plate reading; in a video it is one such row for every sampled
+frame with a region of it. It is smoke and not a detected vehicle: `total_smoke` and the
+severity count its rows as they count the rows of a smoking vehicle, `total_vehicles`, the
 average confidence and the dashboard's vehicle numbers do not, so "0 vehicles, 1 smoke
-region" is a valid result. Videos never have it.
+region" is a valid result. If the map fails during a run, a video has no such finding.
 
 The map runs on every sampled frame on a GPU (mps/cuda) and on every other one on
 CPU, where a vehicle on the skipped frame keeps the previous frame's region if its box
 overlaps a vehicle that had one with IoU ≥ 0.3 (`MLConfig.smoke_map_stride`,
-`ASG_SMOKE_MAP_STRIDE=1|2|auto`).
+`ASG_SMOKE_MAP_STRIDE=1|2|auto`), and a skipped frame without a vehicle the previous
+frame's regions if that had none either.
 
 **The vehicles** are found by `ml_assets/yolo11s.pt` instead of the default `yolo11n.pt`
 (`smoke_map_yolo_weights`): smoke needs a vehicle box to belong to, and the larger model
