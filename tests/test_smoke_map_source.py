@@ -11,9 +11,10 @@ import numpy as np
 import pytest
 
 from mlcore import pipeline as P
-from mlcore.annotate import draw
+from mlcore.annotate import draw_findings
 from mlcore.config import MLConfig
-from mlcore.intensity import classify_severity, extract_features, map_severity_score
+from mlcore.intensity import classify_severity, cut_score, extract_features, map_severity_score
+from mlcore.pictures import findings
 from mlcore.smoke_cver import CVerSource, RegionSource, block_regions
 from mlcore.smoke_map_source import MapSource, region_strength
 
@@ -132,15 +133,23 @@ def test_a_region_no_vehicle_owns_is_nobodys_smoke():
 
 
 @pytest.mark.parametrize('small, large', [(0.9, 0.5), (0.5, 0.9)])
-def test_of_two_regions_the_largest_is_drawn_and_the_strongest_counts(small, large):
+@pytest.mark.parametrize('confirm', [0, 0.6], ids=['both are smoke', 'the faint one alone is none'])
+def test_all_regions_of_a_vehicle_are_drawn_and_the_strongest_counts(small, large, confirm):
     truck = det(10, 30, 140, 150)
     grid = np.maximum(plume(small, small, row=2), plume(large, large, large, large, row=6))
-    record = analyze(source(grid)[0], [truck])[0]
-    assert record['confidence'] == pytest.approx(0.9) and record['roi']['y'] > 90
-    assert record['mask'].max() == pytest.approx(large, rel=0.05), 'between the patch centres it is a little lower'
-    # one of them is no smoke: the other is left
-    record = analyze(source(grid, smoke_map_confirm_threshold=0.6)[0], [truck])[0]
-    assert record['confidence'] == pytest.approx(0.9) and (record['roi']['y'] < 40) is (small > large)
+    record = analyze(source(grid, smoke_map_confirm_threshold=confirm)[0], [truck])[0]
+    assert [record['confidence'], record['strength']] == pytest.approx([0.9, 0.9])
+    shown = whole(record) >= record['mask_threshold']
+    assert shown[40, 40:56].all() and shown[104, 40:88].all() and not shown[64:80].any()
+    assert analyze(source(grid, smoke_map_confirm_threshold=0.95)[0], [truck]) == {}, 'none of them is smoke'
+
+
+def test_the_severity_is_that_of_all_regions_together():
+    truck = det(10, 30, 140, 150)
+    upper, lower = plume(0.7, 0.7, row=2), plume(0.7, 0.7, 0.7, 0.7, row=6)
+    one, other, both = (analyze(source(grid)[0], [truck])[0] for grid in (upper, lower, np.maximum(upper, lower)))
+    pixels = [record['features']['mask_pixels'] for record in (one, other, both)]
+    assert pixels[2] == pixels[0] + pixels[1] and both['intensity'] > max(one['intensity'], other['intensity'])
 
 
 def test_every_vehicle_gets_its_own_region():
@@ -176,11 +185,18 @@ def test_no_second_network_judges_the_regions():
 # --------------------------------------------------------------------------- #
 # the record
 # --------------------------------------------------------------------------- #
+def whole(record, shape=FRAME_IMG.shape):
+    """The record's mask at its place in the picture, zero around it."""
+    out, roi = np.zeros(shape[:2], np.float32), record['roi']
+    out[roi['y']:roi['y'] + roi['h'], roi['x']:roi['x'] + roi['w']] = record['mask']
+    return out
+
+
 def test_the_record_has_the_fields_of_the_other_paths():
     other = analyze(CVerSource(MLConfig(enhance=False).validate(), ScriptedSegmenter([0.9]), lambda raw: PLUME, 1))[0]
     record = analyze(source(PLUME)[0])[0]
     assert set(record) == {*other, 'mask_threshold', 'strength'}
-    assert record['source'] == 'smoke_map' and record['roi'] == other['roi']
+    assert record['source'] == 'smoke_map'
     assert record['severity'] in {'low', 'moderate', 'high'} and 0 <= record['intensity'] <= 1
     assert record['mask'].dtype == np.float32
 
@@ -196,15 +212,17 @@ def between_patches(grid, h, w):
             + a * ((1 - b) * grid[np.ix_(r + 1, c)] + b * grid[np.ix_(r + 1, c + 1)]))
 
 
-def on_a_patch_of(region, h, w):
-    """Per pixel: ``(surely on the region, surely off it)``; a patch edge may fall up to a pixel either way."""
+def beside_a_patch_of(region, h, w):
+    """Per pixel: is a patch of the region among the four it lies between?  ``(surely, surely not)``,
+    since the lines between the patch centres may fall up to a pixel either way."""
     rows, cols = region.shape
     near = []
     for dy in (-1, 0, 1):
         for dx in (-1, 0, 1):
-            r = np.clip((np.arange(h) + 0.5 + dy) * rows / h, 0, rows - 1).astype(int)
-            c = np.clip((np.arange(w) + 0.5 + dx) * cols / w, 0, cols - 1).astype(int)
-            near.append(region[np.ix_(r, c)])
+            r = np.floor((np.arange(h) + 0.5 + dy) * rows / h - 0.5).astype(int)
+            c = np.floor((np.arange(w) + 0.5 + dx) * cols / w - 0.5).astype(int)
+            near.append(np.any([region[np.ix_(np.clip(r + down, 0, rows - 1), np.clip(c + right, 0, cols - 1))]
+                                for down in (0, 1) for right in (0, 1)], axis=0))
     return np.all(near, axis=0), ~np.any(near, axis=0)
 
 
@@ -212,7 +230,7 @@ def on_a_patch_of(region, h, w):
     (303, 441, 38, 56), (726, 1280, 32, 56), (480, 270, 56, 32), (2743, 3840, 40, 56), (197, 331, 33, 56),
     (480, 854, 31, 56),
 ], ids=str)
-def test_the_mask_is_the_map_between_its_patches_and_zero_outside_the_region(h, w, rows, cols):
+def test_the_mask_is_the_map_as_far_as_it_falls_through_the_threshold_and_zero_beyond(h, w, rows, cols):
     grid = np.random.RandomState(4).uniform(0, 0.25, (rows, cols)).astype(np.float32)
     grid[10:16, 20:27] = np.random.RandomState(5).uniform(0.35, 0.95, (6, 7))
     grid[12, 27] = 0.32                                        # one patch sticks out
@@ -220,16 +238,36 @@ def test_the_mask_is_the_map_between_its_patches_and_zero_outside_the_region(h, 
     frame = np.full((h, w, 3), 120, np.uint8)
     record = analyze(source(grid)[0], [truck], frame)[0]
 
-    roi, mask = record['roi'], record['mask']
-    assert mask.shape == (roi['h'], roi['w'])
+    roi = record['roi']
+    assert record['mask'].shape == (roi['h'], roi['w'])
     assert 0 <= roi['x'] and roi['x'] + roi['w'] <= w and 0 <= roi['y'] and roi['y'] + roi['h'] <= h
-    whole = np.zeros((h, w), np.float32)
-    whole[roi['y']:roi['y'] + roi['h'], roi['x']:roi['x'] + roi['w']] = mask
-    on, off = on_a_patch_of(grid >= 0.3, h, w)
-    assert on.sum() > 0.5 * (whole > 0).sum() > 0 and off.sum() > 0.9 * (whole == 0).sum()
-    np.testing.assert_allclose(whole[on], between_patches(grid, h, w)[on], atol=2e-3)
-    assert not whole[off].any()
+    shown, smooth = whole(record, (h, w)), between_patches(grid, h, w)
+    near, off = beside_a_patch_of(grid >= 0.3, h, w)
+    assert near.sum() > 0.8 * (shown > 0).sum() > 0 and off.sum() > 0.9 * (shown == 0).sum()
+    np.testing.assert_allclose(shown[near], smooth[near], atol=2e-3)
+    assert not shown[off].any()
+    # So its outline is the smooth line where the map falls through the threshold, without the steps of the patches.
+    clear = np.abs(smooth - 0.3) > 3e-3
+    np.testing.assert_array_equal((shown >= 0.3)[clear], (smooth >= 0.3)[clear])
     assert record['confidence'] == pytest.approx(float(np.sort(grid.ravel())[-5:].mean()), abs=1e-5)
+
+
+@pytest.mark.parametrize('row, column, edge', [(0, 4, np.s_[0, 72:88]), (9, 4, np.s_[-1, 72:88]),
+                                               (4, 0, np.s_[72, 0]), (4, 8, np.s_[72, -1])], ids=str)
+def test_smoke_at_the_edge_of_the_picture_is_drawn_up_to_the_edge(row, column, edge):
+    record = analyze(source(plume(0.8, 0.8, row=row, column=column))[0], [det(8 * column, 10, 150, 150)])[0]
+    assert (whole(record)[edge] >= 0.3).all()
+
+
+def test_a_region_beside_another_vehicles_is_not_drawn_with_it():
+    """The mask may reach half a patch further than the region, but not onto the patches of the next one."""
+    grid = np.zeros(GRID_SHAPE, np.float32)
+    grid[3:6, 2:4], grid[3:6, 5:7] = 0.9, 0.8                       # one clean patch between them
+    left, right = det(24, 30, 62, 110), det(82, 30, 120, 110)
+    out = analyze(source(grid)[0], [left, right])
+    left, right = whole(out[0]) >= 0.3, whole(out[1]) >= 0.3
+    assert left.any() and right.any() and not left[:, 80:].any() and not right[:, :64].any()
+    assert not (left & right).any()
 
 
 def test_faint_regions_are_measured_and_drawn_at_the_region_threshold():
@@ -239,16 +277,12 @@ def test_faint_regions_are_measured_and_drawn_at_the_region_threshold():
     assert record['mask'].max() < 0.5 and record['mask_threshold'] == 0.3
     assert record['area_ratio'] > 0.1 and record['opacity'] > 0 and record['intensity'] > 0
 
-    vehicle = {**TRUCK, 'smoke': record}
-    (drawable,) = P._drawable([vehicle])
+    (drawable,) = P._drawable([{**TRUCK, 'smoke': record}])
     assert drawable['smoke']['mask_threshold'] == 0.3 and drawable['smoke']['mask'].dtype == np.uint8
-    roi = record['roi']
-    inside = np.s_[roi['y'] + 5:roi['y'] + roi['h'] - 5, roi['x'] + 12:roi['x'] + roi['w'] - 12]
-    clean = draw(FRAME_IMG, [{**TRUCK, 'smoke': None}])
-    shown = draw(FRAME_IMG, [drawable], mask_threshold=0.5)
-    hidden = draw(FRAME_IMG, [{**drawable, 'smoke': {**drawable['smoke'], 'mask_threshold': None}}], mask_threshold=0.5)
-    assert np.any(shown[inside] != hidden[inside])
-    assert clean.shape == shown.shape
+    middle = np.s_[40, 40:72]                                       # of the three patches
+    assert (draw_findings(FRAME_IMG, findings([drawable], {}))[middle] != FRAME_IMG[middle]).any(axis=1).all()
+    drawable['smoke']['mask_threshold'] = None
+    assert np.array_equal(draw_findings(FRAME_IMG, findings([drawable], {}))[middle], FRAME_IMG[middle])
 
 
 def test_the_other_paths_draw_at_the_configured_threshold():
@@ -256,12 +290,24 @@ def test_the_other_paths_draw_at_the_configured_threshold():
     assert 'mask_threshold' not in drawable['smoke']
 
 
+def own_patches(record, *patches):
+    """The record's mask on the pixels of these patches only: what its severity is measured on."""
+    out, shown = np.zeros(FRAME_IMG.shape[:2], np.float32), whole(record)
+    for pixels in patches:
+        out[pixels] = shown[pixels]
+    return out
+
+
 def test_the_severity_of_a_region_is_the_map_s_own():
-    """Of the mask from the region threshold on, against the owner's box; not of the detector's confidence."""
+    """Of the map on the region's own patches from the region threshold on, against the owner's box; not of
+    the wider mask that is drawn, nor of the detector's confidence."""
     grid = plume(0.6, 0.9, 0.9, 0.7)
     record = analyze(source(grid)[0])[0]
-    features = extract_features(record['mask'], np.zeros((*record['mask'].shape, 3), np.uint8), binarise_at=0.3)
-    assert record['intensity'] == map_severity_score(features, TRUCK, FRAME_IMG.shape) > 0
+    measured = own_patches(record, np.s_[32:48, 32:96])
+    assert (measured >= 0.3).sum() < (record['mask'] >= 0.3).sum()
+    features = extract_features(measured, np.zeros((*measured.shape, 3), np.uint8), binarise_at=0.3)
+    score = map_severity_score(features, TRUCK, FRAME_IMG.shape)
+    assert record['intensity'] == cut_score(score, 0.5, 0.65) > 0 and abs(record['intensity'] - score) < 0.01
     assert record['severity'] == classify_severity(record['intensity'], 0.5, 0.65)
     unsure = analyze(source(grid)[0], [{**TRUCK, 'confidence': 0.1}])[0]
     assert unsure['intensity'] == record['intensity']

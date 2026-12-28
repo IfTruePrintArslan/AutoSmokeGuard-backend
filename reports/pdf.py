@@ -1528,7 +1528,7 @@ def _disclaimer_section(analysis):
     styles = _styles()
     # The two formulas of mlcore.intensity.
     if _smoke_detector_name(analysis, '') == _SMOKE_MAP_NAME:
-        score = 'combines how dense the smoke is with how large it is, in the picture or beside its vehicle'
+        score = 'combines how dense the smoke is with how large it is, in the picture and beside its vehicle'
     else:
         score = 'is the vehicle detector’s confidence multiplied by the plume’s size and darkness'
     text = (

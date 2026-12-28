@@ -142,13 +142,14 @@ def test_every_number_is_a_setting(run, setting, strengths, alarm):
 
 
 def test_a_vehicles_strength_on_a_frame_is_that_of_its_strongest_region(run):
-    """A large faint region and a small strong one: the large one is drawn, the strong one counts."""
+    """A large faint region and a small strong one: both are drawn, the strong one counts."""
     small = (32, 48, 64, 64, 0.9)
     result = run([([CAR_ROW], [(*CAR_SMOKE, 0.3), small])] * 8)
     (track,) = result['smoke_persistence']['confirmed']
     assert track['strength'] == pytest.approx(0.9) and result['total_smoke'] == 8
     smoke = result['vehicles'][0]['smoke']
-    assert smoke['confidence'] == pytest.approx(0.9) and smoke['mask_box']['y'] > 90
+    assert smoke['confidence'] == pytest.approx(0.9)
+    assert smoke['mask_box']['y'] < 50 and smoke['mask_box']['y'] + smoke['mask_box']['height'] > 120
 
 
 def test_the_other_sources_have_no_strength_condition(run):
@@ -169,16 +170,17 @@ def car_and_bus(bus_strengths):
 
 @pytest.mark.parametrize('helper_boxes', ['auto', 'off'])
 def test_the_single_hits_of_another_vehicle_are_dropped(run, monkeypatch, tmp_path, helper_boxes):
-    drawn, draw = [], P.draw
-    monkeypatch.setattr(P, 'draw', lambda frame, vehicles, **k: drawn.append(vehicles) or draw(frame, vehicles, **k))
+    drawn, draw = [], P.draw_findings
+    monkeypatch.setattr(P, 'draw_findings', lambda frame, vehicles, **k: (
+        drawn.append(vehicles) or draw(frame, vehicles, **k)))
     frames = car_and_bus([0, 0, 0.9, 0, 0.3, 0.3, 0, 0])
     result = run(frames, smoke_helper_boxes=helper_boxes)
     assert set(smoking(result)) == {(0, 'car')} and result['total_smoke'] == 8
     assert result['smoke_persistence']['discarded_regions'] == 3
     assert result['total_vehicles'] == 16 and len(result['identified_vehicles']) == 2, 'the bus itself stays'
     assert files(tmp_path / 'out') == written(result), 'its mask files are gone'
-    shown = {(v['vehicle_type'], v['smoke'] is not None) for vehicles in drawn for v in vehicles}
-    assert shown == {('car', True), ('bus', False)}
+    shown = {(v['name'], bool(v['smoke'])) for vehicles in drawn for v in vehicles}
+    assert shown == {('Car 1', True), ('Bus', False)}
 
     before = run(frames, 'before', smoke_source='cver')
     assert set(smoking(before)) == {(0, 'car'), (1, 'bus')}, 'the other sources judge the clip'

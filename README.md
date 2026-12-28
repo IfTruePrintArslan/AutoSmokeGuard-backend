@@ -314,8 +314,8 @@ find smoke regions and give each to one vehicle →
 score severity (with the smoke map how dense and how large the smoke is, without it
 detector confidence × plume size and darkness; bands from
 `SystemSetting.severity_low_max` / `severity_moderate_max`, edges inclusive) →
-write annotated artifacts (crops, masks, up to 12 annotated frames, one preview
-image). In a video, smoke counts only on a vehicle that shows it long enough
+write annotated artifacts (crops, masks, up to 12 annotated frames, the first of them
+as the preview image too). In a video, smoke counts only on a vehicle that shows it long enough
 (the persistence rule: 4 hits, a run of 3, 30 % of the track's frames).
 Progress is reported at 5 (loading), 15 (detecting), 40→72 (segmenting,
 scaled across the frame loop), 75 (aggregating), 76→88 (reading plates, one
@@ -485,9 +485,10 @@ network has to confirm its regions. Per frame (`mlcore/smoke_map_source.py`):
 3. A region's *strength* is its highest patch (`smoke_map_score`), a vehicle's strength
    on a frame that of its strongest region. Every region counts, however faint
    (`smoke_map_confirm_threshold` is 0): the frames together decide, below.
-4. Of several regions of one vehicle the largest is drawn and measured. Its **mask is
-   the map itself**, interpolated between the patches and zero outside the region, so
-   the overlay and the mask PNG show what fired, and the severity is measured on it.
+4. All regions of a vehicle are its smoke on that frame, drawn and measured together.
+   The **mask is the map itself**, interpolated between the patches as far out as it
+   falls through the region threshold, so the overlay and the mask PNG show what fired,
+   with a smooth outline. The severity is measured on the patches of the regions alone.
 
 In a video **a vehicle smokes** when both hold:
 
@@ -531,13 +532,29 @@ committed. The other two smoke detectors keep `yolo11n`, which they were measure
 and so does the map if `yolo11s.pt` is missing or does not load. A detector named in the
 request (`settings.model`) is used as it is.
 
+**The list and the pictures** (they never change whether there is an alarm):
+
+- *One vehicle, one entry.* A vehicle that the detector boxed twice, or that the tracker
+  lost and found again, is several tracks. `joined_tracks` in `mlcore/listing.py` lists
+  them as one, a clean track of a smoking vehicle too, with the best plate reading of
+  all and the picture of the strongest frame.
+- *The first picture*, which is the preview as well, is the frame with the highest severity
+  score; between equal ones the frame with more smoke. After it comes the best frame of
+  every other smoking vehicle (`mlcore/pictures.py`).
+- *On the pictures* (`draw_findings` in `mlcore/annotate.py`) a vehicle has the name it has
+  on the result page and its severity on that frame, "Truck 1: HIGH 0.82". Specks of a few
+  patches beside a plume are left out of the drawing; they are in the mask and in the score.
+- *One number everywhere.* The stored score has the two decimals that are shown, cut and not
+  rounded (`cut_score`), so the number and the band agree in the picture, on the page and
+  in the PDF.
+
 *What to know about it.*
 - **Severity** has a formula of its own (`map_severity_score` in `mlcore/intensity.py`):
-  the mean of the map inside the region, and the region's size in the picture or beside
-  its vehicle's box, whichever is more. The bands stay the admin's. On 942 photo and 229
-  video regions graded by eye as faint, clear or thick it picks the right band for 59 %
-  and 55 % (mean over the grades; the formula of the other detectors 30 % and 31 %, two
-  people agree on 72 %). Faint smoke comes out as "moderate" more often than as "low".
+  how large the smoke is in the picture and beside its vehicle's box, and how sure the map
+  is of it, which it is less of thin smoke. The bands stay the admin's. On 1058 photo and 229
+  video regions graded by eye as faint, clear or thick it picks the right band for 55 % and
+  58 % (mean over the grades; the formula of the other detectors for about 30 %, two people
+  agree on 72 %). Faint smoke in a photo comes out as "moderate" more often than as "low".
 - **Painted smoke is no smoke to it.** The smoking files in `sample_media/` are clean
   photographs with computer-made plumes; the map gives those at most 0.02, reports no
   smoke, and the self-test fails on them (`ASG_SMOKE_SOURCE=cver` or `unet` passes). On
