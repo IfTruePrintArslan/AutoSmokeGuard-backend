@@ -79,7 +79,7 @@ def test_the_settings():
     assert (cfg.smoke_map_unowned_min_strength, cfg.smoke_map_window_rows) == (0.999, 0)
     assert MLConfig(smoke_map_unowned_min_strength=-1).validate().smoke_map_unowned_min_strength == 0.0
     shipped = MLConfig().validate()
-    assert 0 < shipped.smoke_map_min_strength < shipped.smoke_map_unowned_min_strength
+    assert 0 < shipped.smoke_map_unowned_min_strength < 1
 
 
 # --------------------------------------------------------------------------- #
@@ -325,7 +325,9 @@ def test_a_video_whose_vehicle_nobody_found(run, tmp_path):  # noqa: F811
     assert (persistence['tracked_vehicles'], persistence['confirmed_vehicles']) == (0, 0)
     assert persistence['unidentified'] == {'min_strength': 0.9, 'rows_reported': 5,
                                            'strength': pytest.approx(mean_strength(STRENGTHS, 6))}
-    assert result['annotated_frames'] == [f'frames/frame_{i:06d}.jpg' for i in (3, 4, 5, 2, 1)], 'the strongest first'
+    assert [row['smoke']['intensity'] for row in result['vehicles']] == [0.32, 0.33, 0.34, 0.33, 0.33]
+    assert result['annotated_frames'] == [f'frames/frame_{i:06d}.jpg' for i in (3, 2, 4, 5, 1)], \
+        'the most severe first, of equal ones the earlier'
     assert files(tmp_path / 'out') == written(result)
     json.dumps(result)
 
@@ -383,7 +385,7 @@ def test_only_when_no_vehicle_of_the_video_smokes(run, tmp_path, beside, kinds):
     assert files(tmp_path / 'out') == written(result)
     if kinds == {'car', 'unidentified'}:
         assert [Path(name).stem for name in result['annotated_frames']] == [
-            f'frame_{frame:06d}' for frame in (2, 3, 4, 1, 0)], 'only those with the smoke'
+            f'frame_{frame:06d}' for frame in (2, 1, 3, 4, 0)], 'only those with the smoke'
         assert [e['vehicle_type'] for e in result['identified_vehicles']] == ['car']
 
 

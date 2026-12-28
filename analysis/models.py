@@ -590,7 +590,10 @@ class SmokeRegion(models.Model):
     confidence = models.FloatField(help_text='Segmenter confidence, 0-1.')
     area_ratio = models.FloatField(
         default=0.0,
-        help_text='Mask area as a fraction of the vehicle bounding box.',
+        help_text='How much of the box the smoke was measured in is smoke, 0-1: '
+                  'a box around the smoke, or the exhaust area of the vehicle '
+                  '(exhaust-ROI detector). Not a share of the picture or of the '
+                  'vehicle.',
     )
     opacity = models.FloatField(
         default=0.0,

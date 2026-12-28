@@ -988,6 +988,19 @@ class TestReportMatchesTheResultsPage:
         assert 'sampled frames' not in text
 
 
+    @pytest.mark.django_db
+    @pytest.mark.parametrize('smoke', [True, False])
+    def test_the_filled_part_of_the_box_is_not_called_an_area(self, auth_client, smoke):
+        """``area_ratio`` says how compact the smoke is; a reader would take "Area 38%" for a share of the picture."""
+        analysis = _make_analysis(auth_client.user)
+        _add_vehicle(analysis, smoke=dict(intensity=0.5, severity='moderate', confidence=0.8, area_ratio=0.38,
+                                          opacity=0.5, mask_path='') if smoke else None)
+        report = generate_report_for_analysis(analysis)
+        text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
+        assert 'Box fill' in text and 'Area' not in text
+        assert ('38%' in text) is ('It does not say how large the smoke is' in ' '.join(text.split())) is smoke
+
+
 # ===========================================================================
 # Fix 1 — non-Latin-1 free text (filename, analyst name/email) must survive
 # the renderer, never render as silent ``.notdef`` boxes.
@@ -1690,7 +1703,7 @@ class TestSmokeDetectorInPdf:
         assert _in_pdf('Smoke detector Smoke map (DINOv3)', text)
         assert not _in_pdf('exhaust ROI', text) and not _in_pdf('DB-Net', text)
         assert _in_pdf('Smoke mask threshold 0.5', text)
-        assert _in_pdf('severity score (0-1) combines how dense the smoke is with how large it is', text)
+        assert _in_pdf('severity score (0-1) says how large the smoke is', text)
         assert not _in_pdf('confidence multiplied by', text)
 
     def test_what_ran_in_place_of_the_smoke_map_and_why(self, auth_client):

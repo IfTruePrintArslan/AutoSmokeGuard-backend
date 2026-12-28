@@ -311,7 +311,7 @@ report or a UI.
 `mlcore.analyze_media` (called from `worker._execute`) runs, per frame:
 detect vehicles with YOLO (`yolo11s` with the smoke map, `yolo11n` without) →
 find smoke regions and give each to one vehicle →
-score severity (with the smoke map how dense and how large the smoke is, without it
+score severity (with the smoke map mostly how large the smoke is, without it
 detector confidence × plume size and darkness; bands from
 `SystemSetting.severity_low_max` / `severity_moderate_max`, edges inclusive) →
 write annotated artifacts (crops, masks, up to 12 annotated frames, the first of them
@@ -468,10 +468,10 @@ Each run writes its own report, `ml_assets/datasets/plpcd/eval_<date>T<time>.jso
 ### Smoke map: smoke regions on the whole frame
 
 A published vision transformer, DINOv3 ViT-S/16 (Meta, 2025), sees the whole raw
-frame, resized to 896 px on its long side. A small head trained for this project
-turns its features into P(smoke from a vehicle) for every 16×16 patch
-(`mlcore/smoke_map.py`; the transformer itself is unchanged and frozen). No second
-network has to confirm its regions. Per frame (`mlcore/smoke_map_source.py`):
+frame, resized to 896 px on its long side. Ten small heads trained for this project
+turn its features into P(smoke from a vehicle) for every 16×16 patch, and the map is
+their mean (`mlcore/smoke_map.py`; the transformer itself is unchanged and frozen). No
+second network has to confirm its regions. Per frame (`mlcore/smoke_map_source.py`):
 
 1. **Regions** are 8-connected groups of at least 2 patches with P ≥ 0.2
    (`smoke_map_region_threshold`, `smoke_map_min_blocks`).
@@ -532,13 +532,14 @@ file written during the scan shows just the smoke the row has now, it has none (
 `null`).
 
 Whether there is an alarm does not change, nor does `smoke_persistence`. On 212 development
-videos with a vehicle on the list, every entry judged by hand, an innocent one stood beside the
-right one in 19 and does in 3 with this rule; the right one is there in 205 either way. If two
-vehicles smoke into one cloud, only one of them is listed, and it gets the smoke of both.
+videos with a vehicle on the list, every entry judged from its frames, an innocent one stood
+beside the right one in 18 and does in 2 with this rule. The price: in 2 of them the plume goes
+to the wrong one, so the right one is listed in 201 and not in 203. If two vehicles smoke into
+one cloud, only one of them is listed, and it gets the smoke of both.
 
 **Photos**, and videos with a single sampled frame, have settings of their own
-(`smoke_map_photo_*`), because one look has to decide: a region from P ≥ 0.3 on is smoke
-when the mean of its five highest patches is at least 0.44.
+(`smoke_map_photo_*`), because one look has to decide: a region, P ≥ 0.2 here as well, is
+smoke when the mean of its five highest patches is at least 0.50.
 
 **Smoke without a vehicle.** The detector can miss the vehicle altogether. So if no vehicle
 and no helper box in the photo or video has smoke, smoke that belongs to no box can count
@@ -549,11 +550,10 @@ as well. It is then **one finding of the type `unidentified`, "Vehicle not ident
 - *in a video*, regions on the sampled frames without any vehicle box, followed over time
   (`mlcore/smoke_unowned.py`). A region continues one from up to three sampled frames
   before if the two overlap or lie close together. What has 4 regions this way, 3 of them
-  on frames in a row, and a strength of at least 0.90 over its strongest ones is smoke
-  (`smoke_map_unowned_min_strength`, 0 switches it off): more than a vehicle needs, because
-  no vehicle supports it. Frames with a vehicle box are left out, because there loose
-  smoke is nearly always that vehicle's. A box from 0.35 on counts for that also when a
-  stricter vehicle threshold keeps it out of the list.
+  on frames in a row, and a strength of at least 0.77 over its strongest ones is smoke
+  (`smoke_map_unowned_min_strength`, 0 switches it off). Frames with a vehicle box are left
+  out, because there loose smoke is nearly always that vehicle's. A box from 0.35 on counts
+  for that also when a stricter vehicle threshold keeps it out of the list.
 
 The finding is a row in `vehicles` with the box around the smoke, without a detector
 confidence, a crop or a plate reading; in a video it is one such row for every sampled
@@ -597,15 +597,35 @@ request (`settings.model`) is used as it is.
   rounded (`cut_score`), so the number and the band agree in the picture, on the page and
   in the PDF.
 
+**How often it is right.** These are development numbers: the thresholds were chosen on the
+same clips and photos, so expect less on new footage.
+
+| | Smoke found | Clean ones with a false alarm |
+|---|---|---|
+| The 286 clips of the final test of the DB-Net path, below (113 of 145 and 30 of 141 there) | 143 of 145 | 0 of 141 |
+| 161 older clips | 73 of 78 | 3 of 83 |
+| 73 videos of 20 to 90 seconds | 12 of 14 | 3 of 59 |
+| Photos | 1053 of 1082 (faint smoke: 233 of 248) | 8 of 2310 ordinary ones, 9 of 557 clean ones from collections of smoking vehicles, 24 of 1806 with dust, spray, snow, fog, rain or glare |
+
+What it mistakes for exhaust most often is steam and smoke that no vehicle made: 79 of 137
+such photos raise an alarm. The clips were run with a map on every sampled frame, as on a GPU.
+With one on every other frame it finds 142 and 71 of them, with the same false alarms; the
+longer videos were run that way, and smoke in them counts as found only at a time when there
+is some. No head learned from these clips and videos, and a photo that some heads learned from
+was judged by the others.
+
 *What to know about it.*
 - **Severity** has a formula of its own (`map_severity_score` in `mlcore/intensity.py`):
-  how large the smoke is in the picture and beside its vehicle's box, and how sure the map
-  is of it, which it is less of thin smoke. The bands stay the admin's. On 1058 photo and 229
-  video regions graded by eye as faint, clear or thick it picks the right band for 55 % and
-  58 % (mean over the grades; the formula of the other detectors for about 30 %, two people
-  agree on 72 %). Faint smoke in a photo comes out as "moderate" more often than as "low".
+  how large the smoke is in the picture and beside its vehicle's box, and to a small part how
+  sure the map is of it, which it is less of thin smoke. The bands stay the admin's. On 1297
+  photo and video regions graded by eye as faint, clear or thick it picks the right band for
+  53 % (mean over the grades; the formula of the other detectors for about 30 %), on 136 whole
+  videos for 72 %. Grades are not exact either: a second grading of 60 of the photos, made
+  without seeing the first, agrees with it on 72 %. The formula was chosen on the same material.
+  Faint smoke in a photo comes out as "moderate" more often than as "low", and a cloud over
+  more than a fifth of the picture often as "high" although it is faint or only clear.
 - **Painted smoke is no smoke to it.** The smoking files in `sample_media/` are clean
-  photographs with computer-made plumes; the map gives those at most 0.02 and reports no
+  photographs with computer-made plumes; the map gives those less than 0.03 and reports no
   smoke. **Try the app with `sample_media_real/`**, real footage, where it is right on all
   six files (no measure of accuracy: none was trained on, but the thresholds were chosen on
   clips that include most of them). `python -m mlcore.selftest` uses that folder with the
@@ -616,7 +636,8 @@ request (`settings.model`) is used as it is.
   must have: with and without a vehicle, in videos and in photos. The logits are added
   (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.85
   becomes 0.65 at 0.25 and 0.94 at 0.75. The region thresholds and the counts of frames
-  stay, and so does the vehicle threshold.
+  stay, and so does the vehicle threshold. On 182 development videos (102 clean, 80 with
+  smoke) 0.25 finds 75 instead of 74, with 6 false alarms instead of 5; 0.75 finds 65, with 2.
 - **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a
   second try. If that fails too, the whole file is analysed again with the next detector,
   exactly as if there were no map: with that detector's own rule and vehicle detector, and
@@ -627,9 +648,9 @@ request (`settings.model`) is used as it is.
 assets — smoke map backbone"), the Docker build (`--build-arg FETCH_SMOKE_MAP=0` to
 skip) or `python tools/fetch_smoke_map.py` download it from a fixed revision on
 Hugging Face into `$ASG_ML_ASSETS/smoke_map/` (default `backend/ml_assets/smoke_map/`).
-The head is committed in `backend/ml_assets/smoke_map/` and is read from there when
-`ASG_ML_ASSETS` points to a folder that has none. Both are used only if their sha256
-matches the pins in `mlcore/config.py`. The backbone is under the **DINOv3 License**, not
+The file with the heads (23.5 MB) is committed in `backend/ml_assets/smoke_map/` and is read
+from there when `ASG_ML_ASSETS` points to a folder that has none. Both are used only if their
+sha256 matches the pins in `mlcore/config.py`. The backbone is under the **DINOv3 License**, not
 an open-source licence: its text is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main
 points in `THIRD_PARTY_NOTICES.md`.
 
@@ -686,8 +707,8 @@ then reach 0.7, not 0.5, for every region (`smoke_helper_confirm_min_prob`).
 
 - *With the smoke map* it leaves clean vehicles out of the list, but none that smokes:
   the boxes below it become helper boxes. On 182 development videos (102 clean, 80 with
-  smoke) no clean one had an alarm at 0.50 or 0.75 that it did not have at 0.35. For fewer
-  alarms, use the sensitivity.
+  smoke) no clean one had an alarm at 0.50 or 0.75 that it did not have at 0.35, and none
+  with smoke lost its alarm. For fewer alarms, use the sensitivity.
 - *On the DB-Net path* helper boxes are off above 0.35, even when switched `on`, because
   there they would bring back the alarms of the boxes a stricter threshold leaves out: at
   0.75, false alarms on 14 clean tuning clips, picked because they are prone to them, fell

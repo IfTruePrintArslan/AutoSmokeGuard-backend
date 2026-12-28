@@ -18,8 +18,7 @@ Rule
   longest side of the two apart).  The best overlap is served first, then the smallest distance;
   a region and a chain are used once a frame.  A region that is left over starts a chain.
 * A chain is smoke when it has the hits and the run a vehicle needs, and over its strongest
-  regions at least ``smoke_map_unowned_min_strength``: more than a vehicle, because no vehicle
-  supports it.
+  regions at least ``smoke_map_unowned_min_strength``.
 * It is reported only when no vehicle and no helper box of the video smokes.  Next to one it is
   nearly always the same smoke, before or after the detector had its vehicle.
 

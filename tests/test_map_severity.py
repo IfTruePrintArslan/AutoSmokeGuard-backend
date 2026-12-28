@@ -55,7 +55,7 @@ def test_more_smoke_and_denser_smoke_score_higher(vehicle):
 
 def test_above_a_fifth_of_the_picture_the_size_counts_less():
     knee = I.MAP_SHARE_KNEE     # at this density all three lie on the same stretch of MAP_SCALE
-    assert score(knee, 0.9) - score(knee / 2, 0.9) > 2 * (score(2 * knee, 0.9) - score(knee, 0.9)) > 0
+    assert score(knee, 0.6) - score(knee / 2, 0.6) > 2 * (score(2 * knee, 0.6) - score(knee, 0.6)) > 0
     assert score(knee * 1.001, 0.9) == pytest.approx(score(knee * 0.999, 0.9), abs=1e-3), 'no jump'
 
 
@@ -67,11 +67,11 @@ def test_the_same_cloud_counts_more_beside_a_small_vehicle():
 
 
 @pytest.mark.parametrize('share, density, vehicle, expected', [
-    (0.9, 0.60, 0.4, 'moderate'),           # a faint veil over a close-up
-    (0.9, 0.70, 0.4, 'moderate'),
+    (0.9, 0.45, 0.4, 'moderate'),           # a veil over a close-up that the map is unsure of
     (0.9, 0.90, 0.4, 'high'),
-    (0.012, 0.88, 0.006, 'moderate'),       # dense smoke of a truck far away
-    (0.012, 0.88, 0, 'low'),                # as large in the picture, with nothing beside it
+    (0.02, 0.95, 0.01, 'moderate'),         # dense smoke of a truck far away
+    (0.02, 0.95, 0, 'low'),                 # as large in the picture, with nothing beside it
+    (0.06, 0.90, 0.001, 'moderate'),        # sixty times as large as the box: counts as four times
     (0.004, 0.55, 0.06, 'low')])
 def test_the_bands(share, density, vehicle, expected):
     assert band(score(share, density, vehicle)) == expected

@@ -1130,7 +1130,7 @@ def _detections_section(analysis):
         .prefetch_related('smoke_regions').all()[:MAX_DETECTION_ROWS]
     )
 
-    header = ['#', 'Vehicle', 'Plate', 'Frame', 'Timestamp', 'Conf.', 'Severity', 'Score', 'Area']
+    header = ['#', 'Vehicle', 'Plate', 'Frame', 'Timestamp', 'Conf.', 'Severity', 'Score', 'Box fill']
     rows = [header]
     for index, vehicle in enumerate(vehicles, start=1):
         smoke_regions = list(vehicle.smoke_regions.all())
@@ -1204,6 +1204,12 @@ def _detections_section(analysis):
         blocks.append(Spacer(1, 1.5 * mm))
         blocks.append(Paragraph(
             'No smoke was detected on any vehicle in this analysis.', styles['muted'],
+        ))
+    if any(vehicle.smoke_regions.all() for vehicle in vehicles):
+        blocks.append(Spacer(1, 1.5 * mm))
+        blocks.append(Paragraph(
+            '“Box fill”: how much of the box in which the smoke was measured is '
+            'smoke. It does not say how large the smoke is.', styles['muted'],
         ))
     if any(vehicle.vehicle_type == VEHICLE_UNIDENTIFIED for vehicle in vehicles):
         blocks.append(Spacer(1, 1.5 * mm))
@@ -1526,7 +1532,8 @@ def _disclaimer_section(analysis):
     styles = _styles()
     # The two formulas of mlcore.intensity.
     if _smoke_detector_name(analysis, '') == _SMOKE_MAP_NAME:
-        score = 'combines how dense the smoke is with how large it is, in the picture and beside its vehicle'
+        score = ('says how large the smoke is, in the picture and beside its vehicle, and to a small part how '
+                 'clearly it can be seen')
     else:
         score = 'is the vehicle detector’s confidence multiplied by the plume’s size and darkness'
     text = (

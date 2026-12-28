@@ -112,16 +112,15 @@ def test_photos(networks, monkeypatch, tmp_path, position, car, lone):  # noqa: 
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize('sensitivity, mask, needed', [(0, 0.25, 0.6538), (50, 0.5, 0.85), (100, 0.75, 0.9444),
-                                                       (None, 0.5, 0.85)])
-def test_the_slider_reaches_the_rule_and_leaves_the_vehicle_threshold_alone(settings_row, sensitivity, mask, needed):
+@pytest.mark.parametrize('sensitivity, mask, odds', [(0, 0.25, 1 / 3), (50, 0.5, 1), (100, 0.75, 3), (None, 0.5, 1)])
+def test_the_slider_reaches_the_rule_and_leaves_the_vehicle_threshold_alone(settings_row, sensitivity, mask, odds):
     settings_row.confidence_threshold = 0.4
     settings_row.save()
     snapshot = services.build_settings_snapshot(
         overrides={} if sensitivity is None else {'sensitivity': sensitivity})
     cfg = services.build_ml_config(snapshot).validate()
     assert (cfg.mask_threshold, cfg.conf_threshold) == (mask, 0.4)
-    assert asked_of(cfg)[0][0] == pytest.approx(needed, abs=1e-4)
+    assert logit(asked_of(cfg)[0][0]) == pytest.approx(logit(MLConfig().smoke_map_min_strength) + math.log(odds))
     both = services.build_settings_snapshot(overrides={'sensitivity': 100, 'confidence_threshold': 0.6})
     assert (both['smoke_mask_threshold'], both['confidence_threshold']) == (0.75, 0.6), 'an API client may send both'
 

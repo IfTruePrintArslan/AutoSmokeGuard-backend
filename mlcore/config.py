@@ -94,7 +94,7 @@ SMOKE_MAP_BACKBONE_SIZE_BYTES: int = 86_362_376
 SMOKE_MAP_HEAD: Path = SMOKE_MAP_DIR / "smoke_map_head.pt"
 if not SMOKE_MAP_HEAD.is_file():    # ASG_ML_ASSETS points elsewhere: nothing downloads the head into that folder
     SMOKE_MAP_HEAD = BACKEND_ROOT / "ml_assets" / "smoke_map" / SMOKE_MAP_HEAD.name
-SMOKE_MAP_HEAD_SHA256: str = "52ee6409e45949cbe7c85e40a3acbef15547740a092be91973c4794f9e11523f"
+SMOKE_MAP_HEAD_SHA256: str = "ba6e0d672e49cbdc0c581ae7af06e29600d485e2c7fadf47b58be8666572b721"
 
 #: Smoke sources (``MLConfig.smoke_source``), best first.  A source whose weights are
 #: missing or do not verify hands over to the next one.
@@ -311,18 +311,18 @@ class MLConfig:
     smoke_map_min_strength: float = 0.85
     smoke_map_strength_frames: int = 6
     #: Smoke without a vehicle (:mod:`mlcore.smoke_unowned`): the same for the regions on frames
-    #: without a vehicle, joined over time.  Higher, because no vehicle supports them.  0: never.
-    smoke_map_unowned_min_strength: float = 0.90
+    #: without a vehicle, joined over time.  0: never.
+    smoke_map_unowned_min_strength: float = 0.77
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
     #: this P(smoke) connect are one plume, and only the vehicle it belongs to is listed with
     #: smoke.  0: every vehicle that some of the smoke was given to is.
     smoke_map_part_threshold: float = 0.1
     # Photos, and videos with a single sampled frame: one look decides, so a region needs
     # the confirm threshold by itself and no persistence rule follows.  Values of their own.
-    smoke_map_photo_region_threshold: float = 0.3
+    smoke_map_photo_region_threshold: float = 0.2
     smoke_map_photo_min_blocks: int = 2
     smoke_map_photo_score: str = "top5"
-    smoke_map_photo_confirm_threshold: float = 0.44
+    smoke_map_photo_confirm_threshold: float = 0.50
     #: Smoke in a photo whose vehicle was not found: when no vehicle and no helper box has
     #: smoke, the regions that belong to no box count from this strength on, together as one
     #: finding of the type ``UNIDENTIFIED_VEHICLE_TYPE``.  Higher than the threshold above,

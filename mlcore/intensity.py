@@ -368,7 +368,8 @@ def severity_score(
 #   ratio       Its size beside the vehicle's box, counted up to MAP_RATIO_MAX boxes:
 #               where it is larger still, the box is mostly that of another vehicle.
 #   P           The map's mean P inside the smoke: it is less sure of thin smoke than
-#               of thick smoke.
+#               of thick smoke, but only a little, because it learned from the mistakes
+#               of an earlier map.  So P counts for little.
 #
 # The raw score is then moved to the admin's scale (MAP_SCALE): straight lines between
 # points, with the raw scores that part the grades on the default band edges, so the
@@ -376,26 +377,30 @@ def severity_score(
 # smoke that is there never scores 0, and only thick smoke that fills the picture comes
 # near 1.
 #
-# How it was chosen: on 1058 photo regions and 229 video regions whose smoke was graded
+# How it was chosen: on 1067 photo regions and 230 video regions whose smoke was graded
 # faint, clear or thick by eye, all from training material.  The powers are round numbers
 # from a flat optimum, only the points of MAP_SCALE are read from the grades.  Share of
-# regions in the right band (mean over the grades): photos 0.55, videos 0.58;
-# severity_score() above reaches 0.30 and 0.31, two people who grade the same photos agree
-# on 0.72.  Darkness, edges and the vehicle's confidence do not order the grades and are
-# left out.
+# regions in the right band (mean over the grades): photos 0.53, videos 0.55;
+# severity_score() above reaches 0.29 and 0.30, and a second grading of 60 of the photos,
+# made without seeing the first, agrees with it on 0.72.  The two raw scores at the band
+# edges also suit whole videos, whose severity is that of their strongest frame: 0.72 of 136
+# graded by eye get the right band.  Cuts from single pictures alone would call too many of
+# them low.  Known limit: faint smoke that covers more than a fifth of the picture often
+# comes out high (9 of 20).  Darkness, edges and the vehicle's confidence do not order the
+# grades and are left out.
 # --------------------------------------------------------------------------- #
 MAP_SHARE_KNEE = 0.2
 MAP_SHARE_POWER = 0.3
 MAP_RATIO_POWER = 0.3
 #: Times the vehicle's box beyond which more smoke beside it counts no more.
 MAP_RATIO_MAX = 4.0
-MAP_ODDS_POWER = 1.5
+MAP_ODDS_POWER = 0.5
 #: Smoke without a vehicle, or without a picture size, is measured as if the vehicle's box
 #: took this part of the picture.
 MAP_USUAL_VEHICLE_SHARE = 0.3
 #: (raw score, score).  The raw scores at DEFAULT_SEVERITY_LOW_MAX and
 #: DEFAULT_SEVERITY_MODERATE_MAX part faint from clear and clear from thick smoke.
-MAP_SCALE = ((-11.0, 0.02), (-6.0, 0.10), (-2.1, 0.50), (0.6, 0.65), (2.4, 0.95), (3.6, 1.00))
+MAP_SCALE = ((-11.0, 0.02), (-6.0, 0.10), (-2.8, 0.50), (-0.9, 0.65), (0.3, 0.95), (1.2, 1.00))
 
 
 def map_severity_score(

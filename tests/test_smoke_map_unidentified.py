@@ -84,10 +84,10 @@ def test_all_strong_regions_no_box_owns_are_one_finding():
 
 
 @pytest.mark.parametrize('strength, found', [(0.59, False), (0.6, True)])
-def test_it_takes_more_than_beside_a_vehicle(strength, found):
-    src, _ = photo(plume(strength, strength))
+def test_it_has_a_threshold_of_its_own(strength, found):
+    src, _ = photo(plume(strength, strength), smoke_map_photo_confirm_threshold=0.44)
     assert (src.unidentified(FRAME_IMG, FRAME_IMG) is not None) is found
-    src, _ = photo(plume(strength, strength, row=6, column=3))
+    src, _ = photo(plume(strength, strength, row=6, column=3), smoke_map_photo_confirm_threshold=0.44)
     assert set(analyze(src, [det(40, 40, 100, 100)])) == {0}
 
 

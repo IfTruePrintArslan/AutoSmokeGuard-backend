@@ -94,6 +94,7 @@ def test_the_committed_head_is_the_pinned_one_and_fits_the_backbone():
     assert ok, reason
     saved = torch.load(SMOKE_MAP_HEAD, map_location='cpu', weights_only=True)
     assert saved['meta']['backbone_sha256'] == SMOKE_MAP_BACKBONE_SHA256
+    assert len(saved['heads']) == 10, 'SOURCE.md and README.md say ten'
     for state in saved['heads']:
         smoke_map.MapHead(384, **saved['meta']['head']).load_state_dict(state, strict=True)
 
@@ -229,6 +230,15 @@ def test_the_loader_returns_a_warm_network_once_per_process(files, reference):
     im = tiny.picture(*tiny.PICTURES['wide'])
     np.testing.assert_allclose(predict_map(net, im, CPU), reference['plain/wide/0'], atol=2e-3)
     assert load_smoke_map(*paths, CPU)[0] is net
+
+
+def test_every_head_of_the_file_is_loaded_and_counts_the_same(files):
+    """The shipped file holds ten, from two trainings."""
+    im = tiny.picture(*tiny.PICTURES['wide'])
+    alone = [predict_map(tiny_net('plain', (seed,)), im, CPU) for seed in range(10)]
+    net, reason = load_smoke_map(*files(head=head_file('plain', range(10))), CPU)
+    assert reason == '' and len(net.heads) == 10
+    np.testing.assert_allclose(predict_map(net, im, CPU), np.mean(alone, axis=0), atol=1e-6)
 
 
 def test_missing_files_are_named_with_what_to_do(files, tmp_path):
