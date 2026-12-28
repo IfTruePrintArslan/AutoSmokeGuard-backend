@@ -494,15 +494,14 @@ In a video **a vehicle smokes** when both hold:
 
 - *persistence*: it has a region on at least 4 frames, 3 of them in a row, and on at
   least 30 % of the frames it is seen in (`smoke_map_min_hits`, `_min_run`,
-  `_min_fraction`; the values of the other detectors). A vehicle seen on more than 60
-  sampled frames (12 seconds at 25 frames a second) needs that on some 60 of them in a
-  row (`smoke_map_window_rows`), so that a long drive without smoke does not hide ten
-  seconds with it;
+  `_min_fraction`; the values of the other detectors). A vehicle seen on more than 30
+  sampled frames (6 seconds at 25 frames a second) needs that on some 30 of them in a
+  row (`smoke_map_window_rows`), so that a long drive without smoke does not hide a
+  short stretch with it;
 - *strength*: the mean over its strongest frames, averaged as logits, is at least 0.85
-  (`smoke_map_min_strength`). These are 6 frames where three a second are sampled
-  (`smoke_map_strength_frames`) and as many times more where they lie closer: 12 at 25
-  or 30 frames a second, of which every fifth is sampled, and 24 at 60. If the vehicle has
-  fewer frames with a region, it is the mean over all of them.
+  (`smoke_map_min_strength`). These are 6 frames at every frame rate
+  (`smoke_map_strength_frames`). If the vehicle has fewer frames with a region, it is the
+  mean over all of them.
 
 Only these vehicles keep their smoke in the result, get a plate reading and count for
 the severity. A region of another vehicle can be as faint as 0.2 and says nothing by
@@ -557,7 +556,10 @@ as well. It is then **one finding of the type `unidentified`, "Vehicle not ident
   (`mlcore/smoke_unowned.py`). A region continues one from up to three sampled frames
   before if the two overlap or lie close together. What has 4 regions this way, 3 of them
   on frames in a row, and a strength of at least 0.77 over its strongest ones is smoke
-  (`smoke_map_unowned_min_strength`, 0 switches it off). Frames with a vehicle box are left
+  (`smoke_map_unowned_min_strength`, 0 switches it off). Unlike a vehicle's, this strength is
+  taken over 6 regions only where three frames a second are sampled and over as many times
+  more where they lie closer: 12 at 25 or 30 frames a second, of which every fifth is
+  sampled, and 24 at 60. There is no window. Frames with a vehicle box are left
   out, because there loose smoke is nearly always that vehicle's. A box from 0.35 on counts
   for that also when a stricter vehicle threshold keeps it out of the list.
 
@@ -623,7 +625,8 @@ So an alarm can be trusted far more than before, but **about three in ten smokin
 new videos are still missed**: of the 12 missed ones 7 show only faint smoke, and in 5 the
 vehicle is only partly in view. The 95 % interval of the 28 of 40 is 55 to 82 %, that of the
 0 of 87 is 0 to 4 %. The clips are 5 to 10 seconds long and ran on mps, with a map on every
-sampled frame.
+sampled frame. The test ran with a window of 60 sampled frames and, for a vehicle, the 12
+strongest frames at 25 or 30 frames a second, not with the rule for videos described above.
 
 **Development numbers.** The thresholds were chosen on these clips and photos, so the numbers
 are better than what new footage gives.
@@ -632,7 +635,7 @@ are better than what new footage gives.
 |---|---|---|
 | The 286 clips of the final test of the DB-Net path, below (113 of 145 and 30 of 141 there) | 143 of 145 | 0 of 141 |
 | 161 older clips | 73 of 78 | 3 of 83 |
-| 73 videos of 20 to 90 seconds | 12 of 14 | 3 of 59 |
+| 73 videos of 20 to 90 seconds | 14 of 14 | 4 of 59 |
 | Photos | 1053 of 1082 (faint smoke: 233 of 248) | 8 of 2310 ordinary ones, 9 of 557 clean ones from collections of smoking vehicles, 24 of 1806 with dust, spray, snow, fog, rain or glare |
 
 What it mistakes for exhaust most often is steam and smoke that no vehicle made: 79 of 137
