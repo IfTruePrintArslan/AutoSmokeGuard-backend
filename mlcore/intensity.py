@@ -383,7 +383,7 @@ def severity_score(
 # regions in the right band (mean over the grades): photos 0.53, videos 0.55;
 # severity_score() above reaches 0.29 and 0.30, and a second grading of 60 of the photos,
 # made without seeing the first, agrees with it on 0.72.  The two raw scores at the band
-# edges also suit whole videos, whose severity is that of their strongest frame: 0.72 of 136
+# edges also suit whole videos, whose severity is that of their strongest frame: 0.71 of 136
 # graded by eye get the right band.  Cuts from single pictures alone would call too many of
 # them low.  Known limit: faint smoke that covers more than a fifth of the picture often
 # comes out high (9 of 20).  Darkness, edges and the vehicle's confidence do not order the

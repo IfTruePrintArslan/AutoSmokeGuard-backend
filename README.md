@@ -527,15 +527,21 @@ plates are not read. Their helper boxes (below) are not reported, so a vehicle k
 those is not in the result. What they had of a plume **goes to its owner**, on every sampled
 frame on which that has a box, as if the map had given it these regions in the first place:
 strength, area, severity and `total_smoke` follow, and the pictures draw them as the owner's.
-Two things are missing: smoke on a frame without the owner is not reported, and where no mask
-file written during the scan shows just the smoke the row has now, it has none (`mask_path` is
-`null`).
+Two things are missing. Smoke on a frame without the owner is not reported: that is about half
+of what the others had, so the severity of the video can fall (from high to moderate in 3 of
+the 32 development videos in which a vehicle loses its smoke). And where no mask file written
+during the scan shows just the smoke the row has now, it has none (`mask_path` is `null`).
 
-Whether there is an alarm does not change, nor does `smoke_persistence`. On 212 development
-videos with a vehicle on the list, every entry judged from its frames, an innocent one stood
-beside the right one in 18 and does in 2 with this rule. The price: in 2 of them the plume goes
-to the wrong one, so the right one is listed in 201 and not in 203. If two vehicles smoke into
-one cloud, only one of them is listed, and it gets the smoke of both.
+Whether there is an alarm does not change, nor does `smoke_persistence`. On the development
+videos with a vehicle on the list, every entry judged from its frames:
+
+| | A map on every sampled frame (212 videos) | On every other one (209 videos) |
+|---|---|---|
+| An innocent vehicle is listed beside the right one | 18 without this rule, 2 with it | 19 without, 6 with it |
+| The right one is listed | 203 without this rule, 201 with it | 201 without, 200 with it |
+
+The price is that now and then the plume goes to the wrong one. If two vehicles smoke into one
+cloud, only one of them is listed, and it gets the smoke of both.
 
 **Photos**, and videos with a single sampled frame, have settings of their own
 (`smoke_map_photo_*`), because one look has to decide: a region, P ≥ 0.2 here as well, is
@@ -588,8 +594,8 @@ request (`settings.model`) is used as it is.
   every other smoking vehicle (`mlcore/pictures.py`). Smoke without a vehicle also has a
   picture of the frame with its strongest region. If any picture shows smoke, those without
   are left out, so a video with an alarm can have fewer than the usual twelve. Which
-  vehicles smoke is known only after the scan, so it keeps 24 candidates for the twelve; of
-  frames larger than 1920x1080 only twelve, because of the memory they take.
+  vehicles smoke is known only after the scan, so it keeps more frames than twelve to choose
+  from: as many as fit in the memory of 24 frames of 1920x1080, at least twelve and at most 120.
 - *On the pictures* (`draw_findings` in `mlcore/annotate.py`) a vehicle has the name it has
   on the result page and its severity on that frame, "Truck 1: HIGH 0.82". Specks of a few
   patches beside a plume are left out of the drawing; they are in the mask and in the score.
@@ -620,7 +626,7 @@ was judged by the others.
   sure the map is of it, which it is less of thin smoke. The bands stay the admin's. On 1297
   photo and video regions graded by eye as faint, clear or thick it picks the right band for
   53 % (mean over the grades; the formula of the other detectors for about 30 %), on 136 whole
-  videos for 72 %. Grades are not exact either: a second grading of 60 of the photos, made
+  videos for 71 %. Grades are not exact either: a second grading of 60 of the photos, made
   without seeing the first, agrees with it on 72 %. The formula was chosen on the same material.
   Faint smoke in a photo comes out as "moderate" more often than as "low", and a cloud over
   more than a fifth of the picture often as "high" although it is faint or only clear.

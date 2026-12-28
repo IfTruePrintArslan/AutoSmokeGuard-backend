@@ -23,7 +23,7 @@ from mlcore.tracking import mean_strength
 
 from .test_joined_vehicles import seen
 from .test_pictures import drawn  # noqa: F401  (fixture)
-from .test_plate_pipeline import plates  # noqa: F401  (fixture: scripted plate reader)
+from .test_plate_pipeline import plate_result, plates  # noqa: F401  (fixture: scripted plate reader)
 from .test_smoke_before_helper_boxes import BUS, CAR, TRUCK
 from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     CAR_ROW,
@@ -461,6 +461,40 @@ def test_a_vehicle_that_loses_its_smoke_stays_one_vehicle(run):  # noqa: F811
     assert [entry['track_index'] for entry in before['identified_vehicles']] == [0, 1, 3] == [
         entry['track_index'] for entry in result['identified_vehicles']]
     assert [row['track_index'] for row in before['vehicles']] == [row['track_index'] for row in result['vehicles']]
+
+
+def test_a_vehicle_that_loses_its_smoke_stays_one_of_its_own(run):  # noqa: F811
+    """A truck drives out of the smoke of the car.  Only its helper boxes, dropped now, show that these are two."""
+    truck, away = (50, 40, 140, 120, 0.8, TRUCK), [(x, 40, x + 90, 120, 0.3, TRUCK) for x in (90, 130, 170)]
+    one_plume = [(*CAR_SMOKE, 0.95), (48, 112, 208, 144, 0.15)]
+    clip = [([CAR_ROW], one_plume)] * 4 + [([CAR_ROW, truck], one_plume + [(112, 112, 144, 144, 0.9)])] * 3
+    clip += [([CAR_ROW, box], one_plume + [(176, 112, 208, 144, 0.9)]) for box in away]
+    before = run(clip, 'before', frame_sample_rate=1, smoke_map_part_threshold=0)
+    result = run(clip, frame_sample_rate=1)
+    assert Counter(smoking(before)) == {(0, 'car'): 10, (1, 'truck'): 6}, 'the premise'
+    assert Counter(smoking(result)) == {(0, 'car'): 10} and len(result['vehicles']) == 13
+    for listed in (before, result):
+        assert [entry['vehicle_type'] for entry in listed['identified_vehicles']] == ['car', 'truck']
+
+
+def test_nobody_is_listed_under_a_vehicle_that_is_not_there_any_more(run, plates):  # noqa: F811
+    """Three boxes in a row, the first of a car, the others helper boxes; each overlaps the next one.
+
+    The third stands in the smoke of the car and is gone from the result.  The second counts as the car
+    until their plates differ.  Then the third would be next, and that one was seen before it.
+    """
+    car, second, third = (10, 60, 100, 150, 0.9, CAR), (45, 60, 135, 150, 0.3, CAR), (80, 60, 170, 150, 0.3, CAR)
+    one_plume = [(16, 144, 48, 160, 0.95), (128, 64, 160, 96, 0.9), (16, 64, 160, 160, 0.15)]
+    clip = [([car, third], one_plume)] * 5 + [([car, second, third], one_plume)] * 2 + [([car, second], one_plume)] * 8
+    before = run(clip, 'before', plate_enabled=True, smoke_map_part_threshold=0)
+    assert [entry['track_index'] for entry in before['identified_vehicles']] == [0, 1], 'the premise: the third is 1'
+    plates.reset()
+    plates.results = [plate_result(text='AAA111'), plate_result(text='BBB222')]
+    result = run(clip, plate_enabled=True)
+    assert [(entry['track_index'], entry['plate']['text']) for entry in result['identified_vehicles']] == [
+        (0, 'AAA111'), (2, 'BBB222')]
+    assert Counter(smoking(result)) == {(0, 'car'): 15, (2, 'vehicle'): 8}
+    assert {row['track_index'] for row in result['vehicles']} == {0, 2}
 
 
 def test_two_smoking_vehicles_stay_two(run):  # noqa: F811

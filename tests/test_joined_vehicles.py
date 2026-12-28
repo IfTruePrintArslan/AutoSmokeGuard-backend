@@ -32,10 +32,10 @@ def seen(track, steps, x=400, y=100, w=100, h=100, smoke=True, kind='truck'):
             for step in steps]
 
 
-def joined(*groups, read=None, single_frame=False):
+def joined(*groups, read=None, single_frame=False, present=None):
     read = {track: {'status': 'read', 'text': text} for track, text in (read or {}).items()}
     return joined_tracks([row for group in groups for row in group], read,
-                         single_frame=single_frame, frame_step=5, frame_width=WIDTH)
+                         single_frame=single_frame, frame_step=5, frame_width=WIDTH, present=present)
 
 
 # --------------------------------------------------------------------------- #
@@ -99,6 +99,13 @@ def test_a_chain_is_one_vehicle_unless_two_of_it_do_not_belong_together():
     assert joined(*chain) == {1: 0, 2: 0} == joined(*chain[::-1])
     # Now 0 and 2 share a frame on which nothing says that they are one vehicle.
     assert joined(seen(0, range(4)), seen(1, range(2, 8), x=415), seen(2, [3], x=470) + seen(2, [6, 7], x=432)) == {1: 0}
+
+
+def test_nobody_is_listed_under_a_track_that_is_not_there_any_more():
+    chain = seen(0, range(3)), seen(1, range(3, 6)), seen(2, range(6, 9)), seen(3, range(9, 12))
+    assert joined(*chain) == {1: 0, 2: 0, 3: 0}
+    assert joined(*chain, present={1, 3}) == {3: 1}, 'what is gone still shows that the others are one vehicle'
+    assert joined(*chain, present={2}) == joined(*chain, present=()) == {}
 
 
 def test_a_clean_track_does_not_come_between_two_smoking_ones():

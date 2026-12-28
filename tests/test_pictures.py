@@ -72,10 +72,14 @@ def test_the_choice_uses_the_smoke_that_is_left():
 
 
 def keep(stream, size=6, evidence=lambda track: 0):
+    """What is left of *stream* where there are *size* places."""
     kept = []
-    for item in stream:
-        kept = shortlist(kept, item, size, evidence)
-        assert len(kept) <= size and frames(kept) == frames(sorted(kept, key=lambda e: (e[0], -e[1]), reverse=True))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pictures, 'MAX_CANDIDATES', size)
+        for item in stream:
+            kept = shortlist(kept, item, size, evidence)
+            assert len(kept) <= size
+            assert frames(kept) == frames(sorted(kept, key=lambda e: (e[0], -e[1]), reverse=True))
     return kept
 
 
@@ -98,8 +102,9 @@ def test_at_most_half_of_the_places_are_safe():
     assert frames(keep(stream, evidence=lambda track: -track)) == [9, 8, 7, 2, 1, 0]
 
 
-def test_the_picture_is_copied_only_when_it_stays():
+def test_the_picture_is_copied_only_when_it_stays(monkeypatch):
     """The decoder may use its memory again for the next frame."""
+    monkeypatch.setattr(pictures, 'MAX_CANDIDATES', 1)
     first, second, weak = entry(0, on(0, 0.9)), entry(1, on(0, 0.8)), entry(2, on(0, 0.1))
     kept = shortlist(shortlist([], first, 1, lambda track: 0), second, 1, lambda track: 0)
     assert frames(kept) == [0] and kept[0][3] is not first[3]
@@ -110,10 +115,26 @@ def test_the_picture_is_copied_only_when_it_stays():
 
 
 @pytest.mark.parametrize('height, width, kept', [
-    (240, 320, 24), (1080, 1920, 24), (1088, 1920, 24), (1920, 1080, 24), (1440, 2560, 12), (2160, 3840, 12)])
-def test_twice_as_many_candidates_as_pictures_unless_the_frames_are_large(height, width, kept):
-    assert candidates(P.MAX_ANNOTATED_FRAMES, (height, width, 3)) == kept
-    assert kept * height * width <= 12 * 2160 * 3840, 'never more memory than twelve frames of 4K'
+    (240, 320, 120), (480, 854, 120), (720, 1280, 54), (1080, 1920, 24), (1088, 1920, 24), (1920, 1080, 24),
+    (1440, 2560, 13), (2160, 3840, 12)])
+def test_as_many_candidates_as_there_is_memory_for(height, width, kept):
+    size = height * width * 3
+    assert candidates(P.MAX_ANNOTATED_FRAMES, size) == kept
+    assert kept * size <= max(24 * 1920 * 1088 * 3, 12 * size), 'one for each picture there always is'
+
+
+def test_when_a_video_goes_on_in_a_larger_size_several_leave_at_once(monkeypatch):
+    """There is room for 24 of the small frames, or for 12 with one of four times the size among them."""
+    monkeypatch.setattr(pictures, 'CANDIDATE_BYTES', 24 * entry(0)[3].nbytes)
+    kept = []
+    for n in range(30):
+        kept = shortlist(kept, entry(n, on(n, 0.1 + n / 100)), 12, lambda track: -track)
+    assert frames(kept) == [*range(29, 17, -1), *range(11, -1, -1)], 'the premise: 24, half of them safe'
+    large = (*entry(30, on(30, 0.05))[:3], np.zeros((4, 4, 3), np.uint8), [on(30, 0.05)])
+    kept = shortlist(kept, large, 12, lambda track: (track == 30, -track))
+    assert frames(kept) == [29, 28, 27, 26, 25, 24, 4, 3, 2, 1, 0, 30]
+    kept = shortlist(kept, entry(31, on(31, 0.9)), 12, lambda track: (track == 30, -track))
+    assert len(kept) == 12, 'and small frames after it do not make room as long as it stays'
 
 
 # --------------------------------------------------------------------------- #
@@ -366,13 +387,13 @@ def test_the_main_picture_is_the_strongest_frame_of_the_video(run, drawn):  # no
 
 
 def test_a_strong_stray_does_not_cost_the_smoking_vehicle_its_pictures(run, drawn, monkeypatch):  # noqa: F811
-    """The bus has the strongest smoke on 12 of the 30 frames, but never on three in a row."""
-    clip = [([CAR_ROW, BUS_ROW], [(*BUS_SMOKE, 0.999) if n % 5 < 2 else (*CAR_SMOKE, 0.85)]) for n in range(30)]
+    """The bus has the strongest smoke on 30 of the 75 frames, but never on three in a row."""
+    clip = [([CAR_ROW, BUS_ROW], [(*BUS_SMOKE, 0.999) if n % 5 < 2 else (*CAR_SMOKE, 0.85)]) for n in range(75)]
     result = run(clip)
     assert {row['vehicle_type'] for row in result['vehicles'] if row['smoke']} == {'car'}, 'the premise'
     assert len(result['annotated_frames']) == len(drawn) == 12
     assert all([v['name'] for v in vehicles if v['smoke']] == ['Car 1'] for vehicles, _stamp in drawn)
-    monkeypatch.setattr(pictures, 'CANDIDATES_MAX_PIXELS', 320 * 240 - 1)
+    monkeypatch.setattr(pictures, 'CANDIDATE_BYTES', 24 * 320 * 240 * 3)
     assert 1 <= len(run(clip, name='larger')['annotated_frames']) < 12, 'of large frames there are fewer to choose from'
 
 

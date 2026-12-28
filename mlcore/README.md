@@ -339,7 +339,7 @@ only thick smoke that fills the picture comes near 1. On 1067 photo and 230 vide
 graded by eye it picks the right band for 53 % and 55 %, as the mean over the three grades;
 the formula below for about 30 %, and a second grading of 60 of the photos, made without
 seeing the first, agrees with it on 72 %. Of 136 whole videos graded by eye, whose severity
-is that of their strongest frame, 72 % get the right band. The formula was chosen on the
+is that of their strongest frame, 71 % get the right band. The formula was chosen on the
 same material. Known limits: faint smoke in a photo comes out as "moderate" more
 often than as "low", and a cloud that covers more than a fifth of the picture often as "high"
 although it is faint (9 of 20) or only clear (112 of 184). The measurements are taken from the

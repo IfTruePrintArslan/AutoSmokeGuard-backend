@@ -8,9 +8,9 @@ frame of every other smoking vehicle, then the rest by the same order.  Where th
 frame without it is shown, even if that means fewer pictures.
 
 Which vehicles smoke is known only after the scan, when the frames are gone.  So
-:func:`shortlist` keeps candidates during the scan (:func:`candidates` says how many), among
-them the best frame of each vehicle that looks most like passing, and :func:`chosen` takes the
-pictures from them afterwards.
+:func:`shortlist` keeps candidates during the scan, as many as :func:`candidates` has room for,
+among them the best frame of each vehicle that looks most like passing, and :func:`chosen` takes
+the pictures from them afterwards.
 Frames without a vehicle come from :mod:`mlcore.smoke_unowned`, which keeps its own.
 
 An *entry* is one candidate, as :mod:`mlcore.pipeline` and :mod:`mlcore.smoke_helpers` keep
@@ -29,12 +29,10 @@ __all__ = ["candidates", "chosen", "findings", "show_strongest", "shortlist", "s
 
 Entry = tuple[Any, ...]
 
-#: Candidates for each picture of the result.  Where many show only smoke that is not reported in
-#: the end, one for each would leave pictures out although the video has frames for them.
-CANDIDATES_PER_PICTURE = 2
-#: ... for frames of up to this many pixels (1920x1088).  Of larger ones there is one for each: 12
-#: frames of 4K take twice the memory of 24 of this size.
-CANDIDATES_MAX_PIXELS = 2_100_000
+#: Memory for the pictures of the candidates, without their masks: what 24 frames of 1920x1088 take.
+CANDIDATE_BYTES = 24 * 1920 * 1088 * 3
+#: ... and no more candidates than this, however small they are: each frame is compared with all.
+MAX_CANDIDATES = 120
 
 
 def smoke_interest(vehicles: Iterable[Mapping[str, Any]]) -> tuple[float, int, int, int, float]:
@@ -68,14 +66,21 @@ def _best_entries(entries: Sequence[Entry]) -> dict[Any, int]:
     return {track: position for track, (_strength, position) in best.items()}
 
 
-def candidates(pictures: int, frame_shape: Sequence[int]) -> int:
-    """How many frames of this ``.shape`` to keep during the scan for a result with *pictures* of them."""
-    small = frame_shape[0] * frame_shape[1] <= CANDIDATES_MAX_PIXELS
-    return pictures * CANDIDATES_PER_PICTURE if small else pictures
+def candidates(pictures: int, frame_bytes: int) -> int:
+    """How many frames of this size to keep during the scan for a result with *pictures* of them.
+
+    Where many show only smoke that is not reported in the end, one for each picture would leave
+    pictures out although the video has frames for them.  So it is as many as there is memory for,
+    and one for each if even these take more.
+    """
+    return max(pictures, min(MAX_CANDIDATES, CANDIDATE_BYTES // max(1, frame_bytes)))
 
 
-def shortlist(entries: Sequence[Entry], new: Entry, size: int, evidence: Callable[[int], Any]) -> list[Entry]:
-    """At most *size* of *entries* and *new*, the most interesting first; one leaves when there are too many.
+def shortlist(entries: Sequence[Entry], new: Entry, pictures: int, evidence: Callable[[int], Any]) -> list[Entry]:
+    """Which of *entries* and *new* stay candidates for *pictures* pictures, the most interesting first.
+
+    The largest frame among them says how many can stay (:func:`candidates`), so several leave at
+    once when a video goes on in a larger size.
 
     A vehicle that is not reported in the end can have the most interesting frames, so interest
     alone would leave nothing of one that is.  Half of the places are therefore safe: each holds
@@ -83,11 +88,14 @@ def shortlist(entries: Sequence[Entry], new: Entry, size: int, evidence: Callabl
     The picture of *new* is copied, and only if it stays: the decoder may use its memory again.
     """
     kept = sorted([*entries, new], key=_order, reverse=True)
-    if len(kept) > size:
+    places = candidates(pictures, max(entry[3].nbytes for entry in kept))
+    if len(kept) > places:
         best = _best_entries(kept)
         tracks = sorted((track for track in best if track is not None), key=evidence, reverse=True)
-        safe = {best[track] for track in tracks[:size // 2]}
-        del kept[max(position for position in range(len(kept)) if position not in safe)]
+        safe = {best[track] for track in tracks[:places // 2]}
+        others = [position for position in range(len(kept)) if position not in safe]
+        gone = set(others[places - len(safe):])
+        kept = [entry for position, entry in enumerate(kept) if position not in gone]
     return [(*entry[:3], entry[3].copy(), *entry[4:]) if entry is new else entry for entry in kept]
 
 

@@ -180,6 +180,7 @@ def joined_tracks(
     frame_step: int,
     frame_width: int,
     smoking: Collection[int] | None = None,
+    present: Collection[int] | None = None,
 ) -> dict[int, int]:
     """``{joined track: track it is listed under}`` for media on the smoke map (see the module docstring).
 
@@ -190,6 +191,8 @@ def joined_tracks(
         frame_step: Frames of the video from one sampled frame to the next.
         frame_width: Width of a frame in pixels.
         smoking: The tracks that count as smoking; ``None``: those with smoke on a row.
+        present: The tracks that can be listed; ``None``: all.  One that has left the result can still
+            show that two others are one vehicle, but nobody is listed under it.
 
     As in :func:`duplicate_tracks` the survivor is the track seen first, and every group has
     at least one smoking track.
@@ -226,7 +229,8 @@ def joined_tracks(
         joined = sorted(first + second)
         for track in joined:
             group[track] = joined
-    return {track: members[0] for track, members in group.items() if track != members[0]}
+    listed = {track: [member for member in group[track] if present is None or member in present] for track in order}
+    return {track: members[0] for track, members in listed.items() if track in members[1:]}
 
 
 def _one_vehicle(a: _Seen, b: _Seen, single_frame: bool, width: float) -> float | None:
