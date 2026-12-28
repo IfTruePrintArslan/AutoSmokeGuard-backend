@@ -90,6 +90,7 @@ REQUIREMENTS = BACKEND_DIR / 'requirements.txt'
 MANAGE_PY = BACKEND_DIR / 'manage.py'
 ML_ASSETS_DIR = BACKEND_DIR / 'ml_assets'
 SAMPLE_MEDIA_DIR = BACKEND_DIR / 'sample_media'
+REAL_SAMPLE_MEDIA_DIR = BACKEND_DIR / 'sample_media_real'
 LOG_DIR = BACKEND_DIR / 'logs'
 #: The pre-PostgreSQL SQLite database.  Never served any more and never
 #: deleted by the launcher: if it exists it is imported into PostgreSQL once
@@ -2680,13 +2681,15 @@ class Launcher:
         emit('')
 
     def _sample_media_summary(self):
-        if not SAMPLE_MEDIA_DIR.is_dir():
-            return rel(SAMPLE_MEDIA_DIR) + '  (not generated)'
-        count = sum(1 for item in SAMPLE_MEDIA_DIR.rglob('*') if item.is_file())
+        # The files to try the app with: real footage.  The smoke in SAMPLE_MEDIA_DIR is
+        # painted, and the smoke map rightly reports none there.
+        folder = REAL_SAMPLE_MEDIA_DIR if REAL_SAMPLE_MEDIA_DIR.is_dir() else SAMPLE_MEDIA_DIR
+        if not folder.is_dir():
+            return rel(folder) + '  (not generated)'
+        count = sum(1 for item in folder.rglob('*') if item.is_file())
         if not count:
-            return rel(SAMPLE_MEDIA_DIR) + '  (empty)'
-        return '%s  (%d file%s)' % (rel(SAMPLE_MEDIA_DIR), count,
-                                    '' if count == 1 else 's')
+            return rel(folder) + '  (empty)'
+        return '%s  (%d file%s)' % (rel(folder), count, '' if count == 1 else 's')
 
     # ------------------------------------------------------------------
     # Phase 9 — browser

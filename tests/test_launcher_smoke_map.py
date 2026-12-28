@@ -81,6 +81,17 @@ def test_both_files_are_fetched_and_the_map_is_reported(launcher, capsys):
     assert made.warnings == [] and 'WEAKER' not in ready_banner(made, capsys)
 
 
+def test_the_banner_names_real_footage_to_try_the_app_with(launcher, monkeypatch, tmp_path, capsys):
+    """The smoke in ``sample_media/`` is painted, and the map reports none there."""
+    (tmp_path / 'real').mkdir()
+    (tmp_path / 'real' / 'a.jpg').write_bytes(b'')
+    monkeypatch.setattr(dev_runner, 'REAL_SAMPLE_MEDIA_DIR', tmp_path / 'real')
+    assert f'{tmp_path / "real"}  (1 file)' in ready_banner(launcher(), capsys)
+    monkeypatch.setattr(dev_runner, 'REAL_SAMPLE_MEDIA_DIR', tmp_path / 'gone')
+    monkeypatch.setattr(dev_runner, 'SAMPLE_MEDIA_DIR', tmp_path / 'painted')
+    assert f'{tmp_path / "painted"}  (not generated)' in ready_banner(launcher(), capsys)
+
+
 def test_a_verified_file_is_not_downloaded_again(launcher, capsys):
     made = launcher(present=True)
     assert run_phases(made)[0] == 'backbone ready'

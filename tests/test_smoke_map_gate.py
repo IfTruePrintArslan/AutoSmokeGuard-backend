@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 import torch
 
-from mlcore import dbnet, smoke_cver, smoke_map, smoke_map_source
+from mlcore import dbnet, selftest, smoke_cver, smoke_map, smoke_map_source
 from mlcore import pipeline as P
 from mlcore.config import MLConfig
 from mlcore.selftest import CheckResult, _check_smoke_source, smoke_source_line
@@ -550,6 +550,39 @@ def test_the_self_test_expects_what_warm_up_announced(announced, kind, status, o
     check = CheckResult(name='sample', kind=kind)
     _check_smoke_source(check, {'smoke_source': {'status': status, 'reason': 'why'}, 'frames_processed': 9}, announced)
     assert check.ok is ok
+
+
+@pytest.mark.parametrize('status, segmenter, asked, used, enforced', [
+    ('smoke_map', 'unet', None, 'real', True), ('smoke_map', 'classical', None, 'real', True),
+    ('dbnet_confirmed', 'unet', None, 'painted', True), ('fallback', 'classical', None, 'painted', False),
+    ('off', 'unet', None, 'painted', True), ('smoke_map', 'unet', 'painted', 'painted', True)])
+def test_the_self_test_takes_the_samples_that_fit_the_detector(
+        monkeypatch, tmp_path, status, segmenter, asked, used, enforced):
+    """The map reports no smoke on painted plumes, the other detectors miss some of the real ones."""
+    for name in ('real', 'painted'):
+        (tmp_path / name).mkdir()
+        for file in ('README.md', f'{name}_smoking.jpg'):
+            (tmp_path / name / file).write_bytes(b'')
+    monkeypatch.setattr(selftest, 'REAL_SAMPLE_MEDIA_DIR', tmp_path / 'real')
+    monkeypatch.setattr(selftest, 'SAMPLE_MEDIA_DIR', tmp_path / 'painted')
+    monkeypatch.setattr(selftest, 'warmup', lambda cfg: {
+        'device': 'cpu', 'segmenter_mode': segmenter, 'segmenter_ready': True, 'smoke_source': {'status': status}})
+    seen = []
+    monkeypatch.setattr(selftest, 'check_sample', lambda path, root, cfg, enforce_smoke, expected_video_source: (
+        seen.append((path.parent.name, path.name, enforce_smoke, expected_video_source))
+        or CheckResult(path.name, 'image')))
+    assert selftest.main(['--media', str(tmp_path / asked)] if asked else []) == 0
+    assert seen == [(used, f'{used}_smoking.jpg', enforced, status)]
+
+
+@pytest.mark.parametrize('status, hint', [('smoke_map', False), ('off', True)])
+def test_the_self_test_without_its_samples_says_so(monkeypatch, tmp_path, caplog, status, hint):
+    monkeypatch.setattr(selftest, 'REAL_SAMPLE_MEDIA_DIR', tmp_path / 'real')
+    monkeypatch.setattr(selftest, 'SAMPLE_MEDIA_DIR', tmp_path / 'painted')
+    monkeypatch.setattr(selftest, 'warmup', lambda cfg: {'smoke_source': {'status': status}})
+    assert selftest.run() == 2
+    assert ('tools/make_samples.py' in caplog.text) is hint, 'which makes the painted ones only'
+    assert str(tmp_path / ('painted' if hint else 'real')) in caplog.text
 
 
 def test_the_self_test_names_the_source(networks):

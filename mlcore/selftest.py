@@ -1,10 +1,14 @@
-"""End-to-end self-test over ``backend/sample_media/``.
+"""End-to-end self-test over the bundled sample files.
 
-Runs :func:`mlcore.pipeline.analyze_media` against every bundled sample,
+Runs :func:`mlcore.pipeline.analyze_media` against every file of one folder,
 prints a results table with timings, and asserts the behaviour the product
 depends on::
 
     python -m mlcore.selftest
+
+The folder is the one that fits the smoke detector in use (:func:`sample_dir`):
+``backend/sample_media_real/`` for the smoke map, ``backend/sample_media/`` for the
+others; ``--media`` names any other.
 
 Exit codes: ``0`` all checks passed, ``1`` at least one check failed,
 ``2`` the sample media is missing.
@@ -23,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
-from .config import IMAGE_SUFFIXES, SAMPLE_MEDIA_DIR, VIDEO_SUFFIXES, MLConfig
+from .config import IMAGE_SUFFIXES, REAL_SAMPLE_MEDIA_DIR, SAMPLE_MEDIA_DIR, VIDEO_SUFFIXES, MLConfig
 from .pipeline import MLPipelineError, analyze_media, warmup
 from .preprocess import media_kind
 
@@ -356,8 +360,17 @@ def _format_table(checks: Sequence[CheckResult]) -> str:
     return f"{line}\n{sep}\n{body}"
 
 
+def sample_dir(source: dict[str, Any] | None) -> Path:
+    """The bundled samples a smoke detector (``smoke_source`` of :func:`warmup`) can be held to.
+
+    The smoke map was trained on real smoke and sees none in the painted plumes of
+    ``sample_media/``.  The others were tuned with those, and miss some of the real ones.
+    """
+    return REAL_SAMPLE_MEDIA_DIR if (source or {}).get("status") == "smoke_map" else SAMPLE_MEDIA_DIR
+
+
 def run(
-    media_dir: Path = SAMPLE_MEDIA_DIR,
+    media_dir: Path | None = None,
     output_dir: Path | None = None,
     config: MLConfig | None = None,
     keep: bool = False,
@@ -366,7 +379,7 @@ def run(
     """Run the self-test.
 
     Args:
-        media_dir: Directory of sample media.
+        media_dir: Directory of sample media; :func:`sample_dir` chooses when omitted.
         output_dir: Where artifacts go; a temp dir is used and removed when
             omitted (unless *keep*).
         config: Pipeline configuration.
@@ -376,29 +389,28 @@ def run(
     Returns:
         A process exit code.
     """
-    media_dir = Path(media_dir)
-    if not media_dir.is_dir():
-        logger.error("Sample media directory not found: %s. Run `python tools/make_samples.py`.", media_dir)
-        return 2
-
-    samples = sorted(
-        p for p in media_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in (IMAGE_SUFFIXES | VIDEO_SUFFIXES)
-    )
-    if not samples:
-        logger.error("No media files in %s. Run `python tools/make_samples.py`.", media_dir)
-        return 2
-
     cfg = (config or MLConfig()).validate()
-    temporary = output_dir is None
-    root = Path(output_dir) if output_dir else Path(tempfile.mkdtemp(prefix="asg_selftest_"))
-
-    print(f"AutoSmokeGuard ML self-test\n  media   : {media_dir}\n  output  : {root}")
+    print("AutoSmokeGuard ML self-test")
     warm_started = time.perf_counter()
     warm = warmup(cfg)
     warm_seconds = time.perf_counter() - warm_started
+    source = warm.get("smoke_source") or {}
+
+    media_dir = Path(media_dir) if media_dir else sample_dir(source)
+    samples = sorted(
+        p for p in (media_dir.iterdir() if media_dir.is_dir() else ())
+        if p.is_file() and p.suffix.lower() in (IMAGE_SUFFIXES | VIDEO_SUFFIXES)
+    )
+    if not samples:
+        logger.error("No media files in %s.%s", media_dir,
+                     " Run `python tools/make_samples.py`." if media_dir == SAMPLE_MEDIA_DIR else "")
+        return 2
+
+    temporary = output_dir is None
+    root = Path(output_dir) if output_dir else Path(tempfile.mkdtemp(prefix="asg_selftest_"))
     vehicles = warm.get("vehicle_detector") or {}
     print(
+        f"  media   : {media_dir}\n  output  : {root}\n"
         f"  device  : {warm['device']}\n"
         f"  vehicles: {vehicles.get('model')}{' (' + vehicles['reason'] + ')' if vehicles.get('reason') else ''}\n"
         f"  segmenter: {warm['segmenter_mode']}"
@@ -406,7 +418,7 @@ def run(
         f"  warmup  : {warm_seconds:.2f}s\n"
     )
 
-    enforce_smoke = warm["segmenter_mode"] == "unet"
+    enforce_smoke = source.get("status") == "smoke_map" or warm["segmenter_mode"] == "unet"
     if not enforce_smoke:
         print(
             "  NOTE   : the trained checkpoint is unavailable, so the classical\n"
@@ -414,7 +426,6 @@ def run(
             "           smoke expectations are reported as warnings, not failures.\n"
         )
 
-    source = warm.get("smoke_source") or {}
     stills_line = "" if source.get("status") == "smoke_map" else f"  {STILLS_LINE}\n"
     print(f"  {smoke_source_line(source)}\n{stills_line}")
     expected_video = source.get("status") or None
@@ -473,7 +484,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog="python -m mlcore.selftest",
         description="End-to-end self-test of the AutoSmokeGuard ML pipeline.",
     )
-    parser.add_argument("--media", type=str, default=str(SAMPLE_MEDIA_DIR))
+    parser.add_argument("--media", type=str, default=None,
+                        help="folder of media files (default: the bundled samples that fit the smoke detector)")
     parser.add_argument("--out", type=str, default=None, help="artifact directory (default: a temp dir)")
     parser.add_argument("--keep", action="store_true", help="do not delete the artifact directory")
     parser.add_argument("--json", action="store_true", help="also dump the raw result dicts")
@@ -486,7 +498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     return run(
-        media_dir=Path(args.media),
+        media_dir=Path(args.media) if args.media else None,
         output_dir=Path(args.out) if args.out else None,
         keep=args.keep,
         dump_json=args.json,

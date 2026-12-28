@@ -110,7 +110,11 @@ SMOKE_MAP_SCORES = frozenset({"max", "top5"})
 #: detected vehicle: no count of vehicles includes it.
 UNIDENTIFIED_VEHICLE_TYPE = "unidentified"
 
+#: Photographs with computer-made smoke (``tools/make_samples.py``), for the older smoke
+#: detectors.  The smoke map reports none on them: it was trained on real smoke.
 SAMPLE_MEDIA_DIR: Path = BACKEND_ROOT / "sample_media"
+#: Real footage, for demonstrations and for the smoke map.
+REAL_SAMPLE_MEDIA_DIR: Path = BACKEND_ROOT / "sample_media_real"
 
 IMAGE_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"})
 VIDEO_SUFFIXES: frozenset[str] = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"})

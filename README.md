@@ -557,9 +557,11 @@ request (`settings.model`) is used as it is.
   and 55 % (mean over the grades; the formula of the other detectors 30 % and 31 %, two
   people agree on 72 %). Faint smoke comes out as "moderate" more often than as "low".
 - **Painted smoke is no smoke to it.** The smoking files in `sample_media/` are clean
-  photographs with computer-made plumes; the map gives those at most 0.02, reports no
-  smoke, and the self-test fails on them (`ASG_SMOKE_SOURCE=cver` or `unet` passes). On
-  the real footage in `sample_media_real/` it is right on all six files.
+  photographs with computer-made plumes; the map gives those at most 0.02 and reports no
+  smoke. **Try the app with `sample_media_real/`**, real footage, where it is right on all
+  six files (no measure of accuracy: none was trained on, but the thresholds were chosen on
+  clips that include most of them). `python -m mlcore.selftest` uses that folder with the
+  map and `sample_media/` with the other detectors.
 - **Speed** has not been timed on an idle machine yet.
 - The admin **`smoke_mask_threshold` has no effect** on it: regions start at the
   region threshold above, and are measured and drawn from there.
@@ -886,5 +888,5 @@ with `--auto` and skips files that already have that marker. `contenttypes`,
 relative to `MEDIA_ROOT`.
 
 `python -m mlcore.selftest` is a separate, non-pytest end-to-end check that
-exercises the real pipeline against `backend/sample_media/` and asserts the
+exercises the real pipeline against the bundled sample files and asserts the
 NFR budgets directly (see `mlcore/README.md`).

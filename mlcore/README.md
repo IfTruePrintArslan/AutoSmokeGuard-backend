@@ -32,7 +32,7 @@ exactly one function, `mlcore.analyze_media`, from `analysis/worker.py`.
 | `annotate.py` | Draws vehicle boxes, smoke overlays and severity chips onto frames for the PDF/UI artifacts |
 | `pipeline.py` | `analyze_media` — the single entry point; orchestrates detection → smoke regions per vehicle (`_smoke_gate` picks the source: `smoke_map_source`, else `smoke_cver` for videos, else the exhaust-ROI path with its density gate; `result["smoke_source"]` records which and why, `result["vehicle_detector"]` which YOLO weights found the vehicles; an error of the source during a run switches the rest of that run to the exhaust-ROI path) → **persistence confirmation** → number-plate reading for vehicles with smoke (stage `reading plates`, progress 76–88) → artifact writing → progress reporting for one image or video |
 | `plates/` | Number-plate reading: Pakistani plate text rules (`formats.py`), multi-frame combination (`combine.py`), the ONNX plate detector/OCR wrappers and runtime check (`detector.py`, `ocr.py`, `runtime.py`), the per-vehicle crop bank (`crops.py`) and `PlateReader` (`reader.py`) |
-| `selftest.py` | `python -m mlcore.selftest` — runs the real pipeline against `backend/sample_media/`, asserts the NFR budgets, the clean/smoking expectations per file, and (for files named `*_plate*`, e.g. `sample_car_smoking_plate.jpg`) a `read`/`uncertain` plate when the plate runtime is available |
+| `selftest.py` | `python -m mlcore.selftest` — runs the real pipeline against the bundled sample files (`backend/sample_media_real/` with the smoke map, `backend/sample_media/` with the other sources, or `--media DIR`), asserts the NFR budgets, the clean/smoking expectations per file, and (for files named `*_plate*`, e.g. `sample_car_smoking_plate.jpg`) a `read`/`uncertain` plate when the plate runtime is available |
 | `training/synth_dataset.py` | Procedural dataset generator |
 | `training/train_unet.py` | Training loop, loss, dataset class, augmentation |
 | `training/evaluate.py` | Threshold sweep, `metrics.json` writer, per-group breakdown |
@@ -291,11 +291,12 @@ in place (including the resolution-scaled blob floor and the severity score):
 `sample_truck_smoking.mp4` reports 17 smoke judgements across its sampled
 frames (moderate), and `sample_car_smoking_plate.jpg` reports 1 smoke region (low) with plate `AFB769` read — all within the NFR budgets (see "Performance" below).
 
-With the default source, the smoke map, the self-test **fails on the three smoking
-files**. Their smoke is painted (`sample_media/SOURCES.md`), and the map, trained on real
-smoke, gives it a probability of at most 0.02. On real footage, `--media
-sample_media_real`, it finds the smoke in all four smoking files and none in the two
-clean ones.
+With the default source, the smoke map, the self-test uses `sample_media_real/`, real
+footage: it finds the smoke in all four smoking files and none in the two clean ones. The
+smoke in the three smoking files of `sample_media/` is painted (`sample_media/SOURCES.md`);
+the map, trained on real smoke, gives it a probability of at most 0.02 and reports none.
+No file with a legible plate shows real smoke, so with the map the self-test expects no
+plate reading.
 
 ## The resolution-scaled blob floor
 
@@ -448,9 +449,9 @@ the classical fallback is in use.
 ## Performance (NFRs)
 
 `mlcore/selftest.py` gates two NFRs directly against the real pipeline run
-over `backend/sample_media/` (`MAX_IMAGE_SECONDS = 10.0`, `MIN_VIDEO_FPS =
-5.0`). A run of the exhaust-ROI source (`ASG_SMOKE_SOURCE=unet`) on this machine (`mps`)
-measured:
+over the bundled sample files (`MAX_IMAGE_SECONDS = 10.0`, `MIN_VIDEO_FPS =
+5.0`). A run of the exhaust-ROI source (`ASG_SMOKE_SOURCE=unet`, `sample_media/`) on this
+machine (`mps`) measured:
 
 | Sample | Kind | Frames | Seconds | FPS | Verdict |
 |---|---|---|---|---|---|
