@@ -158,6 +158,8 @@ PLATE_STATUS_PREFIX = 'plate reading:'
 SMOKE_MAP_BACKBONE = fetch_smoke_map.DEFAULT_DEST
 DBNET_WEIGHTS = fetch_dbnet.DEFAULT_DEST
 SMOKE_STATUS_MODULE = 'mlcore.smoke_cver'
+#: How the names of the environment settings mlcore reads begin (mlcore/config.py).
+MLCORE_ENV = ('ASG_ML_', 'ASG_SMOKE_', 'ASG_DBNET_', 'ASG_FORCE_CPU')
 SMOKE_STATUS_PREFIX = 'smoke detector:'
 SMOKE_STATUS_MAP = 'smoke detector: smoke map (photos and videos)'
 SMOKE_STATUS_READY = 'smoke detector: DB-Net confirmed (video)'
@@ -1211,6 +1213,7 @@ class Launcher:
         self.failures = []
         self.smoke_map_problem = None    # why its backbone was not downloaded (phase_smoke_map)
         self.smoke_detector_notice = []  # lines for the ready banner (phase_dbnet)
+        self.not_expanded = set()        # backend/.env keys already warned about (_env_file_only)
         self.stop_requested = threading.Event()
         self.shutdown_done = threading.Event()
         self.started_at = time.monotonic()
@@ -1812,17 +1815,33 @@ class Launcher:
           expand ``${VAR}`` the way the server does.  A value containing ``$`` is
           therefore ignored here, with a warning to write the path out.
         """
-        if 'ASG_ML_ASSETS' in os.environ:
+        return self._env_file_only('ASG_ML_ASSETS')
+
+    def _env_file_only(self, key):
+        """``{key: value}`` when it is set only in backend/.env, by the rules of :meth:`ml_assets_env`."""
+        if key in os.environ:
             return {}
-        value = dev_db.read_env_value(ENV_FILE, 'ASG_ML_ASSETS')
+        value = dev_db.read_env_value(ENV_FILE, key)
         if value and '$' in value:
-            if not getattr(self, '_warned_ml_assets', False):
-                self._warned_ml_assets = True
-                self.warn('ASG_ML_ASSETS in %s uses $-interpolation, which the launcher does not '
-                          'expand; write the path out (or set it in the environment) so the launcher '
-                          'and the server use the same directory' % rel(ENV_FILE))
+            if key not in self.not_expanded:
+                self.not_expanded.add(key)
+                self.warn('%s in %s uses $-interpolation, which the launcher does not expand; write the '
+                          'value out (or set it in the environment) so the launcher and the server agree'
+                          % (key, rel(ENV_FILE)))
             return {}
-        return {'ASG_ML_ASSETS': value} if value else {}
+        return {key: value} if value else {}
+
+    def mlcore_env(self):
+        """The settings mlcore reads that are set only in backend/.env, for a child that runs mlcore alone.
+
+        The server gets them from the file; without them the child would describe another
+        configuration.
+        """
+        found = {}
+        for key in dev_db.read_env_keys(ENV_FILE):
+            if key.startswith(MLCORE_ENV):
+                found.update(self._env_file_only(key))
+        return found
 
     def smoke_map_backbone(self):
         """Where the server will look for the smoke map's backbone."""
@@ -1865,8 +1884,8 @@ class Launcher:
         The backend answers because it holds the sha256 pin, the device choice
         and the configuration (``ASG_SMOKE_SOURCE``).  Informational only.
         """
-        env = self.base_env({'PYTHONPATH': str(BACKEND_DIR),
-                             'ASG_WORKER_BOOTSTRAP': 'False', **self.ml_assets_env()})
+        env = self.base_env({**self.mlcore_env(), 'PYTHONPATH': str(BACKEND_DIR),
+                             'ASG_WORKER_BOOTSTRAP': 'False'})
         try:
             _, output = self.run(
                 self.python_cmd('-m', SMOKE_STATUS_MODULE), cwd=BACKEND_DIR,

@@ -476,8 +476,12 @@ class _FrameAnalyzer:
         self.helper_vehicles = []
         self.unidentified = None
         if use_helpers:
-            detections, helpers = self.detector.detect_with_helpers(working, self.config.smoke_helper_min_conf)
-        else:
+            try:
+                detections, helpers = self.detector.detect_with_helpers(working, self.config.smoke_helper_min_conf)
+            except Exception as exc:  # noqa: BLE001 - the plain detector takes over
+                self.stop_helpers(exc)
+                use_helpers = False
+        if not use_helpers:
             detections = self.detector.detect(working)
 
         if cver is not None:
@@ -562,15 +566,21 @@ class _FrameAnalyzer:
 
         return vehicles, working
 
+    def stop_helpers(self, exc: Exception) -> None:
+        """An error in the helper step: the run goes on without helper boxes and their confirmation threshold."""
+        logger.warning("Helper boxes failed (%s, %d frame(s) sampled so far); off for the rest of the run.",
+                       type(exc).__name__, self._sampled, exc_info=True)
+        self.helper_failure = type(exc).__name__
+        if self.cver is not None:
+            self.cver.config = self.config      # undoes _use_dbnet
+
     def _analyze_helpers(self, cver: Any, raw: np.ndarray, working: np.ndarray, detections: list[dict[str, Any]],
                          helpers: list[dict[str, Any]], seq: int) -> None:
         """Fill :attr:`helper_vehicles` for this frame; a failure only switches the helpers off."""
         try:
             smoke = cver.analyze_helpers(raw, working, detections, helpers, index=seq)
         except Exception as exc:  # noqa: BLE001 - the vehicles of this frame are already analysed
-            logger.warning("Helper boxes failed on sampled frame %d (%s); off for the rest of the run.",
-                           seq, type(exc).__name__, exc_info=True)
-            self.helper_failure = type(exc).__name__
+            self.stop_helpers(exc)
             return
         self.helper_vehicles = [{**d, "smoke": smoke.get(i)} for i, d in enumerate(helpers)]
 
@@ -839,8 +849,13 @@ def _analyze_media(
             del best_frames[MAX_ANNOTATED_FRAMES:]
 
         if helper_vehicles is not None:
-            _collect_helpers(helper_vehicles, analyzer, vehicles, track_ids, int(frame_index), float(timestamp),
-                             raw_frame, working, out_root, {entry[1] for entry in best_frames})
+            try:
+                _collect_helpers(helper_vehicles, analyzer, vehicles, track_ids, int(frame_index), float(timestamp),
+                                 raw_frame, working, out_root, {entry[1] for entry in best_frames})
+            except Exception as exc:  # noqa: BLE001 - the vehicles of the run are not affected
+                analyzer.stop_helpers(exc)
+                _remove_written_artifacts(helper_vehicles.records(), out_root)
+                helper_vehicles = None
 
         # The frame (and every mask taken from it) is no longer needed.
         del raw_frame, working, vehicles, shown, lone
@@ -898,19 +913,25 @@ def _analyze_media(
     transient = bool(smoke_regions) and not single_frame and not confirmed
     # The smoke map's rule judges every vehicle by itself, the others' the clip.
     vehicle_by_vehicle = smoke_gate.status == SMOKE_STATUS_MAP and not single_frame
-    helper_report: dict[str, Any] | None = None
     helper_tracks: list[Any] = []
     same_vehicle: frozenset[int] = frozenset()
+    one_id: dict[int, int] = {}
     # In a single frame one response is all there can be, as for the normal boxes.
     helper_rule = PersistenceRule(1, 1, 0.0) if single_frame else persistence
     if helper_vehicles is not None:
-        helper_tracks = helper_vehicles.confirm(tracks, confirmed, helper_rule)
+        try:
+            helper_tracks = helper_vehicles.confirm(tracks, confirmed, helper_rule)
+            if helper_tracks:
+                best_frames = helper_vehicles.annotate(best_frames, helper_tracks)
+        except Exception as exc:  # noqa: BLE001 - nothing of the normal vehicles has changed yet
+            analyzer.stop_helpers(exc)
+            helper_tracks = []
         same_vehicle = frozenset().union(*(t.vehicle_tracks for t in helper_tracks))
+        # Helper boxes can show that several normal tracks are one vehicle: list it once.
+        one_id = {own: t.index for t in helper_tracks for own in t.vehicle_tracks if own != t.index}
+        for record in all_vehicles:
+            record["track_index"] = one_id.get(record["track_index"], record["track_index"])
         _remove_unconfirmed_helpers(helper_vehicles, helper_tracks, out_root)
-        helper_report = helper_vehicles.report(cfg.smoke_helper_min_conf, helper_tracks,
-                                               getattr(analyzer, "helper_failure", None))
-    if helper_tracks:
-        best_frames = helper_vehicles.annotate(best_frames, helper_tracks)
     discarded_regions = 0
     if transient or vehicle_by_vehicle:
         keep = same_vehicle
@@ -928,7 +949,10 @@ def _analyze_media(
         best_frames.sort(key=lambda item: (item[0], -item[1]), reverse=True)
         del best_frames[MAX_ANNOTATED_FRAMES:]
         if plate_bank is not None:
-            helper_vehicles.hand_over_plate_crops(plate_bank, helper_tracks)
+            try:
+                helper_vehicles.hand_over_plate_crops(plate_bank, helper_tracks)
+            except Exception as exc:  # noqa: BLE001 - costs the reader some crops, never the smoke result
+                analyzer.stop_helpers(exc)
 
     # Smoke without a vehicle joins after everything that judges and counts vehicles: it is
     # a finding, not a detected vehicle, so "0 vehicles, 1 smoke region" is a result.
@@ -997,8 +1021,9 @@ def _analyze_media(
         del annotated
 
     elapsed = time.time() - started
-    tracked_vehicles = len(tracks) + sum(not t.vehicle_tracks for t in helper_tracks)
-    confirmed_vehicles = len(confirmed) + len({t.index for t in helper_tracks})
+    helper_failure = getattr(analyzer, "helper_failure", None)
+    tracked_vehicles = len(tracks) - len(one_id) + sum(not t.vehicle_tracks for t in helper_tracks)
+    confirmed_vehicles = len(confirmed) + len(helper_tracks)
     result: dict[str, Any] = {
         "total_vehicles": total_vehicles,
         "total_smoke": len(smoke_regions),
@@ -1028,7 +1053,8 @@ def _analyze_media(
             "confirmed": ([{**track.as_dict(), **_strength(track, persistence)} for track in confirmed]
                           + [{**t.as_dict(), **_strength(t.track, helper_rule)} for t in helper_tracks]),
             # Only in a run that uses helper boxes (mlcore.smoke_helpers).
-            **({"helper_boxes": helper_report} if helper_report is not None else {}),
+            **({"helper_boxes": helper_vehicles.report(cfg.smoke_helper_min_conf, helper_tracks, helper_failure)}
+               if helper_vehicles is not None else {}),
         },
         # One entry per listed vehicle, and whether/why plates were read.
         # See _read_plates for the shapes and _list_duplicates_once for the merge.
@@ -1039,7 +1065,7 @@ def _analyze_media(
         # Which vehicle detector ran, and why not the one that goes with the smoke map.
         "vehicle_detector": _vehicle_detector_result(cfg, smoke_gate),
         # Whether low-confidence helper boxes took part in it (mlcore.smoke_helpers).
-        "smoke_helper_boxes": _helper_boxes_result(smoke_gate, cver_failure, getattr(analyzer, "helper_failure", None)),
+        "smoke_helper_boxes": _helper_boxes_result(smoke_gate, cver_failure, helper_failure),
     }
     _emit(progress_cb, 100, "done")
     logger.info(
@@ -1196,16 +1222,17 @@ def _collect_helpers(collector: HelperVehicles, analyzer: Any, vehicles: Sequenc
                 "confidence": smoke["confidence"], "area_ratio": smoke["area_ratio"], "opacity": smoke["opacity"],
                 "mask_box": None,
             }
-            # Clean helper rows get no crop: most helpers are never reported.
-            _write_vehicle_artifacts(record, helper, working, out_root, collector.row_count + len(rows),
-                                     collector.budget, prefix="h")
         rows.append((helper, record))
+    first = collector.row_count
     ids = collector.add(frame_index, timestamp, vehicles, track_ids, rows, working, _drawable,
                         _frame_interest, shortlisted, MAX_ANNOTATED_FRAMES)
-    if collector.plates is not None:
-        for (helper, _record), track in zip(rows, ids):
-            if _has_smoke(helper):
-                _offer_plate_crop(collector.plates, track, raw_frame, helper["bbox"])
+    # The files come last: from here on the collector knows every record that has one.
+    for number, ((helper, record), track) in enumerate(zip(rows, ids), start=first):
+        if not _has_smoke(helper):
+            continue                    # no crop: most helpers are never reported
+        _write_vehicle_artifacts(record, helper, working, out_root, number, collector.budgets[track], prefix="h")
+        if collector.plates is not None:
+            _offer_plate_crop(collector.plates, track, raw_frame, helper["bbox"])
 
 
 def _remove_unconfirmed_helpers(collector: HelperVehicles, tracks: Sequence[Any], out_root: Path) -> None:

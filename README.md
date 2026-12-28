@@ -580,10 +580,12 @@ vehicle and the clip would stay silent. So boxes from 0.15 up to that threshold 
 part in the smoke step, and nowhere else (`mlcore/smoke_helpers.py`):
 
 - a helper box can only get a smoke region that no normal vehicle got;
-- it is reported only when its smoke is confirmed — in a video by the persistence
-  rule: either under a normal vehicle that it turns out to be, or as a vehicle of its
-  own with the type `vehicle`, because the detector's label is a guess at that
-  confidence;
+- it is reported only when its vehicle is confirmed — in a video by the persistence
+  rule, counted over all of that vehicle's boxes: either under a normal vehicle that it
+  turns out to be, or as a vehicle of its own with the type `vehicle`, because the
+  detector's label is a guess at that confidence;
+- a vehicle confirmed this way is listed once, also when its normal boxes had formed
+  several tracks; boxes in view at the same time stay different vehicles;
 - all other helper boxes are dropped, with their files.
 
 With the smoke map they are on for photos and videos on every device. On the DB-Net
@@ -595,17 +597,28 @@ A stricter threshold would turn the boxes it leaves out into helper boxes and br
 their alarms back: at 0.75 (the strict end of the upload page's slider), false alarms
 of the DB-Net path on 14 clean tuning clips, picked because they are prone to them,
 fell from 11 to 4 without helper boxes and stayed at 11 with them. So a strict run also
-misses the smoke that only helper boxes would catch, as it did before they existed.
+misses the smoke that only helper boxes would catch, as it did before they existed. On
+the DB-Net path the SmokeUNet threshold is 0.5 again there, so a slightly stricter
+vehicle threshold can show more smoke, not less: `sample_truck_smoking.mp4` has 1
+confirmed vehicle at 0.35 and 2 at 0.36. On the upload page the untouched slider shows
+50 but sends nothing, so the admin's threshold applies (0.35 by default, with helper
+boxes); moved and put back to 50 it sends 0.45, without them.
 
 `MLConfig.smoke_helper_boxes` is `auto` (the rule above), `on` or `off`;
-`ASG_SMOKE_HELPER_BOXES` overrides it. They are never used on the exhaust-ROI path, or
-at a vehicle threshold of 0.15 or less (no box left to help with). Every result says
-whether they were used: `analyze_media(...)["smoke_helper_boxes"]` is `{"used",
-"failure"}`, where `failure` names the error if the step broke and was switched off
-part-way. The worker stores it next to `smoke_source`.
+`ASG_SMOKE_HELPER_BOXES` overrides it (a value it does not know is ignored, with a
+warning). They are never used on the exhaust-ROI path, or at a vehicle threshold of 0.15
+or less (no box left to help with). Every result says whether they were used:
+`analyze_media(...)["smoke_helper_boxes"]` is `{"used", "failure"}`. The worker stores it
+next to `smoke_source`, and the PDF report has a line about it when they were used.
 
-**Final test on the DB-Net path**, scored once (28 December 2026): 295 real clips, on
-mps, at the default vehicle threshold, plate reading off.
+An error in the helper step never fails the analysis. `failure` names it, whichever
+part broke, and the rest of the run goes on without helper boxes (on the DB-Net path at
+0.5; the frames before it keep their verdict at 0.7). What helper boxes had found by then
+is still reported if it is confirmed, except when the error was in keeping track of them:
+then none is.
+
+**Final test on the DB-Net path**, scored once (28 December 2026): 295 real clips of 30
+sampled frames each, on mps, at the default vehicle threshold, plate reading off.
 
 | | Without helper boxes (0.5) | With helper boxes (0.7) |
 |---|---|---|
@@ -619,7 +632,13 @@ interval 1.9 to 10.0. False alarms did not change: one went away, another
 appeared, and **about one clean clip in five still raises one**. The place of an
 alarm was judged on a coarse 8×6 grid. The boxes and the threshold were tested
 together, so the gain cannot be split between them. The test covers neither CUDA
-nor CPU, where that path has helper boxes off, nor any other vehicle threshold.
+nor CPU, where that path has helper boxes off, nor any other vehicle threshold, nor
+longer videos: the app samples up to 300 frames, and more frames give more chances for a
+false alarm.
+
+The rules for which boxes are one vehicle were corrected after that test. Run again
+on the same 295 clips, the corrected code raises the same alarm on every clip; in five
+of them it lists one smoking vehicle where two were listed.
 
 The same run took 884 s with helper boxes and 813 s without, for 8,850 frames:
 100 against 92 ms per frame, on a GPU that other jobs were using too.
@@ -714,8 +733,9 @@ detector"), by the Docker build (`--build-arg FETCH_DBNET=0` to skip; the
 build never copies a local copy in, see `.dockerignore`) or by
 `python tools/fetch_dbnet.py`, into `$ASG_ML_ASSETS/dbnet/` (default
 `backend/ml_assets/dbnet/`; the launcher also honours `ASG_ML_ASSETS` from
-`backend/.env`, but not `${VAR}` interpolation there — write the path out), and kept only if its size and sha256 match the
-pins (`mlcore/config.py`, provenance in `ml_assets/dbnet/SOURCE.md`). It is
+`backend/.env`, and its status line the other model settings there, but not
+`${VAR}` interpolation — write the value out), and kept only if its size and
+sha256 match the pins (`mlcore/config.py`, provenance in `ml_assets/dbnet/SOURCE.md`). It is
 read once and loaded from the verified bytes with `weights_only=True` and
 `strict=True`. The download always checks the server's certificate; when Python
 has no trusted certificates of its own (python.org's Python for macOS), it uses

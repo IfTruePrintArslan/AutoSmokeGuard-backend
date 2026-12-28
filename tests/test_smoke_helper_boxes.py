@@ -154,10 +154,16 @@ def test_an_unknown_value_means_auto_and_is_logged(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger='asg.ml'):
         assert setting('sometimes') == 'auto'
         assert MLConfig(smoke_helper_boxes=None).validate().smoke_helper_boxes == 'auto'
-        monkeypatch.setenv('ASG_SMOKE_HELPER_BOXES', 'perhaps')
-        assert setting('auto') == 'auto'
-    assert [name in record.getMessage() for name, record in zip(('sometimes', 'None', 'perhaps'), caplog.records)] == [
-        True] * 3
+    assert [name in record.getMessage() for name, record in zip(('sometimes', 'None'), caplog.records)] == [True] * 2
+
+
+@pytest.mark.parametrize('configured', ['off', 'on', 'auto'])
+def test_a_typo_in_the_environment_is_ignored_and_logged(monkeypatch, caplog, configured):
+    """The run keeps its setting: a mistyped "off" must not switch anything on."""
+    monkeypatch.setenv('ASG_SMOKE_HELPER_BOXES', 'disabled')
+    with caplog.at_level(logging.WARNING, logger='asg.ml'):
+        assert setting(configured) == configured
+    assert ["ASG_SMOKE_HELPER_BOXES='disabled'" in record.getMessage() for record in caplog.records] == [True]
 
 
 @pytest.mark.parametrize('env, configured, expected', [
@@ -677,10 +683,11 @@ def test_silent_helpers_do_not_confirm_a_vehicle(monkeypatch, tmp_path):
 # whole runs through the real frame analyzer, DB-Net step and tracker:
 # only the three networks are scripted
 # --------------------------------------------------------------------------- #
-def run_real(monkeypatch, tmp_path, frames, name='on', on=True, stride=1, probability=0.9, grid=ScriptedNetworks.grid):
+def run_real(monkeypatch, tmp_path, frames, name='on', on=True, stride=1, probability=0.9, grid=ScriptedNetworks.grid,
+             plate_enabled=False):
     clip = scripted_clip(monkeypatch, tmp_path, frames, probability)
     monkeypatch.setattr(P, '_smoke_gate', lambda *a, **k: dbnet_gate(on, stride, grid))
-    return P.analyze_media(clip, tmp_path / name, MLConfig(device='cpu', enhance=False, plate_enabled=False))
+    return P.analyze_media(clip, tmp_path / name, MLConfig(device='cpu', enhance=False, plate_enabled=plate_enabled))
 
 
 def helper_rows(result):
