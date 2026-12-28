@@ -42,6 +42,7 @@ from .models import (
     public_severity,
     STATUS_CHOICES,
     VEHICLE_TYPE_CHOICES,
+    VEHICLE_UNIDENTIFIED,
     PLATE_READ,
     PLATE_SKIPPED,
     PLATE_SOURCE_CHOICES,
@@ -183,8 +184,17 @@ class DetectedVehicleSerializer(serializers.ModelSerializer):
     ``smoke_regions`` is read through ``list(...)`` so a prefetched cache is
     used as-is.  Calling ``.first()`` would issue a fresh query per vehicle
     and reintroduce the N+1 the detail view's ``prefetch_related`` removes.
+
+    Smoke that belongs to no detected vehicle comes as a row of type
+    ``unidentified`` ("Vehicle not identified"), in a video one for each frame
+    with it, around the smoke instead of a vehicle: ``confidence``,
+    ``crop_path`` and ``identified_vehicle_id`` are ``null``, and
+    ``total_vehicles`` does not count it.
     """
 
+    vehicle_type_label = serializers.CharField(source='get_vehicle_type_display',
+                                               read_only=True)
+    confidence = serializers.SerializerMethodField()
     bounding_box = BoundingBoxSerializer(read_only=True)
     crop_path = serializers.SerializerMethodField()
     smoke = serializers.SerializerMethodField()
@@ -195,8 +205,12 @@ class DetectedVehicleSerializer(serializers.ModelSerializer):
         model = DetectedVehicle
         fields = ('vehicle_id', 'vehicle_type', 'bounding_box', 'confidence',
                   'frame_number', 'timestamp_seconds', 'crop_path', 'smoke',
-                  'identified_vehicle_id')
+                  'identified_vehicle_id', 'vehicle_type_label')
         read_only_fields = fields
+
+    def get_confidence(self, vehicle) -> float | None:
+        """Detector confidence, 0-1; ``null`` when no detected vehicle is behind the row."""
+        return None if vehicle.vehicle_type == VEHICLE_UNIDENTIFIED else vehicle.confidence
 
     def get_crop_path(self, vehicle) -> str | None:
         """URL of the cropped vehicle JPEG, or ``null``."""
@@ -485,6 +499,24 @@ class HistoryRowSerializer(AnalysisRowSerializer):
         return shown
 
 
+class SmokeDetectorSerializer(serializers.Serializer):
+    """Which smoke detector made a result (``mlcore.run_notes``)."""
+
+    source = serializers.ChoiceField(choices=[
+        ('smoke_map', 'Smoke map'),
+        ('dbnet', 'DB-Net regions confirmed by SmokeUNet'),
+        ('exhaust_roi', 'SmokeUNet at the exhaust of each vehicle'),
+        ('classical', 'Image filter at the exhaust of each vehicle'),
+    ])
+    backup = serializers.BooleanField(
+        help_text='Something stood in for a better part of the detector, or '
+                  'did not work.')
+    note = serializers.CharField(
+        allow_blank=True,
+        help_text='What and why, in a plain sentence; empty when `backup` is '
+                  'false.')
+
+
 class AnalysisDetailSerializer(AnalysisRowSerializer):
     """
     The full result: the row plus every detection and the run's provenance.
@@ -503,6 +535,7 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
                                                       read_only=True)
     plate_run = serializers.SerializerMethodField()
     report_stale = serializers.SerializerMethodField()
+    smoke_detector = serializers.SerializerMethodField()
 
     class Meta(AnalysisRowSerializer.Meta):
         # ``report_status`` is appended, never inserted: the key is additive
@@ -511,7 +544,7 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
             'settings_snapshot', 'frames_processed', 'error_message',
             'annotated_frames', 'vehicles', 'segmenter_mode', 'device',
             'report_status', 'identified_vehicles', 'plate_run',
-            'report_stale',
+            'report_stale', 'smoke_detector',
         )
         read_only_fields = fields
 
@@ -540,6 +573,15 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
         snapshot = analysis.settings_snapshot or {}
         runtime = snapshot.get(RUNTIME_KEY)
         return runtime if isinstance(runtime, dict) else {}
+
+    @extend_schema_field(SmokeDetectorSerializer(allow_null=True))
+    def get_smoke_detector(self, analysis):
+        """Which smoke detector ran and whether it was a backup; ``null`` before this was recorded."""
+        found = self._runtime(analysis).get('smoke_detector')
+        if not isinstance(found, dict) or not found.get('source'):
+            return None
+        note = str(found.get('note') or '')
+        return {'source': str(found['source']), 'backup': bool(found.get('backup')), 'note': note}
 
     @extend_schema_field(serializers.DictField())
     def get_settings_snapshot(self, analysis):

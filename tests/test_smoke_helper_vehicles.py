@@ -385,7 +385,7 @@ def test_a_video_that_turns_out_to_have_one_frame_leaves_no_helper_files(monkeyp
     like_a_photo = P._SmokeGate(P.SMOKE_STATUS_STILL, P.SMOKE_REASON_SINGLE_FRAME)
     real_write, written = P._write_vehicle_artifacts, []
     monkeypatch.setattr(P, '_planned_frames', lambda *a: None)       # the file does not say how many it has
-    monkeypatch.setattr(P, '_smoke_gate', lambda cfg, kind, planned=None: (
+    monkeypatch.setattr(P, '_smoke_gate', lambda cfg, kind, planned=None, failure=None: (
         like_a_photo if planned == 1 else dbnet_gate(True, 1, ScriptedNetworks.grid)))
 
     def write(record, *args, **kwargs):

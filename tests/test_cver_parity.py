@@ -65,7 +65,7 @@ def segmenter():
 
 
 def _config(**overrides):
-    return MLConfig(device='cpu', **overrides).validate()
+    return MLConfig(**{'device': 'cpu', 'smoke_source': 'cver', **overrides}).validate()
 
 
 def _video(name):
@@ -205,7 +205,7 @@ def _analyze_with_recordings(video, stride, grids, monkeypatch, tmp_path, cfg):
     grid_of = grids[Path(video).stem]
     gate = P._SmokeGate(P.SMOKE_STATUS_DBNET, '', int(stride), 'cpu',
                         lambda raw: grid_of[by_frame[raw.tobytes()]])
-    monkeypatch.setattr(P, '_smoke_gate', lambda _cfg, kind, planned=None: gate if kind == 'video' else None)
+    monkeypatch.setattr(P, '_smoke_gate', lambda _cfg, kind, *_: gate if kind == 'video' else None)
     scripted = iter(_detections(SPEC['videos'][video]))
     monkeypatch.setattr(P.VehicleDetector, 'detect', lambda self, frame, conf=None: next(scripted))
     return P.analyze_media(path, tmp_path / 'out', cfg)

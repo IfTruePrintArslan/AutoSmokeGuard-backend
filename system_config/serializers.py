@@ -185,8 +185,11 @@ def _runtime_snapshot():
     still writing that package, and a half-installed/missing ``mlcore`` must
     never take down the settings endpoint the Upload screen polls for its
     limits. On any failure ``device`` and ``segmenter_mode`` fall back to
-    ``"unknown"`` rather than propagating the exception.
+    ``"unknown"`` rather than propagating the exception, and ``smoke_map`` to
+    ``False``.
     """
+    from analysis.services import default_model_name, smoke_map_runs
+
     asg = settings.ASG
     yolo_present = Path(asg['YOLO_WEIGHTS']).exists()
     segmenter_present = Path(asg['SEGMENTER_WEIGHTS']).exists()
@@ -205,10 +208,11 @@ def _runtime_snapshot():
 
     return {
         'device': device,
-        'detector_model': Path(str(asg['YOLO_WEIGHTS'])).stem,
+        'detector_model': default_model_name(),
         'segmenter_mode': segmenter_mode,
         'yolo_weights_present': yolo_present,
         'segmenter_weights_present': segmenter_present,
+        'smoke_map': smoke_map_runs(),
         'worker_threads': asg['WORKER_THREADS'],
         'model_metrics': _model_metrics(),
     }
@@ -223,10 +227,15 @@ class SystemRuntimeSerializer(serializers.Serializer):
     """
     device = serializers.CharField()
     detector_model = serializers.CharField(
-        help_text='Model id (file stem, never a path) of the default detector.')
+        help_text='Model id (file stem, never a path) of the vehicle detector '
+                  'a new analysis uses unless the client names another.')
     segmenter_mode = serializers.CharField()
     yolo_weights_present = serializers.BooleanField()
     segmenter_weights_present = serializers.BooleanField()
+    smoke_map = serializers.BooleanField(
+        help_text='Whether a new analysis uses the smoke map. False: its '
+                  'files are missing or damaged, or a setting chose another '
+                  'smoke detector.')
     worker_threads = serializers.IntegerField()
     model_metrics = serializers.DictField(allow_null=True)
 

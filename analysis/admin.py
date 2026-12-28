@@ -8,8 +8,15 @@ fail?"), not for data entry.
 from django.contrib import admin
 
 from .models import (
-    AnalysisResult, DetectedVehicle, IdentifiedVehicle, SmokeRegion,
+    VEHICLE_UNIDENTIFIED, AnalysisResult, DetectedVehicle, IdentifiedVehicle,
+    SmokeRegion,
 )
+
+
+@admin.display(description='confidence', ordering='confidence')
+def detector_confidence(vehicle):
+    """The detector's confidence; "-" for smoke without a vehicle, which it did not detect."""
+    return '-' if vehicle.vehicle_type == VEHICLE_UNIDENTIFIED else vehicle.confidence
 
 
 class SmokeRegionInline(admin.TabularInline):
@@ -33,7 +40,7 @@ class DetectedVehicleInline(admin.TabularInline):
     model = DetectedVehicle
     extra = 0
     can_delete = False
-    fields = ('vehicle_id', 'vehicle_type', 'confidence', 'frame_number',
+    fields = ('vehicle_id', 'vehicle_type', detector_confidence, 'frame_number',
               'timestamp_seconds', 'bounding_box')
     readonly_fields = fields
     show_change_link = True
@@ -109,7 +116,7 @@ class AnalysisResultAdmin(admin.ModelAdmin):
 class DetectedVehicleAdmin(admin.ModelAdmin):
     """Flat view of every detection, for cross-run queries."""
 
-    list_display = ('vehicle_id', 'analysis', 'vehicle_type', 'confidence',
+    list_display = ('vehicle_id', 'analysis', 'vehicle_type', detector_confidence,
                     'frame_number', 'timestamp_seconds')
     list_filter = ('vehicle_type',)
     search_fields = ('vehicle_id', 'analysis__analysis_id')

@@ -35,7 +35,8 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
 
 from .models import (
-    STATUS_CHOICES, AnalysisResult, DetectedVehicle, IdentifiedVehicle,
+    STATUS_CHOICES, VEHICLE_UNIDENTIFIED, AnalysisResult, DetectedVehicle,
+    IdentifiedVehicle,
 )
 
 #: ICU's root-locale collation.  initdb creates it on every PostgreSQL built
@@ -82,6 +83,7 @@ VEHICLE_TYPE_FILTER_CHOICES = (
     ('bus', 'Bus'),
     ('truck', 'Truck'),
     ('vehicle', 'Vehicle'),
+    (VEHICLE_UNIDENTIFIED, 'Vehicle not identified'),
 )
 
 

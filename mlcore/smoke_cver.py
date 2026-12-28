@@ -8,14 +8,16 @@ dirt or bodywork rather than the plume, and plumes rising from vertical stacks
 above the cab were never inside the ROI.  DB-Net (:mod:`mlcore.dbnet`) finds
 smoke anywhere in the frame; the SmokeUNet then has to agree on the same region.
 The two models' errors rarely coincide, which is where most of the false-alarm
-reduction comes from.  Numbers and limits: backend README, "Video smoke: DB-Net
-regions confirmed by SmokeUNet"; the configuration and its provenance are in
+reduction comes from.  Numbers and limits: backend README, "Fallback for videos:
+DB-Net regions confirmed by SmokeUNet"; the configuration and its provenance are in
 :class:`mlcore.config.MLConfig` (``cver_*``, ``dbnet_*``).
 
-Scope: **videos only.**  A single still image keeps the shipped exhaust-ROI
-SmokeUNet path, because this path's evidence is multi-frame confirmation and it
-has no validation on stills (``analyze_media`` decides; see
-``mlcore.pipeline._smoke_gate``).
+Scope: the fallback of the smoke map (:mod:`mlcore.smoke_map_source`), and
+**videos only.**  A single still image then gets the shipped exhaust-ROI SmokeUNet
+path, because this path's evidence is multi-frame confirmation and it has no
+validation on stills (``analyze_media`` decides; see ``mlcore.pipeline._smoke_gate``).
+What the two sources share -- regions, their owners, stride and helper boxes -- is
+:class:`RegionSource`.
 
 Per frame
 ---------
@@ -104,7 +106,9 @@ def block_regions(grid: np.ndarray, threshold: float, min_blocks: int, h: int, w
         for x, y in zip(xs, ys):
             tops[int(x)] = min(tops.get(int(x), 1 << 30), int(y))
         out.append({
+            "block": (int(ys[0]), int(xs[0])),      # one of its blocks, by its place in the grid
             "x0": x0, "x1": x1, "y0": y0, "y1": y1, "cy": float(((y0 + y1) / 2.0).mean()),
+            "values": np.asarray(grid)[ys, xs],
             "tops": np.array([(cx * sx, min((cx + 1) * sx, w), cy * sy) for cx, cy in tops.items()], np.float32),
         })
     return out
@@ -169,6 +173,13 @@ def _follow(roi: Mapping[str, int], before: Box, after: Box, shape: Sequence[int
             "w": roi["w"], "h": roi["h"]}
 
 
+def _crop_box(outline: Sequence[float], h: int, w: int) -> tuple[int, int, int, int]:
+    """The *outline* ``(x0, y0, x1, y1)`` in whole pixels and 10 % larger on each side, inside the frame."""
+    x0, y0, x1, y1 = int(outline[0]), int(outline[1]), math.ceil(outline[2]), math.ceil(outline[3])
+    px, py = int(0.1 * (x1 - x0)), int(0.1 * (y1 - y0))
+    return max(0, x0 - px), max(0, y0 - py), min(w, x1 + px), min(h, y1 + py)
+
+
 def _region_crop(region: Mapping[str, Any], h: int, w: int) -> tuple[tuple[int, int, int, int], np.ndarray]:
     """The region's crop box (bbox + 10 % each side, inside the frame) and its pixel mask in that box.
 
@@ -180,9 +191,7 @@ def _region_crop(region: Mapping[str, Any], h: int, w: int) -> tuple[tuple[int, 
     y0 = region["y0"].astype(np.int64)
     x1 = np.ceil(region["x1"]).astype(np.int64)
     y1 = np.ceil(region["y1"]).astype(np.int64)
-    bx0, by0, bx1, by1 = int(x0.min()), int(y0.min()), int(x1.max()), int(y1.max())
-    px, py = int(0.1 * (bx1 - bx0)), int(0.1 * (by1 - by0))
-    box = (max(0, bx0 - px), max(0, by0 - py), min(w, bx1 + px), min(h, by1 + py))
+    box = _crop_box((x0.min(), y0.min(), x1.max(), y1.max()), h, w)
     inside = np.zeros((box[3] - box[1], box[2] - box[0]), bool)
     for a, b, c, d in zip(y0 - box[1], y1 - box[1], x0 - box[0], x1 - box[0]):
         inside[a:b, c:d] = True
@@ -194,20 +203,43 @@ def _box(detection: Mapping[str, Any]) -> Box:
     return (float(b["x"]), float(b["y"]), float(b["x"] + b["w"]), float(b["y"] + b["h"]))
 
 
-class CVerSource:
-    """Per-media smoke analyser for videos (holds the stride / carry-over state)."""
+class RegionSource:
+    """Per-media smoke analyser: regions of a P(smoke) grid, each given to one vehicle.
 
-    def __init__(self, config: Any, segmenter: Any, grid_fn: GridFn, stride: int) -> None:
+    Holds the stride / carry-over state.  A subclass sets the region settings and
+    decides in :meth:`_confirm_owned` which owned regions are smoke.
+    """
+
+    #: What messages call the source.
+    label = ""
+    #: What happens when it fails on a frame: the file is done again without it (``True``), or the
+    #: shipped path takes over from that frame on.
+    ends_the_pass = False
+
+    @staticmethod
+    def score(features: Mapping[str, float], detection: Mapping[str, Any], frame_shape) -> float:
+        """How bad a region with these *features* is on *detection*, 0-1."""
+        return severity_score(features, detection.get("confidence", 0.0), frame_shape)
+
+    def __init__(self, config: Any, grid_fn: GridFn, stride: int, block_threshold: float, min_blocks: int) -> None:
         self.config = config
-        self.segmenter = segmenter
         self.grid_fn = grid_fn
         self.stride = max(1, int(stride))
+        self.block_threshold = block_threshold
+        self.min_blocks = min_blocks
+        #: P(smoke) grid of the frame in hand, and all its regions (``None``: it has no grid, see ``unowned``).
+        #: The ``"owner"`` of a region is the box it was given to: the vehicles are counted first, then
+        #: the helper boxes; a region without an owner has no such key.
+        self._grid: np.ndarray | None = None
+        self.regions: list[dict[str, Any]] | None = None
         self._seen = 0
         self._previous: list[tuple[Box, dict[str, Any]]] = []
-        # helper boxes (analyze_helpers): the frame's regions no vehicle got (None:
-        # DB-Net has not run on it), the vehicle regions carried onto it, and the
-        # helpers' own carry-over state.
-        self._left_over: list[dict[str, Any]] | None = None
+        #: Regions of the frame in hand that no box owns: after :meth:`analyze` no
+        #: vehicle, after :meth:`analyze_helpers` no helper box either.  ``None``: this
+        #: frame has no grid (a skipped frame, or one without any box).
+        self.unowned: list[dict[str, Any]] | None = None
+        # helper boxes: the vehicle regions carried onto the frame, and the helpers'
+        # own carry-over state.
         self._carried_from: list[int] = []
         self._previous_helpers: list[tuple[Box, dict[str, Any]]] = []
 
@@ -222,7 +254,8 @@ class CVerSource:
         if index is None:
             index = self._seen
         self._seen = index + 1
-        self._left_over, self._carried_from = None, []
+        self.regions = self.unowned = None
+        self._carried_from = []
         boxes = [_box(d) for d in detections]
         if self.stride > 1 and index % self.stride:
             carried: dict[int, dict[str, Any]] = {}
@@ -268,28 +301,49 @@ class CVerSource:
                     continue
                 used.add(j)
                 prev_box, record = sources[j]
-                intensity = severity_score(record["features"], helpers[k].get("confidence", 0.0), working.shape)
                 out[k] = {**record, "roi": _follow(record["roi"], prev_box, boxes[k], working.shape),
-                          "intensity": intensity,
-                          "severity": classify_severity(intensity, self.config.severity_low_max,
-                                                        self.config.severity_moderate_max),
+                          **self._severity(record["features"], helpers[k], working.shape),
                           "carried": True}
             return out
         self._previous_helpers = []
         if not helpers:
             return {}
-        if self._left_over is None and not detections:   # analyze() skips DB-Net on a frame without vehicles
-            self._left_over = self._regions(raw, working)
-        if not self._left_over:
+        if self.unowned is None and not detections:   # analyze() skips the network on a frame without vehicles
+            self.unowned = self._regions(raw, working)
+        if not self.unowned:
             return {}
-        owners = self._owners(self._left_over, boxes, working)
-        out = self._confirm_owned(self._left_over, owners, working, helpers)
+        regions = self.unowned
+        owners = self._share_out(regions, boxes, working, first=len(detections))
+        out = self._confirm_owned(regions, owners, working, helpers)
         self._previous_helpers = [(boxes[k], rec) for k, rec in out.items()]
         return out
 
+    def unidentified(self, raw: np.ndarray, working: np.ndarray) -> dict[str, Any] | None:
+        """Smoke of the frame in hand that belongs to no box, as one vehicle record; ``None``: not reported."""
+        return None
+
+    def free_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> Any:
+        """Regions of a video frame without a vehicle (:mod:`mlcore.smoke_unowned`); ``None``: not collected."""
+        return None
+
+    def plume_regions(self, boxes: Sequence[Mapping[str, Any]]) -> Any:
+        """All regions of a video frame with the *boxes* they touch (:mod:`mlcore.plumes`); ``None``: not collected."""
+        return None
+
     def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
         h, w = working.shape[:2]
-        return block_regions(self.grid_fn(raw), self.config.cver_block_threshold, self.config.cver_min_blocks, h, w)
+        self._grid = self.grid_fn(raw)
+        self.regions = block_regions(self._grid, self.block_threshold, self.min_blocks, h, w)
+        return self.regions
+
+    def _share_out(self, regions, boxes: Sequence[Box], working: np.ndarray, first: int = 0) -> list[int]:
+        """The owner of each region, noted on it as well; what gets none stays in :attr:`unowned`."""
+        owners = self._owners(regions, boxes, working)
+        for region, owner in zip(regions, owners):
+            if owner >= 0:
+                region["owner"] = first + owner
+        self.unowned = [region for region, owner in zip(regions, owners) if owner < 0]
+        return owners
 
     def _owners(self, regions, boxes: Sequence[Box], working: np.ndarray) -> list[int]:
         cfg = self.config
@@ -302,12 +356,47 @@ class CVerSource:
         del blob_floor  # the confirmation counts pixels; the persistence rule does the rest
         if not detections:
             return {}
-        regions = self._regions(raw, working)
+        regions = self.unowned = self._regions(raw, working)
         if not regions:
             return {}
-        owners = self._owners(regions, boxes, working)
-        self._left_over = [region for region, owner in zip(regions, owners) if owner < 0]
-        return self._confirm_owned(regions, owners, working, detections)
+        return self._confirm_owned(regions, self._share_out(regions, boxes, working), working, detections)
+
+    def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
+        """A smoke record per detection that owns a region which is smoke."""
+        raise NotImplementedError
+
+    def _severity(self, features: Mapping[str, float], detection: Mapping[str, Any] | None, shape) -> dict[str, Any]:
+        """A region's ``intensity`` and ``severity`` on *detection*."""
+        intensity = self.score(features, detection, shape)
+        return {"intensity": intensity,
+                "severity": classify_severity(intensity, self.config.severity_low_max,
+                                              self.config.severity_moderate_max)}
+
+    def _record(self, box: tuple[int, int, int, int], mask: np.ndarray, binarise_at: float, confidence: float,
+                source: str, detection: Mapping[str, Any] | None, working: np.ndarray) -> dict[str, Any]:
+        """The smoke record of one region: *mask* is P(smoke) in its crop *box*, zero outside the region."""
+        features = extract_features(mask, working[box[1]:box[3], box[0]:box[2]], binarise_at=binarise_at)
+        return {
+            "mask": mask,
+            "roi": {"x": box[0], "y": box[1], "w": box[2] - box[0], "h": box[3] - box[1]},
+            **self._severity(features, detection, working.shape),
+            "density": smoke_density(features),
+            "confidence": round(confidence, 6),
+            "area_ratio": features["area_ratio"],
+            "opacity": features["mean_opacity"],
+            "features": features,
+            "source": source,
+        }
+
+
+class CVerSource(RegionSource):
+    """DB-Net regions confirmed by the SmokeUNet (videos)."""
+
+    label = "DB-Net"
+
+    def __init__(self, config: Any, segmenter: Any, grid_fn: GridFn, stride: int) -> None:
+        super().__init__(config, grid_fn, stride, config.cver_block_threshold, config.cver_min_blocks)
+        self.segmenter = segmenter
 
     def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
         """Run the SmokeUNet on every owned region; a smoke record per detection it confirms."""
@@ -326,7 +415,7 @@ class CVerSource:
         # which switches the run to the shipped path and records why.
         segmented = self.segmenter.segment_many(crops, fallback=False)
         best: dict[int, tuple] = {}
-        for (owner, box, inside), crop, (prob, _conf) in zip(todo, crops, segmented):
+        for (owner, box, inside), (prob, _conf) in zip(todo, segmented):
             p = np.asarray(prob, np.float32)
             if p.shape != inside.shape:
                 p = cv2.resize(p, (inside.shape[1], inside.shape[0]), interpolation=cv2.INTER_LINEAR)
@@ -335,28 +424,14 @@ class CVerSource:
             if confirming < cfg.cver_confirm_min_pixels:
                 continue
             if owner not in best or confirming > best[owner][0]:
-                best[owner] = (confirming, box, np.where(inside, p, 0.0).astype(np.float32), crop,
-                               float(values.max()))
-        out = {}
-        for owner, (_n, box, mask, crop, peak) in best.items():
-            features = extract_features(mask, crop, binarise_at=cfg.mask_threshold)
-            intensity = severity_score(features, detections[owner].get("confidence", 0.0), working.shape)
-            out[owner] = {
-                "mask": mask,
-                "roi": {"x": box[0], "y": box[1], "w": box[2] - box[0], "h": box[3] - box[1]},
-                "intensity": intensity,
-                "severity": classify_severity(intensity, cfg.severity_low_max, cfg.severity_moderate_max),
-                "density": smoke_density(features),
-                "confidence": round(peak, 6),
-                "area_ratio": features["area_ratio"],
-                "opacity": features["mean_opacity"],
-                "features": features,
-                "source": "dbnet_confirmed",
-            }
-        return out
+                best[owner] = (confirming, box, np.where(inside, p, 0.0).astype(np.float32), float(values.max()))
+        return {owner: self._record(box, mask, cfg.mask_threshold, peak, "dbnet_confirmed", detections[owner], working)
+                for owner, (_n, box, mask, peak) in best.items()}
 
 
-#: First line printed by ``python -m mlcore.smoke_cver`` when the video path is usable.
+#: First line printed by ``python -m mlcore.smoke_cver`` when the smoke map / this path is
+#: what the configuration asks for and is usable.
+STATUS_MAP = "smoke detector: smoke map (photos and videos)"
 STATUS_READY = "smoke detector: DB-Net confirmed (video)"
 STATUS_PREFIX = "smoke detector:"
 STILLS_NOTE = ("stills: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame evidence "
@@ -366,19 +441,26 @@ STILLS_NOTE = ("stills: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi
 def status_lines(config: Any | None = None) -> list[str]:
     """What the launcher prints: which smoke detector videos and stills will use.
 
-    The first line is exactly :data:`STATUS_READY` when DB-Net loaded and verified,
-    otherwise ``"smoke detector: SmokeUNet exhaust ROI (fallback: <reason>)"``.
+    The first line is :data:`STATUS_MAP` or :data:`STATUS_READY` when that detector
+    loaded and verified, otherwise ``"smoke detector: SmokeUNet exhaust ROI"``.  A
+    detector that only stands in for a better one adds ``" (fallback: <reason>)"``.
     """
     from .config import MLConfig  # noqa: PLC0415
-    from .pipeline import _smoke_gate  # noqa: PLC0415
+    from .pipeline import SMOKE_STATUS_MAP, _smoke_gate, _vehicle_detector_result  # noqa: PLC0415
 
-    gate = _smoke_gate((config or MLConfig()).validate(), "video")
-    if gate.ready:
-        every = ("every sampled frame" if gate.stride == 1 else
-                 "every other sampled frame, regions carried over in between")
-        helpers = "on (low-confidence vehicle boxes, smoke step only)" if gate.helper_boxes else "off"
-        return [STATUS_READY, f"DB-Net on {gate.device}: {every}", f"helper boxes: {helpers}", STILLS_NOTE]
-    return [f"{STATUS_PREFIX} SmokeUNet exhaust ROI (fallback: {gate.reason})"]
+    config = (config or MLConfig()).validate()
+    gate = _smoke_gate(config, "video")
+    instead = f" (fallback: {gate.reason})" if gate.reason else ""
+    if not gate.ready:
+        return [f"{STATUS_PREFIX} SmokeUNet exhaust ROI{instead}"]
+    every = ("every sampled frame" if gate.stride == 1 else
+             "every other sampled frame, regions carried over in between")
+    helpers = "helper boxes: " + ("on (low-confidence vehicle boxes, smoke step only)" if gate.helper_boxes else "off")
+    if gate.status == SMOKE_STATUS_MAP:
+        detector = _vehicle_detector_result(config, gate)
+        vehicles = "vehicle detector: " + detector["model"] + (f" ({detector['reason']})" if detector["reason"] else "")
+        return [STATUS_MAP, f"smoke map on {gate.device}: photos; in videos {every}", vehicles, helpers]
+    return [STATUS_READY + instead, f"DB-Net on {gate.device}: {every}", helpers, STILLS_NOTE]
 
 
 if __name__ == "__main__":  # python -m mlcore.smoke_cver  -> the launcher's status lines

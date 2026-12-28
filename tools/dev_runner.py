@@ -17,7 +17,9 @@ Responsibilities, in order:
   3. Frontend deps    ``npm ci`` / ``npm install`` in ``frontend/``
   4. ML assets        fetch YOLO weights, train the smoke U-Net on first run,
                      report whether number-plate reading is available
-  4b. DB-Net          fetch the video smoke detector's checkpoint from its
+  4b. Smoke map       fetch the backbone of the smoke detector from Hugging
+                     Face (sha256-pinned); never fails the launch
+  4c. DB-Net          fetch the fallback video detector's checkpoint from its
                      authors (sha256-pinned) and report which smoke detector
                      the analysis will use; never fails the launch
   5. Database         find/provision/start PostgreSQL (``tools/dev_db.py``),
@@ -64,12 +66,13 @@ try:
     from tools import dev_db
 except ImportError:                                   # pragma: no cover
     import dev_db
-# The DB-Net checkpoint downloader (standard library only as well); the Docker
-# build runs the same file as a script.
+# The downloaders of the smoke detectors' weights (standard library only as
+# well); the Docker build runs the same files as scripts.
 try:
-    from tools import fetch_dbnet
+    from tools import fetch_dbnet, fetch_smoke_map
 except ImportError:                                   # pragma: no cover
     import fetch_dbnet
+    import fetch_smoke_map
 
 # ---------------------------------------------------------------------------
 # Locations.  dev_runner.py lives at <repo>/backend/tools/dev_runner.py, so the
@@ -87,6 +90,7 @@ REQUIREMENTS = BACKEND_DIR / 'requirements.txt'
 MANAGE_PY = BACKEND_DIR / 'manage.py'
 ML_ASSETS_DIR = BACKEND_DIR / 'ml_assets'
 SAMPLE_MEDIA_DIR = BACKEND_DIR / 'sample_media'
+REAL_SAMPLE_MEDIA_DIR = BACKEND_DIR / 'sample_media_real'
 LOG_DIR = BACKEND_DIR / 'logs'
 #: The pre-PostgreSQL SQLite database.  Never served any more and never
 #: deleted by the launcher: if it exists it is imported into PostgreSQL once
@@ -130,10 +134,14 @@ HEALTH_PATH = '/api/health/'
 READY_TIMEOUT = 60.0
 READY_INTERVAL = 0.5
 
+YOLO_RELEASE = 'https://github.com/ultralytics/assets/releases/download/v8.3.0/'
 YOLO_WEIGHTS = ML_ASSETS_DIR / 'yolo11n.pt'
-YOLO_URL = (
-    'https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt'
-)
+YOLO_URL = YOLO_RELEASE + 'yolo11n.pt'
+# The larger vehicle detector that goes with the smoke map; without it the map
+# runs with the one above.  Both are committed, so a download is the exception.
+YOLO_MAP_WEIGHTS = ML_ASSETS_DIR / 'yolo11s.pt'
+YOLO_MAP_URL = YOLO_RELEASE + 'yolo11s.pt'
+YOLO_MAP_SHA256 = '85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5'
 UNET_WEIGHTS = ML_ASSETS_DIR / 'smoke_unet.pt'
 SYNTH_MODULE = 'mlcore.training.synth_dataset'
 TRAIN_MODULE = 'mlcore.training.train_unet'
@@ -141,16 +149,20 @@ TRAIN_MODULE = 'mlcore.training.train_unet'
 # the sha256 pins in mlcore/config.py); this module prints one status line.
 PLATE_STATUS_MODULE = 'mlcore.plates.runtime'
 PLATE_STATUS_PREFIX = 'plate reading:'
-# Video smoke detector: DB-Net regions confirmed by the SmokeUNet.  Its
-# checkpoint is not committed -- tools/fetch_dbnet.py downloads it from the
-# authors' Google Drive link and checks its sha256, into the same place
-# mlcore looks ($ASG_ML_ASSETS/dbnet or backend/ml_assets/dbnet).  The backend
-# reports which detector the pipeline will actually use.
+# Smoke detectors, best first: the smoke map (photos and videos), then DB-Net
+# regions confirmed by the SmokeUNet (videos), then the SmokeUNet alone.  Two
+# weight files are not committed: tools/fetch_smoke_map.py downloads the map's
+# backbone from Hugging Face, tools/fetch_dbnet.py DB-Net's checkpoint from the
+# authors' Google Drive link.  Both check a sha256 and save to the same place
+# mlcore looks ($ASG_ML_ASSETS or backend/ml_assets).  The backend reports which
+# detector the pipeline will actually use.
+SMOKE_MAP_BACKBONE = fetch_smoke_map.DEFAULT_DEST
 DBNET_WEIGHTS = fetch_dbnet.DEFAULT_DEST
 SMOKE_STATUS_MODULE = 'mlcore.smoke_cver'
 #: How the names of the environment settings mlcore reads begin (mlcore/config.py).
 MLCORE_ENV = ('ASG_ML_', 'ASG_SMOKE_', 'ASG_DBNET_', 'ASG_FORCE_CPU')
 SMOKE_STATUS_PREFIX = 'smoke detector:'
+SMOKE_STATUS_MAP = 'smoke detector: smoke map (photos and videos)'
 SMOKE_STATUS_READY = 'smoke detector: DB-Net confirmed (video)'
 
 # Fallback demo credentials.  tools/seed.py may drop a
@@ -1200,6 +1212,7 @@ class Launcher:
         self.processes = []
         self.warnings = []
         self.failures = []
+        self.smoke_map_problem = None    # why its backbone was not downloaded (phase_smoke_map)
         self.smoke_detector_notice = []  # lines for the ready banner (phase_dbnet)
         self.not_expanded = set()        # backend/.env keys already warned about (_env_file_only)
         self.stop_requested = threading.Event()
@@ -1288,6 +1301,8 @@ class Launcher:
         if self.wants_backend:
             plan.append(('ML assets — detector weights + smoke model',
                          self.phase_ml_assets))
+            plan.append(('ML assets — smoke map backbone',
+                         self.phase_smoke_map))
             plan.append(('ML assets — DB-Net video smoke detector',
                          self.phase_dbnet))
             plan.append(('Database — PostgreSQL, migrate and seed',
@@ -1597,6 +1612,7 @@ class Launcher:
                          % (YOLO_URL, rel(YOLO_WEIGHTS)),
                 )
             info('detector: saved %s (%s)' % (rel(YOLO_WEIGHTS), human_bytes(size)))
+        self._ensure_smoke_map_detector()
 
         if UNET_WEIGHTS.is_file() and UNET_WEIGHTS.stat().st_size > 0:
             info('segmenter: %s already present (%s)' % (
@@ -1677,52 +1693,99 @@ class Launcher:
             self.warn(line)
         return line
 
-    # ------------------------------------------------------------------
-    # Phase 4b — DB-Net (video smoke detector)
-    # ------------------------------------------------------------------
-    def phase_dbnet(self, step):
-        """Fetch the DB-Net checkpoint if needed, then say which smoke detector runs.
+    def _ensure_smoke_map_detector(self):
+        """Download the smoke map's vehicle detector if it is missing; never fails the launch."""
+        if YOLO_MAP_WEIGHTS.is_file() and YOLO_MAP_WEIGHTS.stat().st_size > 1_000_000:
+            info('detector for the smoke map: %s already present (%s)' % (
+                YOLO_MAP_WEIGHTS.name, human_bytes(YOLO_MAP_WEIGHTS.stat().st_size)))
+            return
+        info('detector for the smoke map: downloading %s' % YOLO_MAP_WEIGHTS.name)
+        note('  from %s' % YOLO_MAP_URL)
+        try:
+            size = download_file(YOLO_MAP_URL, YOLO_MAP_WEIGHTS)
+            if sha256_file(YOLO_MAP_WEIGHTS) != YOLO_MAP_SHA256:
+                YOLO_MAP_WEIGHTS.unlink(missing_ok=True)
+                raise LauncherError('the downloaded %s is not the published file (sha256 differs)'
+                                    % YOLO_MAP_WEIGHTS.name)
+        except (LauncherError, OSError) as exc:
+            self.warn('%s; %s finds the vehicles instead, so some smoke may be missed'
+                      % (exc, YOLO_WEIGHTS.name))
+            return
+        info('detector for the smoke map: saved %s (%s, sha256 verified)' % (
+            rel(YOLO_MAP_WEIGHTS), human_bytes(size)))
 
-        Never fails the launch: without a verified checkpoint the pipeline uses
-        the shipped SmokeUNet exhaust-ROI path for every media and records why.
-        """
+    # ------------------------------------------------------------------
+    # Phases 4b and 4c — the smoke detectors' weights
+    #
+    # Neither ever fails the launch: without a verified file the pipeline uses
+    # the next detector and records why.
+    # ------------------------------------------------------------------
+    def phase_smoke_map(self, step):
+        """Fetch the smoke map's backbone if needed."""
+        if self.args.skip_ml:
+            step.skip('--skip-ml')
+            return
+        self.smoke_map_problem = self._fetch_weights(
+            'Smoke map', fetch_smoke_map, self.smoke_map_backbone(),
+            'Hugging Face (DINOv3 License, copy in ml_assets/smoke_map/)',
+            fetch_smoke_map.BACKBONE_URL)
+        step.done('not downloaded' if self.smoke_map_problem else 'backbone ready')
+
+    def phase_dbnet(self, step):
+        """Fetch the DB-Net checkpoint if needed, then say which smoke detector runs."""
         if self.args.skip_ml:
             step.skip('--skip-ml')
             return
         weights = self.dbnet_weights()
-        problem = None
+        url = 'https://drive.google.com/file/d/%s' % fetch_dbnet.DBNET_DRIVE_ID
+        problem = self._fetch_weights('DB-Net', fetch_dbnet, weights,
+                                      "the authors' Google Drive link", url)
+        line = self._report_smoke_detector()
+        self.smoke_detector_notice = self._weaker_detector_notice(line, [
+            (self.smoke_map_problem, self.smoke_map_backbone(), fetch_smoke_map.BACKBONE_URL),
+            (problem, weights, url),
+        ])
+        if line == SMOKE_STATUS_MAP:
+            step.done('smoke map (photos and videos)')
+        elif line.startswith(SMOKE_STATUS_READY):
+            step.done('DB-Net confirmed (video)' + ('' if line == SMOKE_STATUS_READY else ', fallback'))
+        else:
+            step.done('shipped smoke path (fallback)')
+
+    def _fetch_weights(self, name, fetcher, path, source, url):
+        """Download *path* if it is not there already; the error if that failed, else ``None``."""
         try:
-            if fetch_dbnet.verified(weights):
-                info('DB-Net: %s already present (sha256 verified)' % weights.name)
+            if fetcher.verified(path):
+                info('%s: %s already present (sha256 verified)' % (name, path.name))
             else:
-                info("DB-Net: downloading %s from the authors' Google Drive link"
-                     % weights.name)
-                note('  https://drive.google.com/file/d/%s' % fetch_dbnet.DBNET_DRIVE_ID)
-                fetch_dbnet.ensure(weights, progress=self._dbnet_progress())
-                info('DB-Net: saved %s (%s, sha256 verified)' % (
-                    rel(weights), human_bytes(weights.stat().st_size)))
-        except Exception as exc:  # noqa: BLE001 - this phase never fails the launch
-            problem = exc
-            self.warn('DB-Net weights: %s' % (exc if isinstance(exc, (fetch_dbnet.FetchError, OSError))
-                                              else '%s: %s' % (type(exc).__name__, exc)))
+                info('%s: downloading %s from %s' % (name, path.name, source))
+                note('  ' + url)
+                fetcher.ensure(path, progress=self._download_progress())
+                info('%s: saved %s (%s, sha256 verified)' % (
+                    name, rel(path), human_bytes(path.stat().st_size)))
+        except Exception as exc:  # noqa: BLE001 - these phases never fail the launch
+            self.warn('%s weights: %s' % (name, exc if isinstance(exc, (fetch_dbnet.FetchError, OSError))
+                                          else '%s: %s' % (type(exc).__name__, exc)))
             note('  Re-run the launcher to retry, or download the file from the link '
                  'above and save it as %s (it is checked against a pinned sha256).'
-                 % rel(weights))
-        line = self._report_smoke_detector()
-        self.smoke_detector_notice = self._weaker_detector_notice(line, problem, weights)
-        step.done('DB-Net confirmed (video)' if line == SMOKE_STATUS_READY
-                  else 'shipped smoke path (fallback)')
+                 % rel(path))
+            return exc
+        return None
 
     @staticmethod
-    def _weaker_detector_notice(line, problem, weights):
-        """What the ready banner says when videos do not get DB-Net, else ``[]``.
+    def _weaker_detector_notice(line, downloads):
+        """What the ready banner says when the wanted smoke detector does not run, else ``[]``.
 
-        *line* is the backend's status line, *problem* the download error if any.
+        *line* is the backend's status line; *downloads* are ``(error or None, path,
+        url)``, the better detector first.  The backend's reason names the missing
+        file, which tells the download that matters from one nobody asked for.
         """
         fallback = re.search(r'\(fallback: (.*)\)$', line)
-        if fallback is None:            # DB-Net, or unknown (already a warning)
+        if fallback is None:            # as wanted, or unknown (already a warning)
             return []
-        notice = ['The WEAKER smoke detector is in use for videos (DB-Net is not available).',
+        problem, path, url = next((d for d in downloads if d[0] and d[1].name in fallback.group(1)),
+                                  (None, None, None))
+        notice = ['The WEAKER smoke detector is in use.',
                   'Results will be less reliable until this is fixed.',
                   'Why: %s' % (problem or fallback.group(1))]
         if problem is None:
@@ -1734,9 +1797,8 @@ class Launcher:
             notice.append('     This Python could not check the site\'s certificate. On macOS, first run '
                           '"Install Certificates.command" in Applications > Python 3.x; on a network with '
                           'its own certificate, set SSL_CERT_FILE to that certificate file.')
-        notice.append('     Or download it in a browser from https://drive.google.com/file/d/%s'
-                      % fetch_dbnet.DBNET_DRIVE_ID)
-        notice.append('     save it as %s and start the app again.' % rel(weights))
+        notice.append('     Or download it in a browser from %s' % url)
+        notice.append('     save it as %s and start the app again.' % rel(path))
         return notice
 
     def ml_assets_env(self):
@@ -1782,17 +1844,24 @@ class Launcher:
                 found.update(self._env_file_only(key))
         return found
 
+    def smoke_map_backbone(self):
+        """Where the server will look for the smoke map's backbone."""
+        return self._ml_asset('smoke_map', SMOKE_MAP_BACKBONE)
+
     def dbnet_weights(self):
         """Where the server will look for the DB-Net checkpoint."""
+        return self._ml_asset('dbnet', DBNET_WEIGHTS)
+
+    def _ml_asset(self, folder, default):
         value = self.ml_assets_env().get('ASG_ML_ASSETS')
         if not value:
-            return DBNET_WEIGHTS
+            return default
         root = Path(value)
         if not root.is_absolute():
             root = BACKEND_DIR / root       # the server runs with backend/ as its cwd
-        return root / 'dbnet' / DBNET_WEIGHTS.name
+        return root / folder / default.name
 
-    def _dbnet_progress(self):
+    def _download_progress(self):
         try:
             show = style.enabled and sys.stdout.isatty()
         except (AttributeError, ValueError):
@@ -1811,7 +1880,7 @@ class Launcher:
         return progress
 
     def _report_smoke_detector(self):
-        """Relay ``python -m mlcore.smoke_cver``: which smoke detector videos use.
+        """Relay ``python -m mlcore.smoke_cver``: which smoke detector will run.
 
         The backend answers because it holds the sha256 pin, the device choice
         and the configuration (``ASG_SMOKE_SOURCE``).  Informational only.
@@ -1833,13 +1902,13 @@ class Launcher:
             self.warn(line)
             return line
         line = lines[status[-1]]
-        if line == SMOKE_STATUS_READY:
+        if line in (SMOKE_STATUS_MAP, SMOKE_STATUS_READY):
             info(line)
-            for detail in lines[status[-1] + 1:]:
-                if detail:
-                    note('  ' + detail)
         else:
             self.warn(line)
+        if line.startswith((SMOKE_STATUS_MAP, SMOKE_STATUS_READY)):
+            for detail in filter(None, lines[status[-1] + 1:]):
+                note('  ' + detail)
         return line
 
     # ------------------------------------------------------------------
@@ -2612,13 +2681,15 @@ class Launcher:
         emit('')
 
     def _sample_media_summary(self):
-        if not SAMPLE_MEDIA_DIR.is_dir():
-            return rel(SAMPLE_MEDIA_DIR) + '  (not generated)'
-        count = sum(1 for item in SAMPLE_MEDIA_DIR.rglob('*') if item.is_file())
+        # The files to try the app with: real footage.  The smoke in SAMPLE_MEDIA_DIR is
+        # painted, and the smoke map rightly reports none there.
+        folder = REAL_SAMPLE_MEDIA_DIR if REAL_SAMPLE_MEDIA_DIR.is_dir() else SAMPLE_MEDIA_DIR
+        if not folder.is_dir():
+            return rel(folder) + '  (not generated)'
+        count = sum(1 for item in folder.rglob('*') if item.is_file())
         if not count:
-            return rel(SAMPLE_MEDIA_DIR) + '  (empty)'
-        return '%s  (%d file%s)' % (rel(SAMPLE_MEDIA_DIR), count,
-                                    '' if count == 1 else 's')
+            return rel(folder) + '  (empty)'
+        return '%s  (%d file%s)' % (rel(folder), count, '' if count == 1 else 's')
 
     # ------------------------------------------------------------------
     # Phase 9 — browser
@@ -2774,6 +2845,7 @@ class Launcher:
         info('%-22s %s' % ('api log:', prof.display(API_LOG)))
         info('%-22s %s' % ('web log:', prof.display(WEB_LOG)))
         info('%-22s %s' % ('yolo weights:', prof.display(YOLO_WEIGHTS)))
+        info('%-22s %s' % ('  with the smoke map:', prof.display(YOLO_MAP_WEIGHTS)))
         info('%-22s %s' % ('smoke model:', prof.display(UNET_WEIGHTS)))
 
         head('ports (probed on this host)')
@@ -2818,14 +2890,16 @@ class Launcher:
             ('3 npm', self._sim([prof.npm_display(), 'ci'])
                 + '   (cwd: %s)' % prof.display(FRONTEND_DIR)),
             ('4 yolo', 'GET ' + YOLO_URL),
+            ('4 yolo', 'GET %s   (sha256-pinned; both only if missing)' % YOLO_MAP_URL),
             ('4 synth', self._sim([vpy, '-m', SYNTH_MODULE])),
             ('4 train', self._sim([vpy, '-m', TRAIN_MODULE])),
             ('4 plates', self._sim([vpy, '-m', PLATE_STATUS_MODULE])
                 + '   (report only, never fails)'),
-            ('4b dbnet', 'GET https://drive.usercontent.google.com/download?id=%s'
+            ('4b map', 'GET %s   (sha256-pinned; only if missing)' % fetch_smoke_map.BACKBONE_URL),
+            ('4c dbnet', 'GET https://drive.usercontent.google.com/download?id=%s'
                          % fetch_dbnet.DBNET_DRIVE_ID
                 + '   (+ confirm form; sha256-pinned; only if missing)'),
-            ('4b smoke', self._sim([vpy, '-m', SMOKE_STATUS_MODULE])
+            ('4c smoke', self._sim([vpy, '-m', SMOKE_STATUS_MODULE])
                 + '   (report only, never fails)'),
             ('5 pg probe', self._sim([vpy, DEV_DB_SCRIPT, 'provision'])
                 + '   (request as JSON on stdin)'),
@@ -2896,8 +2970,8 @@ def build_parser():
                         help='set up and run only the Vite dev server')
     parser.add_argument('--skip-ml', action='store_true',
                         help='skip the ML asset phases (no weight download, '
-                             'DB-Net included, no first-run smoke-model '
-                             'training)')
+                             'smoke map and DB-Net included, no first-run '
+                             'smoke-model training)')
     parser.add_argument('--api-port', type=int, metavar='N',
                         default=DEFAULT_API_PORT,
                         help='preferred Django port (default %d; the next free '

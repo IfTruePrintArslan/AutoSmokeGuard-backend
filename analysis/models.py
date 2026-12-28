@@ -146,6 +146,12 @@ TERMINAL_REPORT_STATUSES = frozenset(
     {REPORT_READY, REPORT_FAILED, REPORT_SKIPPED},
 )
 
+#: Smoke that belongs to no vehicle the detector found (mlcore's
+#: ``UNIDENTIFIED_VEHICLE_TYPE``): one ``DetectedVehicle`` row in a photo, one for each
+#: frame with it in a video.  Such a row carries a smoke region but is no detected
+#: vehicle: no count or average of vehicles includes it.
+VEHICLE_UNIDENTIFIED = 'unidentified'
+
 VEHICLE_TYPE_CHOICES = (
     ('car', 'Car'),
     ('truck', 'Truck'),
@@ -153,6 +159,7 @@ VEHICLE_TYPE_CHOICES = (
     ('motorcycle', 'Motorcycle'),
     # Known only from low-confidence boxes (mlcore.smoke_helpers): type not certain.
     ('vehicle', 'Vehicle'),
+    (VEHICLE_UNIDENTIFIED, 'Vehicle not identified'),
 )
 
 
@@ -336,6 +343,7 @@ class AnalysisResult(models.Model):
     #     _runtime = {
     #         'segmenter_mode':   'unet' | 'classical',
     #         'device':           'cpu' | 'mps' | 'cuda',
+    #         'smoke_detector':   {'source', 'backup', 'note'} | None,
     #         'annotated_frames': [<MEDIA_ROOT-relative path>, ...],
     #         'elapsed_seconds':  float | None,
     #         'mean_intensity':   float | None,
@@ -525,6 +533,8 @@ class DetectedVehicle(models.Model):
         verbose_name_plural = 'detected vehicles'
 
     def __str__(self):
+        if self.vehicle_type == VEHICLE_UNIDENTIFIED:       # the detector has no confidence in what it did not find
+            return self.vehicle_type
         return f'{self.vehicle_type} @ {self.confidence:.2f}'
 
     @property
@@ -538,7 +548,8 @@ class SmokeRegion(models.Model):
     One segmented exhaust-smoke region belonging to a detected vehicle.
 
     ``intensity`` is the scalar the severity banding is derived from
-    (``mlcore.intensity.severity_score``); the thresholds that turned it into
+    (``map_severity_score`` of ``mlcore.intensity`` with the smoke map,
+    ``severity_score`` without); the thresholds that turned it into
     ``severity`` are the ones recorded in the parent analysis's
     ``settings_snapshot``, so historical reports stay explainable after an
     admin retunes the system.  Rows written before system_config migration
@@ -571,15 +582,18 @@ class SmokeRegion(models.Model):
                   'in pixels. Null for rows saved before this was recorded.',
     )
     intensity = models.FloatField(
-        help_text='Severity score, 0-1: detector confidence x (0.6 x plume '
-                  'size + 0.4 x plume darkness). The severity bands apply to '
+        help_text='Severity score, 0-1: grows with the size of the plume and '
+                  'with how dense or dark it is. The severity bands apply to '
                   'this value.',
     )
     severity = models.CharField(max_length=10, choices=SEVERITY_CHOICES)
     confidence = models.FloatField(help_text='Segmenter confidence, 0-1.')
     area_ratio = models.FloatField(
         default=0.0,
-        help_text='Mask area as a fraction of the vehicle bounding box.',
+        help_text='How much of the box the smoke was measured in is smoke, 0-1: '
+                  'a box around the smoke, or the exhaust area of the vehicle '
+                  '(exhaust-ROI detector). Not a share of the picture or of the '
+                  'vehicle.',
     )
     opacity = models.FloatField(
         default=0.0,

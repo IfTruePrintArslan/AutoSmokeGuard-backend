@@ -758,8 +758,12 @@ def build_plate_sample(source_image: Path, out_path: Path, detector: VehicleDete
 
 README_TEMPLATE = """# AutoSmokeGuard sample media
 
-Test fixtures for the analysis pipeline. Drop any of these into the uploader,
-or run `python -m mlcore.selftest` to analyse all of them at once.
+Test fixtures for the older smoke detectors: `ASG_SMOKE_SOURCE=cver python -m
+mlcore.selftest` (or `unet`) analyses all of them at once.
+
+**Not for a demonstration.** The smoke map, which the application uses by default, was
+trained on real smoke and reports none on the painted plumes below. Real footage to
+drop into the uploader is in `../sample_media_real/`.
 
 > **The vehicles are real; the smoke is not.**
 > Every file below is derived from a real photograph (the COCO128 sample set,

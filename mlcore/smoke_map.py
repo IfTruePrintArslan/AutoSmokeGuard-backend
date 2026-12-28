@@ -1,0 +1,376 @@
+"""Smoke map: P(smoke from a vehicle) for every 16x16 patch of a whole frame.
+
+A pretrained vision transformer (DINOv3 ViT-S/16, Simeoni et al. 2025, frozen)
+sees the whole raw frame; a small head, trained for this project, turns its patch
+features into one probability per patch.  The map proposes smoke regions and
+judges them at once, so no second network looks at crops.
+
+The transformer is re-declared here in plain torch: the app needs neither
+``timm`` nor ``safetensors``.  Tensor names and the order of the operations follow
+timm's ``Eva`` and ``RotaryEmbeddingDinoV3`` (Apache-2.0,
+https://github.com/huggingface/pytorch-image-models), on which the head was
+trained; no code of it is imported.  Its size is read from the weights, so the
+"plus" and base versions of the same family load too.
+
+Weights
+-------
+Two files, both read once and accepted only if those bytes hash to the pins in
+:mod:`mlcore.config`, and both holding tensors only (no pickled code):
+
+* the backbone, exactly as published (``safetensors``, 86 MB, DINOv3 License).  It
+  is not committed: ``tools/fetch_smoke_map.py`` downloads it at setup;
+* the head, committed: ``{"meta": {...}, "heads": [state_dict, ...]}``.  ``meta``
+  carries what the network needs -- ``side`` (long side of the input), ``head``
+  (settings of :class:`MapHead`), ``backbone_sha256`` -- and may carry provenance.
+  Several heads (say, one per training fold) are averaged in probability.
+
+When a file is missing or does not verify, :func:`smoke_map_status` says why and the
+pipeline uses the next smoke source (``analyze_media(...)["smoke_source"]``).
+
+Input convention (as in training): the raw decoded frame, not the enhanced working
+frame, resized so that its long side is ``side`` px with both sides rounded to a
+multiple of the patch -- never padded -- then RGB with ImageNet mean/std.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import math
+import re
+import threading
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from . import weights
+from .config import SMOKE_MAP_BACKBONE_SHA256, SMOKE_MAP_HEAD_SHA256, SMOKE_SOURCE_MAP, MLConfig
+from .weights import PinnedFile, read_safetensors
+
+logger = logging.getLogger("asg.ml")
+
+_MEAN, _STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+_HEAD_DIM = 64                 # width of one attention head, in every size of the family
+_ROTARY_BASE = 100.0
+_NORM_EPS = 1e-5
+#: Blocks (from 0) whose output the head may use, unless the head file names others.
+DEFAULT_LAYERS = (3, 7, 11)
+
+_LOCK = threading.Lock()
+_NETS: dict[tuple[str, str, str], "SmokeMapNet"] = {}
+
+
+# --------------------------------------------------------------------------- #
+# Backbone
+# --------------------------------------------------------------------------- #
+
+def _rotary(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(sin, cos)``, each ``[rows * cols, 64]``, of the rotary embedding of a patch grid.
+
+    Patch centres run from -1 to 1 along each side; every head has 16 frequencies for y
+    and 16 for x.  Always float32: in half precision the angles would be too coarse.
+    """
+    periods = _ROTARY_BASE ** (2.0 * torch.arange(_HEAD_DIM // 4, dtype=torch.float32) / (_HEAD_DIM // 2))
+    y, x = (2.0 * torch.arange(0.5, n, dtype=torch.float32) / n - 1.0 for n in (rows, cols))
+    centres = torch.stack(torch.meshgrid(y, x, indexing="ij"), dim=-1).reshape(-1, 2, 1)
+    angles = (2.0 * math.pi * centres / periods).flatten(1).repeat(1, 2)
+    return angles.sin(), angles.cos()
+
+
+def _rotate(x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
+    """Rotate queries or keys by their patch position; the *prefix* tokens have none."""
+    sin, cos = rotary
+    a, b = x[:, :, prefix:].chunk(2, dim=-1)
+    turned = x[:, :, prefix:] * cos + torch.cat([-b, a], dim=-1) * sin
+    return torch.cat([x[:, :, :prefix], turned.to(x.dtype)], dim=2)
+
+
+class _Attention(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
+        n, tokens, dim = x.shape
+        q, k, v = self.qkv(x).reshape(n, tokens, 3, dim // _HEAD_DIM, _HEAD_DIM).permute(2, 0, 3, 1, 4)
+        x = F.scaled_dot_product_attention(_rotate(q, rotary, prefix), _rotate(k, rotary, prefix), v)
+        return self.proj(x.transpose(1, 2).reshape(n, tokens, dim))
+
+
+class _MLP(nn.Module):
+    def __init__(self, dim: int, hidden: int) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(dim, hidden)
+        self.fc2 = nn.Linear(hidden, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.gelu(self.fc1(x)))
+
+
+class _GatedMLP(nn.Module):
+    """SwiGLU, in the "plus" versions."""
+
+    def __init__(self, dim: int, hidden: int) -> None:
+        super().__init__()
+        self.fc1_g = nn.Linear(dim, hidden)
+        self.fc1_x = nn.Linear(dim, hidden)
+        self.fc2 = nn.Linear(hidden, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.silu(self.fc1_g(x)) * self.fc1_x(x))
+
+
+class _Layer(nn.Module):
+    def __init__(self, dim: int, hidden: int, gated: bool) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim, eps=_NORM_EPS)
+        self.attn = _Attention(dim)
+        self.gamma_1 = nn.Parameter(torch.empty(dim))
+        self.norm2 = nn.LayerNorm(dim, eps=_NORM_EPS)
+        self.mlp = _GatedMLP(dim, hidden) if gated else _MLP(dim, hidden)
+        self.gamma_2 = nn.Parameter(torch.empty(dim))
+
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
+        x = x + self.gamma_1 * self.attn(self.norm1(x), rotary, prefix)
+        return x + self.gamma_2 * self.mlp(self.norm2(x))
+
+
+class Backbone(nn.Module):
+    """DINOv3 vision transformer: class token, register tokens, rotary positions, LayerScale."""
+
+    def __init__(self, dim: int, depth: int, patch: int, registers: int, hidden: int, gated: bool) -> None:
+        super().__init__()
+        self.dim, self.patch, self.prefix = dim, patch, 1 + registers
+        self.patch_embed = nn.ModuleDict({"proj": nn.Conv2d(3, dim, patch, stride=patch)})
+        self.cls_token = nn.Parameter(torch.empty(1, 1, dim))
+        self.reg_token = nn.Parameter(torch.empty(1, registers, dim))
+        self.blocks = nn.ModuleList([_Layer(dim, hidden, gated) for _ in range(depth)])
+        self.norm = nn.LayerNorm(dim, eps=_NORM_EPS)
+        self._grid: tuple[Any, ...] | None = None
+
+    @classmethod
+    def from_tensors(cls, tensors: dict[str, torch.Tensor]) -> "Backbone":
+        """The network the *tensors* describe, holding them (strict: none missing, none left over)."""
+        gated = "blocks.0.mlp.fc1_g.weight" in tensors
+        hidden, dim = tensors[f"blocks.0.mlp.{'fc1_g' if gated else 'fc1'}.weight"].shape
+        if dim % _HEAD_DIM:
+            raise ValueError(f"backbone width {dim} is not a multiple of {_HEAD_DIM}")
+        depth = 1 + max(int(m[1]) for m in map(re.compile(r"blocks\.(\d+)\.").match, tensors) if m)
+        with torch.device("meta"):   # the shape only: the values come from the file
+            net = cls(dim=dim, depth=depth, patch=tensors["patch_embed.proj.weight"].shape[-1],
+                      registers=tensors["reg_token"].shape[1], hidden=hidden, gated=gated)
+        net.load_state_dict({name: t.float() for name, t in tensors.items()}, strict=True, assign=True)
+        return net
+
+    def _rotary_on(self, rows: int, cols: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """The grid's rotary embedding; kept, because every frame of a clip has the same grid."""
+        key = (rows, cols, device)
+        grid = self._grid
+        if grid is None or grid[0] != key:
+            sin, cos = _rotary(rows, cols)
+            grid = self._grid = (key, (sin.to(device), cos.to(device)))
+        return grid[1]
+
+    def forward(self, x: torch.Tensor, layers: tuple[int, ...]) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """``([features of each of *layers*, [n, dim, rows, cols]], class token)``, float32."""
+        x = self.patch_embed["proj"](x)
+        n, dim, rows, cols = x.shape
+        rotary = self._rotary_on(rows, cols, x.device)
+        x = torch.cat([self.cls_token.expand(n, -1, -1), self.reg_token.expand(n, -1, -1),
+                       x.flatten(2).transpose(1, 2)], dim=1)
+        kept: dict[int, torch.Tensor] = {}
+        for i, block in enumerate(self.blocks):
+            x = block(x, rotary, self.prefix)
+            if i in layers:
+                kept[i] = self.norm(x)
+        features = [kept[i][:, self.prefix:].transpose(1, 2).reshape(n, dim, rows, cols).float() for i in layers]
+        return features, kept[layers[-1]][:, 0].float()
+
+
+# --------------------------------------------------------------------------- #
+# Head
+# --------------------------------------------------------------------------- #
+
+class _ChannelNorm(nn.LayerNorm):
+    """LayerNorm over the channels of ``[n, channels, rows, cols]``."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return super().forward(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+class _ConvBlock(nn.Module):
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.c = nn.Conv2d(width, width, 3, padding=1)
+        self.n = _ChannelNorm(width)
+        self.p = nn.Conv2d(width, width, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.p(F.gelu(self.n(self.c(x))))
+
+
+class MapHead(nn.Module):
+    """One logit per patch from the backbone's features.
+
+    ``use`` picks among the backbone's kept layers (projected to ``hid`` channels and
+    summed), ``ctx`` adds a projection of the class token to every patch, ``depth``
+    counts the 3x3 residual blocks that follow.
+    """
+
+    def __init__(self, dim: int, use: tuple[int, ...], hid: int, depth: int, ctx: bool = False) -> None:
+        super().__init__()
+        self.use = tuple(use)
+        self.lat = nn.ModuleList([nn.Sequential(_ChannelNorm(dim), nn.Conv2d(dim, hid, 1)) for _ in self.use])
+        self.ctx = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hid)) if ctx else None
+        self.blocks = nn.ModuleList([_ConvBlock(hid) for _ in range(depth)])
+        self.out = nn.Sequential(_ChannelNorm(hid), nn.Conv2d(hid, 1, 1))
+
+    def forward(self, features: list[torch.Tensor], cls_token: torch.Tensor) -> torch.Tensor:
+        x = sum(project(features[i]) for project, i in zip(self.lat, self.use))
+        if self.ctx is not None:
+            x = x + self.ctx(cls_token)[:, :, None, None]
+        for block in self.blocks:
+            x = block(x)
+        return self.out(x)[:, 0]
+
+
+# --------------------------------------------------------------------------- #
+# The whole network
+# --------------------------------------------------------------------------- #
+
+class SmokeMapNet(nn.Module):
+    """Backbone plus head(s): ``uint8`` BGR ``[n, H, W, 3]`` in, P(smoke) ``[n, rows, cols]`` out."""
+
+    def __init__(self, backbone: Backbone, heads: list[MapHead], side: int,
+                 layers: tuple[int, ...] = DEFAULT_LAYERS) -> None:
+        super().__init__()
+        if not heads or not all(0 <= i < len(layers) for head in heads for i in head.use):
+            raise ValueError("the heads do not fit the backbone's layers")
+        if not all(0 <= i < len(backbone.blocks) for i in layers):
+            raise ValueError("the backbone has too few layers for this head")
+        self.backbone, self.heads = backbone, nn.ModuleList(heads)
+        self.side, self.layers = int(side), tuple(layers)
+        for name, value in (("mean", _MEAN), ("std", _STD)):
+            self.register_buffer(name, torch.tensor(value).view(1, 3, 1, 1) * 255, persistent=False)
+
+    @classmethod
+    def from_files(cls, backbone: dict[str, torch.Tensor], head_file: dict) -> "SmokeMapNet":
+        meta, net = head_file["meta"], Backbone.from_tensors(backbone)
+        heads = []
+        for state in head_file["heads"]:
+            head = MapHead(net.dim, **meta["head"])
+            head.load_state_dict(state, strict=True)
+            heads.append(head)
+        return cls(net, heads, side=meta["side"], layers=tuple(meta.get("layers", DEFAULT_LAYERS)))
+
+    def place(self, device: torch.device) -> "SmokeMapNet":
+        """Ready to predict on *device*.  On a GPU the backbone runs in half precision, as it
+        was evaluated; the heads and the rotary angles stay in float32."""
+        self.eval().requires_grad_(False).to(device)
+        if device.type != "cpu":
+            self.backbone.half()
+        return self
+
+    def input_size(self, h: int, w: int) -> tuple[int, int]:
+        """``(height, width)`` of the network's input for an ``h x w`` frame."""
+        s, patch = self.side / float(max(h, w)), self.backbone.patch
+        return max(patch, int(round(h * s / patch)) * patch), max(patch, int(round(w * s / patch)) * patch)
+
+    def fit(self, raw_bgr: np.ndarray) -> np.ndarray:
+        """The frame at the network's size: area average when it shrinks a lot, else bilinear."""
+        h, w = raw_bgr.shape[:2]
+        rows, cols = self.input_size(h, w)
+        if (rows, cols) == (h, w):
+            return raw_bgr
+        how = cv2.INTER_AREA if rows < 0.67 * h else cv2.INTER_LINEAR
+        return cv2.resize(raw_bgr, (cols, rows), interpolation=how)
+
+    def forward(self, bgr: torch.Tensor) -> torch.Tensor:
+        x = bgr.permute(0, 3, 1, 2).flip(1).float()   # BGR -> RGB, on the 0-255 scale
+        x = ((x - self.mean) / self.std).to(self.backbone.cls_token.dtype)
+        features, cls_token = self.backbone(x, self.layers)
+        return torch.stack([torch.sigmoid(head(features, cls_token)) for head in self.heads]).mean(0)
+
+
+# --------------------------------------------------------------------------- #
+# Loading and predicting
+# --------------------------------------------------------------------------- #
+
+def _pinned(backbone_path: str | Path, head_path: str | Path) -> tuple[PinnedFile, PinnedFile]:
+    return (
+        PinnedFile("smoke map backbone", Path(backbone_path), SMOKE_MAP_BACKBONE_SHA256,
+                   "fetch it with: python tools/fetch_smoke_map.py"),
+        PinnedFile("smoke map head", Path(head_path), SMOKE_MAP_HEAD_SHA256, "it is part of the source tree"),
+    )
+
+
+def smoke_map_status(backbone_path: str | Path | None, head_path: str | Path | None) -> tuple[bool, str]:
+    """``(usable, reason)`` for the two weight files; never raises."""
+    if not backbone_path or not head_path:
+        return False, "no smoke map weights path configured"
+    for file in _pinned(backbone_path, head_path):
+        usable, reason = file.status()
+        if not usable:
+            return False, reason
+    return True, ""
+
+
+def smoke_map_in_use(config: MLConfig | None = None) -> bool:
+    """Whether runs are going to use the smoke map, from the setting and the files alone: nothing is loaded."""
+    cfg = (config or MLConfig()).validate()
+    return cfg.smoke_source == SMOKE_SOURCE_MAP and smoke_map_status(cfg.smoke_map_backbone, cfg.smoke_map_head)[0]
+
+
+def load_smoke_map(
+    backbone_path: str | Path | None, head_path: str | Path | None, device: torch.device,
+) -> tuple[SmokeMapNet | None, str]:
+    """Verified, cached, warmed-up smoke map on *device*, or ``(None, reason)``.  Never raises."""
+    if not backbone_path or not head_path:
+        return None, "no smoke map weights path configured"
+    key = (str(backbone_path), str(head_path), str(device))
+    with _LOCK:
+        net = _NETS.get(key)
+        if net is not None and smoke_map_status(backbone_path, head_path)[0]:
+            return net, ""
+        _NETS.pop(key, None)
+        backbone_file, head_file = _pinned(backbone_path, head_path)
+        head_bytes, reason = head_file.read()
+        if head_bytes is None:
+            return None, reason
+        backbone_bytes, reason = backbone_file.read()
+        if backbone_bytes is None:
+            return None, reason
+        try:
+            saved = torch.load(io.BytesIO(head_bytes), map_location="cpu", weights_only=True)
+            if saved["meta"]["backbone_sha256"] != backbone_file.sha256:
+                return None, "the smoke map head was trained on another backbone"
+            net = SmokeMapNet.from_files(read_safetensors(backbone_bytes), saved).place(device)
+            predict_map(net, np.zeros((480, 854, 3), np.uint8), device)   # warm-up
+        except Exception as exc:  # noqa: BLE001 - bad weights must not take the worker down
+            logger.warning("The smoke map could not be loaded; using the next smoke source.", exc_info=True)
+            return None, f"smoke map could not be loaded ({type(exc).__name__})"
+        _NETS[key] = net
+        return net, ""
+
+
+@torch.inference_mode()
+def predict_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device) -> np.ndarray:
+    """P(smoke) per patch of the resized raw BGR frame, ``float32`` of shape ``(rows, cols)``."""
+    frame = torch.from_numpy(np.ascontiguousarray(net.fit(raw_bgr)))
+    out = net(frame[None].to(device))[0].cpu().numpy()
+    if not np.isfinite(out).all():   # would read as "no smoke" further on
+        raise FloatingPointError("the smoke map is not finite")
+    return out
+
+
+def clear_cache() -> None:
+    """Forget loaded networks and file hashes (tests)."""
+    with _LOCK:
+        _NETS.clear()
+        weights.clear_cache()

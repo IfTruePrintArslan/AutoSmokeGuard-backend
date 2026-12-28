@@ -988,6 +988,19 @@ class TestReportMatchesTheResultsPage:
         assert 'sampled frames' not in text
 
 
+    @pytest.mark.django_db
+    @pytest.mark.parametrize('smoke', [True, False])
+    def test_the_filled_part_of_the_box_is_not_called_an_area(self, auth_client, smoke):
+        """``area_ratio`` says how compact the smoke is; a reader would take "Area 38%" for a share of the picture."""
+        analysis = _make_analysis(auth_client.user)
+        _add_vehicle(analysis, smoke=dict(intensity=0.5, severity='moderate', confidence=0.8, area_ratio=0.38,
+                                          opacity=0.5, mask_path='') if smoke else None)
+        report = generate_report_for_analysis(analysis)
+        text = extract_pdf_text(from_media_relative(report.report_path).read_bytes())
+        assert 'Box fill' in text and 'Area' not in text
+        assert ('38%' in text) is ('It does not say how large the smoke is' in ' '.join(text.split())) is smoke
+
+
 # ===========================================================================
 # Fix 1 — non-Latin-1 free text (filename, analyst name/email) must survive
 # the renderer, never render as silent ``.notdef`` boxes.
@@ -1679,6 +1692,29 @@ class TestSmokeDetectorInPdf:
             'status': 'dbnet_confirmed', 'detector': 'dbnet+smokeunet', 'reason': '', 'dbnet_stride': 1})
         assert _in_pdf('Smoke detector DB-Net regions confirmed by SmokeUNet', text)
         assert not _in_pdf('exhaust ROI', text)
+        assert _in_pdf('Smoke mask threshold 0.5', text)
+        assert _in_pdf('severity score (0-1) is the vehicle detector’s confidence multiplied by', text)
+
+    @pytest.mark.parametrize('kind', ['video', 'image'])
+    def test_media_analysed_with_the_smoke_map(self, auth_client, kind):
+        text = _smoke_source_text(auth_client.user, kind, {
+            'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
+            'smoke_map_stride': 1})
+        assert _in_pdf('Smoke detector Smoke map (DINOv3)', text)
+        assert not _in_pdf('exhaust ROI', text) and not _in_pdf('DB-Net', text)
+        assert _in_pdf('Smoke mask threshold 0.5', text)
+        assert _in_pdf('severity score (0-1) says how large the smoke is', text)
+        assert not _in_pdf('confidence multiplied by', text)
+
+    def test_what_ran_in_place_of_the_smoke_map_and_why(self, auth_client):
+        why = 'smoke map not used: smoke map backbone not found (dinov3_vits16.safetensors)'
+        text = _smoke_source_text(auth_client.user, 'video', {
+            'status': 'dbnet_confirmed', 'detector': 'dbnet+smokeunet', 'reason': why, 'dbnet_stride': 1})
+        assert _in_pdf(f'Smoke detector DB-Net regions confirmed by SmokeUNet ({why})', text)
+        text = _smoke_source_text(auth_client.user, 'image', {
+            'status': 'still_image', 'detector': EXHAUST_ROI, 'reason': f'single still image: x; {why}',
+            'dbnet_stride': None})
+        assert _in_pdf(f'Smoke detector SmokeUNet exhaust ROI (still image; {why})', text)
 
     @pytest.mark.parametrize('kind, note', [
         ('image', 'still image'), ('video', 'video with a single sampled frame')])
@@ -1687,6 +1723,13 @@ class TestSmokeDetectorInPdf:
             'status': 'still_image', 'detector': EXHAUST_ROI, 'reason': 'x', 'dbnet_stride': None})
         assert _in_pdf(f'Smoke detector SmokeUNet exhaust ROI ({note})', text)
         assert not _in_pdf('DB-Net', text)
+
+    def test_a_map_that_failed_on_the_way_is_named_too(self, auth_client):
+        why = ('smoke map not used: it failed during the run (RuntimeError) at frame 40, twice; the whole file was '
+               'analysed again')
+        text = _smoke_source_text(auth_client.user, 'video', {
+            'status': 'dbnet_confirmed', 'detector': 'dbnet+smokeunet', 'reason': why, 'dbnet_stride': 1})
+        assert _in_pdf(f'Smoke detector DB-Net regions confirmed by SmokeUNet ({why})', text)
 
     def test_fallback_names_the_detector_and_the_whole_reason(self, auth_client):
         reason = ('DB-Net failed during the run (RuntimeError) at frame 40; that frame and the rest used the '

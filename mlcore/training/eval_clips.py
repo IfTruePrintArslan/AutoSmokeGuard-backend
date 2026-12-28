@@ -85,6 +85,7 @@ def product_config(weights: Path | str, device: str = "cpu", yolo: Path | str | 
     cfg = MLConfig(segmenter_weights=str(weights), device=device, **extra)
     if yolo:
         cfg.yolo_weights = str(yolo)
+        cfg.smoke_map_yolo_weights = ""      # with the smoke map as well
     return cfg.validate()
 
 

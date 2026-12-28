@@ -75,8 +75,8 @@ ml_assets/smoke_unet.*.pt
 # under ml_assets/, so future retrains don't accidentally get committed.
 # The rule above (ml_assets/smoke_unet.*.pt) already matches every
 # candidate-checkpoint filename found in this tree (they are all named
-# smoke_unet.<suffix>.pt) and does NOT match the three shipped product
-# files below, because none of those three has a second '.' before '.pt'.
+# smoke_unet.<suffix>.pt) and does NOT match the shipped product
+# files below, because none of those has a second '.' before '.pt'.
 # This block restates that intent as its own explicit, self-documenting
 # rule (harmless overlap with the rule above) and is written broadly
 # enough to also catch differently-prefixed candidate names
@@ -85,6 +85,7 @@ ml_assets/smoke_unet.*.pt
 ml_assets/*candidate*.pt
 !ml_assets/smoke_unet.pt
 !ml_assets/yolo11n.pt
+!ml_assets/yolo11s.pt
 !ml_assets/yolov8n.pt
 
 # Number-plate reading models (MIT; provenance in ml_assets/anpr/SOURCE.md)
@@ -103,3 +104,9 @@ ml_assets/*candidate*.pt
 # mlcore/config.py).  Provenance in ml_assets/dbnet/SOURCE.md.
 ml_assets/dbnet/*
 !ml_assets/dbnet/SOURCE.md
+
+# Smoke map backbone (DINOv3 ViT-S/16, 86 MB): downloaded from Hugging Face by
+# tools/fetch_smoke_map.py.  The head next to it (smoke_map_head.pt) is ours and
+# is tracked, like the licence text and SOURCE.md.  The pattern also covers a
+# half-finished download.
+ml_assets/smoke_map/*.safetensors*

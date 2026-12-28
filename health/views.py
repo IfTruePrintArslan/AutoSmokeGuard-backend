@@ -7,9 +7,10 @@ its job, so the payload now also reports the three dependencies that can fail
 independently of Django itself:
 
 * **database** — a real ``SELECT 1``, not just "the settings parsed".
-* **ml_assets** — are the YOLO and U-Net weight files present on disk?  A
-  deployment that forgot to mount the model volume looks perfectly healthy
-  until the first upload; this catches it at boot.
+* **ml_assets** — are the YOLO and U-Net weight files present on disk, and are
+  those of the smoke map the pinned ones?  A deployment that forgot to mount
+  the model volume, or whose download failed, looks perfectly healthy until the
+  first upload; this catches it at boot.
 * **worker** — is background analysis enabled in this process?
 
 The endpoint is deliberately unauthenticated and unthrottled: container
@@ -17,6 +18,8 @@ orchestrators, uptime monitors and the front end's "backend reachable?" banner
 all need it, and none of them can carry a JWT.  It leaks nothing beyond
 booleans and a version string.
 """
+import logging
+
 from django.conf import settings
 from django.db import connections
 from django.utils import timezone
@@ -30,6 +33,8 @@ from rest_framework.decorators import (
 )
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
+
+logger = logging.getLogger('asg.health')
 
 SERVICE_NAME = 'autosmokeguard-backend'
 
@@ -47,14 +52,34 @@ def _database_status():
         return 'error'
 
 
+def _smoke_map_status():
+    """
+    Whether both files of the smoke map are there and are the pinned ones;
+    anything else is refused by the pipeline, which then uses a weaker detector.
+
+    ``mlcore`` is imported lazily and remembers the checksums, so only the
+    first probe of a process reads the files (about 100 MB).
+    """
+    try:
+        from mlcore import MLConfig
+        from mlcore.smoke_map import smoke_map_status
+
+        config = MLConfig().validate()
+        return smoke_map_status(config.smoke_map_backbone, config.smoke_map_head)[0]
+    except Exception:  # noqa: BLE001 - a probe reports, it does not fail
+        logger.warning('Could not ask mlcore for the smoke map.', exc_info=True)
+        return False
+
+
 def _ml_asset_status():
-    """Report which model weight files are actually present on disk."""
+    """Report which model weights are there to be used."""
     asg = getattr(settings, 'ASG', {})
     yolo = asg.get('YOLO_WEIGHTS')
     segmenter = asg.get('SEGMENTER_WEIGHTS')
     return {
         'yolo': bool(yolo) and yolo.exists(),
         'segmenter': bool(segmenter) and segmenter.exists(),
+        'smoke_map': _smoke_map_status(),
     }
 
 

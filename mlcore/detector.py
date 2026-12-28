@@ -141,6 +141,9 @@ class VehicleDetector:
         self.device = device_string(get_device(self.config.device))
         self._model: Any | None = None
         self._loaded = False
+        #: Frames it was asked about, and those on which the model gave no answer.
+        self.asked = 0
+        self.failed = 0
 
     # -- model lifecycle --------------------------------------------------- #
 
@@ -210,8 +213,12 @@ class VehicleDetector:
 
     def _scored(self, frame_bgr: np.ndarray, conf: float | None) -> list[tuple[float, dict[str, Any]]]:
         """``[(raw score, detection)]`` by descending (rounded) confidence; see :meth:`detect`."""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return []
+        self.asked += 1
         model = self._ensure_model()
-        if model is None or frame_bgr is None or frame_bgr.size == 0:
+        if model is None:
+            self.failed += 1
             return []
 
         threshold = float(self.config.conf_threshold if conf is None else conf)
@@ -225,6 +232,7 @@ class VehicleDetector:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("YOLO inference failed on a frame: %s", exc)
+            self.failed += 1
             return []
 
         if not results:
@@ -240,6 +248,7 @@ class VehicleDetector:
             confs = boxes.conf.detach().cpu().numpy().astype(float)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not read YOLO boxes: %s", exc)
+            self.failed += 1
             return []
 
         frame_h, frame_w = frame_bgr.shape[:2]

@@ -1,12 +1,12 @@
 """
-Helper boxes (``MLConfig.smoke_helper_boxes``): on for an Apple GPU, off elsewhere.
+Helper boxes (``MLConfig.smoke_helper_boxes``) on the DB-Net path: on for an Apple GPU, off elsewhere.
 
-Low-confidence YOLO boxes that exist only inside the DB-Net smoke step: they may
+Low-confidence YOLO boxes that exist only inside the smoke step: they may
 own a smoke region no normal vehicle got, and reach the result only when their
 own track is confirmed as smoking.  What these tests pin:
 
 * the device decides unless the setting or ``ASG_SMOKE_HELPER_BOXES`` does, once
-  per run, and only a run on DB-Net can have them;
+  per run, and a run on the shipped exhaust-ROI path cannot have them;
 * switched on, the SmokeUNet has to be surer of every region; switched off, only
   the result's note that they were not used is new
   (``test_smoke_before_helper_boxes.py`` compares whole results);
@@ -15,7 +15,8 @@ own track is confirmed as smoking.  What these tests pin:
 * a confirmed helper is one more vehicle, called "vehicle" (the detector's
   label at that confidence is a guess), consistent in every part of the result.
 
-Frames, detections and smoke are scripted; no model runs here.
+Frames, detections and smoke are scripted; no model runs here.  How the smoke map
+uses the same boxes: ``test_smoke_map_gate.py``.
 """
 import json
 import logging
@@ -27,7 +28,7 @@ import pytest
 import torch
 
 from analysis import services
-from mlcore import dbnet, smoke_cver
+from mlcore import dbnet, smoke_cver, smoke_map
 from mlcore import pipeline as P
 from mlcore.config import MLConfig
 from mlcore.detector import VehicleDetector
@@ -193,7 +194,7 @@ def test_auto_is_on_for_an_apple_gpu_only(device, expected):
 
 @pytest.fixture
 def dbnet_on(monkeypatch):
-    """The real ``_smoke_gate`` on a machine with the named device and every weight in place."""
+    """The real ``_smoke_gate`` on a machine with the named device and DB-Net's weights, but not the smoke map's."""
     class Segmenter:
         def __init__(self, _config):
             pass
@@ -205,6 +206,7 @@ def dbnet_on(monkeypatch):
     def use(device, problem=None):
         monkeypatch.setattr(P, 'SmokeSegmenter', Segmenter)
         monkeypatch.setattr(MLConfig, 'torch_device', lambda self: torch.device(device))
+        monkeypatch.setattr(smoke_map, 'load_smoke_map', lambda *a: (None, 'smoke map backbone not found'))
         monkeypatch.setattr(dbnet, 'load_dbnet', lambda *a: (None, problem) if problem else (object(), ''))
 
     return use
@@ -269,8 +271,11 @@ def test_without_dbnet_there_are_no_helper_boxes(dbnet_on):
     ('mps', 'helper boxes: on (low-confidence vehicle boxes, smoke step only)'), ('cpu', 'helper boxes: off')])
 def test_the_status_lines_say_it(dbnet_on, device, line):
     dbnet_on(device)
-    lines = smoke_cver.status_lines(MLConfig())
+    lines = smoke_cver.status_lines(MLConfig(smoke_source='cver'))
     assert lines[0] == smoke_cver.STATUS_READY and line in lines[1:]
+    lines = smoke_cver.status_lines(MLConfig())
+    assert lines[0] == (f'{smoke_cver.STATUS_READY} (fallback: smoke map not used: smoke map backbone not found)')
+    assert line in lines[1:]
 
 
 # --------------------------------------------------------------------------- #
@@ -495,7 +500,7 @@ def test_a_run_says_that_helper_boxes_were_used(monkeypatch, tmp_path):
     assert result['smoke_source']['status'] == 'dbnet_confirmed'
 
 
-def test_a_photo_never_uses_helper_boxes(monkeypatch, tmp_path):
+def test_a_photo_on_the_shipped_path_never_uses_helper_boxes(monkeypatch, tmp_path):
     from PIL import Image
 
     monkeypatch.setattr(P, '_FrameAnalyzer', HelperAnalyzer)
@@ -503,7 +508,7 @@ def test_a_photo_never_uses_helper_boxes(monkeypatch, tmp_path):
     photo = tmp_path / 'photo.png'
     Image.new('RGB', (320, 240), (90, 90, 90)).save(photo)
     result = P.analyze_media(photo, tmp_path / 'out', MLConfig(
-        device='cpu', plate_enabled=False, smoke_helper_boxes='on'))
+        device='cpu', plate_enabled=False, smoke_source='cver', smoke_helper_boxes='on'))
     assert result['smoke_helper_boxes'] == {'used': False, 'failure': None}
     assert result['total_vehicles'] == 1 and 'helper_boxes' not in result['smoke_persistence']
 

@@ -1,4 +1,4 @@
-"""The web layer hands the DB-Net checkpoint path to mlcore and keeps the smoke-source record.
+"""The web layer leaves the smoke source to mlcore, hands it the DB-Net checkpoint path and keeps the record.
 
 ``build_ml_config`` passes ``ASG['DBNET_WEIGHTS']``; the worker stores the
 pipeline's ``smoke_source`` (which detector produced the evidence and, on a
@@ -26,7 +26,7 @@ from .test_analysis import (  # noqa: F401  (fixtures)
 def test_ml_config_gets_the_dbnet_checkpoint_path():
     config = services.build_ml_config({})
     assert config.dbnet_weights == str(settings.ASG['DBNET_WEIGHTS'])
-    assert config.smoke_source == 'cver'
+    assert config.smoke_source == 'smoke_map', 'DB-Net is what takes over when the map is not available'
     assert config.smoke_helper_boxes == 'auto', 'the device decides'
 
 

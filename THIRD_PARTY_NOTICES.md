@@ -35,7 +35,8 @@ and therefore relies on AGPL-3.0 compliance.
     `mlcore/detector.py:86` (`from ultralytics import YOLO`), and pinned in
     `requirements.txt` (`ultralytics==8.4.157`).
   - Stock, unmodified pretrained weight files shipped in this repository:
-    `ml_assets/yolo11n.pt` and `ml_assets/yolov8n.pt` (vehicle detection).
+    `ml_assets/yolo11n.pt`, `ml_assets/yolo11s.pt` and `ml_assets/yolov8n.pt`
+    (vehicle detection).
   - Two packages installed automatically as part of the `ultralytics`
     dependency tree, also AGPL-3.0-only: `ultralytics-thop` (FLOPs/params
     counting utility) and `ultralytics-platform`. Neither is imported
@@ -68,6 +69,32 @@ and therefore relies on AGPL-3.0 compliance.
   against their recorded outputs by `tests/test_plate_runtime.py`.
 - **Upstream source:** <https://github.com/ankandrew/open-image-models>,
   <https://github.com/ankandrew/fast-plate-ocr>
+
+## DINOv3 ViT-S/16 weights — DINOv3 License
+
+- **What it is / where it's used:** the unchanged, pretrained backbone of the
+  smoke map (`mlcore/smoke_map.py`), which finds smoke in photos and videos.
+  File, revision, size and sha256: `ml_assets/smoke_map/SOURCE.md`.
+- **Citation:** Oriane Siméoni et al., "DINOv3", 2025,
+  <https://arxiv.org/abs/2508.10104>.
+- **Upstream source:** <https://github.com/facebookresearch/dinov3>; the file
+  is `timm`'s conversion of the weights,
+  <https://huggingface.co/timm/vit_small_patch16_dinov3.lvd1689m>.
+- **Licence:** DINOv3 License (Meta), full text in
+  `ml_assets/smoke_map/LICENSE-DINOv3.md`. It is not an open-source licence:
+  it allows use, changes and redistribution, but asks that a copy of the
+  agreement goes with the materials and with works derived from them, that
+  publications acknowledge the use of DINOv3, and it rules out military,
+  weapons, nuclear and espionage uses.
+- The weights are **not committed**: the launcher, the Docker build and
+  `tools/fetch_smoke_map.py` download them at setup and accept them only with
+  the pinned size and sha256. The default Docker image contains them, together
+  with the licence text.
+- `ml_assets/smoke_map/smoke_map_head.pt` is this project's own model, trained
+  on the outputs of this backbone; the agreement is shipped next to it.
+- The network is declared in this project's own code after the implementation in
+  `timm` (Apache-2.0, <https://github.com/huggingface/pytorch-image-models>);
+  `timm` itself is not a dependency.
 
 ## DB-Net smoke detector weights — not redistributed (no licence)
 

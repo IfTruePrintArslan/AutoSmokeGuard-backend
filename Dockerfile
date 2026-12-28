@@ -98,20 +98,35 @@ COPY --from=builder /opt/venv /opt/venv
 # small: it excludes .venv/ (1.2GB), ml_assets/datasets/ (263MB training
 # data), media/, logs/, .env, any leftover db.sqlite3 and other
 # dev-only/runtime-generated state, so none of that can leak into the image
-# even though this is a broad `COPY . .`. ml_assets/*.pt (the YOLO + U-Net weights, ~13MB total)
+# even though this is a broad `COPY . .`. ml_assets/*.pt (the YOLO + U-Net weights, ~40MB total)
 # and ml_assets/metrics.json are NOT excluded — the analysis pipeline cannot
 # run without them and this image has no volume-mount/init-container story
 # for model weights today.
 COPY . .
 
-# DB-Net checkpoint for the video smoke detector (mlcore/smoke_cver.py). It is
-# not in the repository: its authors publish it on Google Drive without a
-# licence, so it is downloaded from their link here and kept only if its size
-# and sha256 match the pins (tools/fetch_dbnet.py, standard library only). A
-# failed download does not fail the build -- the pipeline then uses the
-# shipped SmokeUNet exhaust-ROI path for every media and each analysis result
-# records why. --build-arg FETCH_DBNET=0 builds without it (.dockerignore keeps
-# any local copy out, so that image contains no weights; do that for an image
+# Backbone of the smoke map (mlcore/smoke_map.py), the smoke detector for photos
+# and videos: DINOv3 ViT-S/16, 86 MB, not in the repository. Downloaded from a
+# pinned Hugging Face revision and kept only if its size and sha256 match the
+# pins (tools/fetch_smoke_map.py, standard library only). A failed download does
+# not fail the build -- the pipeline then uses the next detector (DB-Net below)
+# and each analysis result records why. --build-arg FETCH_SMOKE_MAP=0 builds
+# without it. An image that contains it may be passed on together with the
+# licence text in ml_assets/smoke_map/, which is part of the image.
+ARG FETCH_SMOKE_MAP=1
+RUN if [ "$FETCH_SMOKE_MAP" = "1" ]; then \
+        python tools/fetch_smoke_map.py \
+        || echo "Smoke map backbone not fetched; the next smoke detector will be used"; \
+    fi
+
+# DB-Net checkpoint for the video smoke detector (mlcore/smoke_cver.py) that is
+# used when the smoke map cannot run. It is not in the repository: its authors
+# publish it on Google Drive without a licence, so it is downloaded from their
+# link here and kept only if its size and sha256 match the pins
+# (tools/fetch_dbnet.py, standard library only). A failed download does not
+# fail the build -- without both detectors the pipeline uses the shipped
+# SmokeUNet exhaust-ROI path for every media and each analysis result records
+# why. --build-arg FETCH_DBNET=0 builds without it (.dockerignore keeps any
+# local copy out, so that image contains no DB-Net weights; do that for an image
 # you intend to publish: the weights are not ours to redistribute).
 ARG FETCH_DBNET=1
 RUN if [ "$FETCH_DBNET" = "1" ]; then \

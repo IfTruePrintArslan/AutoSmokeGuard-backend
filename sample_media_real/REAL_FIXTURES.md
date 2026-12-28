@@ -2,12 +2,11 @@
 
 > **The vehicles are real, and so is the smoke.**
 > Everything below is a trimmed, re-encoded derivative of real stock footage,
-> *not* a synthetic fBm plume composited onto a photo. These exist to
-> complement — not replace — the synthetic fixtures in
-> `../sample_media/README.md`, which stay in place, untouched, and are still
-> what the current self-test and product gate exercise. Rewiring the gate to
-> also use these is a separate step, sequenced deliberately after the current
-> retrain lands.
+> *not* a synthetic fBm plume composited onto a photo. These are the files to
+> try the application with. The self-test (`python -m mlcore.selftest`) runs on
+> them with the smoke map, the default detector; with the older detectors it
+> runs on the synthetic fixtures described in `../sample_media/README.md`,
+> which stay in place, untouched.
 
 ## Why these exist
 
@@ -24,16 +23,14 @@ negatives.
 
 ## Why this lives in `sample_media_real/`, not `sample_media/`
 
-`backend/mlcore/selftest.py` walks `media_dir.iterdir()` and analyses every
-file it finds; with a U-Net checkpoint present it treats a missed detection
-as a hard failure, not a warning. `backend/tests/test_analysis.py` globs
-`sample_media/`, sorts, and end-to-end-tests whichever file sorts first.
-Dropping these into `sample_media/` would therefore silently pull them into
-the existing self-test/gate/CI run and could flip it red the moment the
-*currently shipped* model — never measured against real footage — fails to
-detect real smoke, before that comparison is meant to happen deliberately.
-So these files sit in this sibling directory, inert until someone points
-`selftest`'s `media_dir` argument (or an equivalent) at it on purpose.
+No smoke detector of the application is right on both sets.
+`backend/mlcore/selftest.py` analyses every file of one directory and treats a
+missed detection as a hard failure. The smoke map, trained on real smoke, finds
+it here and reports none on the synthetic plumes; the older detectors, tuned
+with those, miss some of the real ones (the motorbike, for instance). So the
+sets stay apart, and the self-test takes the one that fits the detector in use.
+`backend/tests/test_analysis.py` globs `sample_media/`, sorts, and
+end-to-end-tests whichever file sorts first.
 
 The role names and the `smoking` / `clean` substring convention are kept
 identical to `sample_media/` on purpose, because `selftest._expect_smoke()`

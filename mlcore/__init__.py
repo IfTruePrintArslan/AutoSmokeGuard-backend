@@ -14,7 +14,7 @@ Typical use from the web layer::
 
 Command-line entry points:
 
-* ``python -m mlcore.selftest`` -- end-to-end check over ``sample_media/``
+* ``python -m mlcore.selftest`` -- end-to-end check over the bundled sample files
 * ``python -m mlcore.training.synth_dataset`` -- build the training set
 * ``python -m mlcore.training.train_unet`` -- train the segmenter
 * ``python -m mlcore.training.evaluate`` -- write ``ml_assets/metrics.json``

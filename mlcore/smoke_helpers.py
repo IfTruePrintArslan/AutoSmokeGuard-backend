@@ -10,12 +10,16 @@ frame, on 4,199 frames) and six times as many vehicles boxed twice.
 
 Where
 -----
-Videos on the DB-Net path, and only on an Apple GPU (mps), the one device the final
-test covered, unless ``MLConfig.smoke_helper_boxes`` says otherwise
-(:func:`resolve_helper_boxes`); up to a vehicle threshold of
-:data:`MAX_VEHICLE_THRESHOLD`.  In such a run the SmokeUNet confirms every region,
-a normal vehicle's too, at ``smoke_helper_confirm_min_prob`` instead of
-``cver_confirm_min_prob``.  Test numbers: backend README, "Helper boxes".
+* With the smoke map: photos and videos, on every device.
+* On the DB-Net path: videos, and only on an Apple GPU (mps), the one device its
+  final test covered (:func:`resolve_helper_boxes`).  In such a run the SmokeUNet
+  confirms every region, a normal vehicle's too, at
+  ``smoke_helper_confirm_min_prob`` instead of ``cver_confirm_min_prob``.
+
+``MLConfig.smoke_helper_boxes`` can say otherwise.  Above a vehicle threshold of
+:data:`MAX_VEHICLE_THRESHOLD` the DB-Net path has none; the smoke map keeps them, so a
+stricter threshold leaves clean vehicles out of the list but none that smokes.  Test
+numbers: backend README, "Helper boxes".
 
 Rule
 ----
@@ -23,7 +27,7 @@ Rule
   ``conf_threshold`` and does not lie on a kept box
   (:meth:`mlcore.detector.VehicleDetector.detect_with_helpers`).
 * It can only own a smoke region that no normal vehicle got
-  (:meth:`mlcore.smoke_cver.CVerSource.analyze_helpers`).
+  (:meth:`mlcore.smoke_cver.RegionSource.analyze_helpers`).
 * Normal vehicles keep their own tracker, which never sees a helper.  A second
   tracker follows normal and helper boxes together; its tracks (*joint tracks*) only
   say which boxes are one vehicle.
@@ -33,24 +37,32 @@ Rule
 * Linked tracks are one vehicle, unless two of them have a box in the same frame: a
   vehicle is not in two places at once.  Then the link with more shared rows holds and
   the other does not.
-* A vehicle is confirmed by the usual persistence rule, applied to all its rows: its
+* A vehicle is confirmed by the run's persistence rule, applied to all its rows: its
   helper boxes and every row of its normal tracks.  At least one helper box must have
   smoke of its own.  So a vehicle whose box flickers around the threshold can be
   confirmed although its normal boxes alone fall short.  That is intended, and it takes
-  real responses: a row without smoke counts against the smoking share.
+  real responses: a row without smoke counts against the smoking share.  In a photo, or a
+  video with a single sampled frame, its one row with smoke is enough, as for the normal
+  boxes.
 * A confirmed vehicle is reported in one of two ways:
 
-  - it has normal boxes: all its rows get the id of its first normal track, and the
-    helper rows its type if normal boxes make up half of the rows;
-  - otherwise it is a new vehicle: an id after the last normal one, type
-    :data:`HELPER_VEHICLE_TYPE`, because the detector's label is a guess there.
+  - it has normal boxes: all its rows get the id of its first normal track;
+  - otherwise it is a new vehicle: an id after the last normal one.
+
+  The helper rows get the type the detector gave most often where it was sure, if that is
+  half of the rows; else :data:`HELPER_VEHICLE_TYPE`, because its label is a guess there.
+  It is sure of a normal box, and of a helper box from ``sure_conf`` on: at a stricter
+  vehicle threshold those the default would have kept.
 
   Helper boxes linked to a normal vehicle that is reported without them add nothing.
 * Every other helper box is dropped, with its files.  What is left is the result of
   the normal boxes alone, at the same confirmation threshold.
+* In a video on the smoke map a confirmed vehicle can still turn out to have the smoke of
+  another one (:mod:`mlcore.plumes`).  Its helper boxes are dropped then as well.
 
-Severity is the usual score, which is multiplied by the box confidence, so a helper
-row can never leave the "low" band at the default settings.
+Severity is the score of the run's smoke source.  On the DB-Net path that is multiplied
+by the box confidence, so a helper row can never leave the "low" band at the default
+settings.  The smoke map's does not use the confidence; there it can reach any band.
 """
 
 from __future__ import annotations
@@ -63,7 +75,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import numpy as np
 
 from .plates.crops import CropBank
-from .tracking import Track, VehicleTracker, track_is_persistent
+from .tracking import PersistenceRule, Track, VehicleTracker, track_is_persistent
 
 __all__ = ["HELPER_VEHICLE_TYPE", "HelperTrack", "HelperVehicles", "resolve_helper_boxes"]
 
@@ -74,23 +86,26 @@ MIN_SHARED_ROWS = 2
 #: the verdict, a joint track with that many is as good a candidate as one with more.
 LIKELY_HITS = 4
 
-#: Helper boxes are off above this vehicle threshold, the app's default and the one the
-#: final test used.  A stricter one would turn the boxes it leaves out into helper boxes
-#: and bring their alarms back.
+#: The app's default vehicle threshold, and the one of the final test of the DB-Net path.  That
+#: path has no helper boxes above it: a stricter one would turn the boxes it leaves out into helper
+#: boxes and bring their alarms back.  With the smoke map it raises none (backend README), and boxes
+#: from here on say that a vehicle is in view, and what kind, also when they are not listed.
 MAX_VEHICLE_THRESHOLD = 0.35
 
 #: ``vehicle_type`` of a vehicle known only from helper boxes.
 HELPER_VEHICLE_TYPE = "vehicle"
 
+#: What the persistence rule needs of a box with smoke: intensity, and strength where the source states one.
+Hit = tuple[float, float | None]
 
-def _intensity(box: Mapping[str, Any]) -> float | None:
-    """The intensity of the smoke a box got, ``None`` without smoke."""
+
+def _hit(box: Mapping[str, Any]) -> Hit | None:
     smoke = box.get("smoke")
-    return float(smoke["intensity"]) if isinstance(smoke, Mapping) else None
+    return (float(smoke["intensity"]), smoke.get("strength")) if isinstance(smoke, Mapping) else None
 
 
 def resolve_helper_boxes(setting: str, device: Any) -> bool:
-    """Whether the *setting* allows helper boxes on *device*: ``"auto"`` -> on mps only; ``"on"`` -> on any."""
+    """Whether the *setting* allows them on the DB-Net path: ``"auto"`` -> on mps only; ``"on"`` -> on any *device*."""
     if setting in {"on", "off"}:
         return setting == "on"
     return str(device).split(":")[0] == "mps"
@@ -116,9 +131,9 @@ class HelperTrack:
         return {**self.track.as_dict(), "track_id": self.index, "vehicle_type": self.vehicle_type}
 
 
-#: One track's boxes: step -> (frame, smoke intensity or ``None``).  A tracker gives a track
-#: at most one box per frame.
-Seen = dict[int, tuple[int, float | None]]
+#: One track's boxes: step -> (frame, its smoke or ``None``).  A tracker gives a track at most
+#: one box per frame.
+Seen = dict[int, tuple[int, Hit | None]]
 
 
 @dataclass(eq=False)
@@ -134,29 +149,20 @@ class _Vehicle:
     def evidence(self) -> Track:
         """Its rows counted as the tracker counts those of one track."""
         track = Track(track_id=min(self.joints))
-        last, run = None, 0
-        for step, (frame_index, intensity) in sorted(self.seen.items()):
-            track.observations += 1
-            track.first_frame = frame_index if track.first_frame is None else track.first_frame
-            track.last_frame = frame_index
-            if intensity is None:
-                run = 0
-            else:
-                run = run + 1 if last == step - 1 else 1
-                track.hits += 1
-                track.longest_run = max(track.longest_run, run)
-                track.peak_intensity = max(track.peak_intensity, intensity)
-            last = step
+        for step, (frame_index, hit) in sorted(self.seen.items()):
+            track.add(step, frame_index, hit)
         return track
 
 
 class HelperVehicles:
     """Collects one run's helper boxes and decides, after the scan, which are reported."""
 
-    def __init__(self, budget: Any, plate_crops: int = 0) -> None:
+    def __init__(self, budget: Any, plate_crops: int = 0, sure_conf: float | None = None) -> None:
         #: The pipeline's artifact counters, a copy of *budget* for every joint track: the many
         #: stray boxes cannot use up the files of a vehicle that is reported in the end.
         self.budgets: defaultdict[int, Any] = defaultdict(lambda: copy(budget))
+        #: Confidence from which on a helper box's type is no guess; ``None``: it always is.
+        self.sure_conf = sure_conf
         self.row_count = 0
         self._tracker = VehicleTracker()
         self._step = -1
@@ -187,19 +193,19 @@ class HelperVehicles:
         ids = joint[len(vehicles):]
         self._step += bool(joint)
         for vehicle, track, own in zip(vehicles, joint, map(int, track_ids)):
-            self._vehicle_seen.setdefault(own, {})[self._step] = (frame_index, _intensity(vehicle))
+            self._vehicle_seen.setdefault(own, {})[self._step] = (frame_index, _hit(vehicle))
             self._vehicle_types.setdefault(own, Counter())[str(vehicle.get("vehicle_type"))] += 1
             self._shared.setdefault(track, Counter())[own] += 1
         for (helper, record), track in zip(rows, ids):
-            self._helper_seen.setdefault(track, {})[self._step] = (frame_index, _intensity(helper))
+            self._helper_seen.setdefault(track, {})[self._step] = (frame_index, _hit(helper))
             self._rows.setdefault(track, []).append(record)
-        self._hits.update(track for box, track in zip([*vehicles, *helpers], joint) if _intensity(box) is not None)
+        self._hits.update(track for box, track in zip([*vehicles, *helpers], joint) if _hit(box) is not None)
         self.row_count += len(rows)
 
         if helpers:
             self._drawables[frame_index] = [
                 {**d, "helper": True, "joint": track} for d, track in zip(drawable(helpers), ids)]
-        if any(_intensity(h) is not None for h in helpers):
+        if any(_hit(h) is not None for h in helpers):
             normal = [{**d, "track_index": int(own)} for d, own in zip(drawable(vehicles), track_ids)]
             self._frames.append((interest(helpers), frame_index, timestamp, working.copy(), normal))
             if len(self._frames) > max_frames:
@@ -225,7 +231,7 @@ class HelperVehicles:
 
     # -- after the scan ----------------------------------------------------- #
     def confirm(self, tracks: Sequence[Track], confirmed: Sequence[Track],
-                rule: tuple[int, int, float]) -> list[HelperTrack]:
+                rule: PersistenceRule) -> list[HelperTrack]:
         """The vehicles to report, given the normal *tracks* and the *confirmed* ones among them."""
         reported = {t.track_id for t in confirmed}
         out: list[HelperTrack] = []
@@ -239,15 +245,18 @@ class HelperVehicles:
             track = vehicle.evidence()
             if not track_is_persistent(track, *rule):
                 continue
+            # The detector's type counts when it was sure of it on half of the rows.
+            sure = [r["vehicle_type"] for r in records
+                    if self.sure_conf is not None and r["confidence"] >= self.sure_conf]
+            types = sum((self._vehicle_types[own] for own in sorted(vehicle.normal)), Counter())
+            types.update(sure)
+            kind = (types.most_common(1)[0][0] if types and 2 * (len(records) - len(sure)) <= track.observations
+                    else HELPER_VEHICLE_TYPE)
             if vehicle.normal:
                 index = min(vehicle.normal)
-                # The detector's type counts when it was sure of it on half of the rows.
-                sure = 2 * len(records) <= track.observations
-                types = sum((self._vehicle_types[own] for own in sorted(vehicle.normal)), Counter())
-                kind = types.most_common(1)[0][0] if sure else HELPER_VEHICLE_TYPE
                 reported |= vehicle.normal
             else:
-                index, kind = new_index, HELPER_VEHICLE_TYPE
+                index = new_index
                 new_index += 1
             for record in records:
                 record["track_index"], record["vehicle_type"] = index, kind

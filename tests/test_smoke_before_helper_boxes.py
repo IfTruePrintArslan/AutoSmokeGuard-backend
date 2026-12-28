@@ -158,7 +158,8 @@ def analyse(monkeypatch, tmp_path, clip, device, **config):
     monkeypatch.setattr(dbnet, 'predict_grid', lambda net, raw, device: ScriptedNetworks.grid(raw))
     path = scripted_clip(monkeypatch, tmp_path, CLIPS[clip]())
     out = Path(tmp_path) / 'out'
-    result = json.loads(json.dumps(P.analyze_media(path, out, MLConfig(enhance=False, plate_enabled=False, **config))))
+    cfg = MLConfig(enhance=False, plate_enabled=False, smoke_source='cver', **config)
+    result = json.loads(json.dumps(P.analyze_media(path, out, cfg)))
     for timing_or_place in ('elapsed_seconds', 'device'):
         result.pop(timing_or_place)
     result['plate_run'].pop('elapsed_s')
@@ -186,7 +187,10 @@ def same(got, want):
 def test_the_result_is_the_one_from_before(monkeypatch, tmp_path, clip, device, recorded_on, config):
     monkeypatch.delenv('ASG_SMOKE_HELPER_BOXES', raising=False)
     result, files = analyse(monkeypatch, tmp_path, clip, device, **config)
-    assert result.pop('smoke_helper_boxes') == {'used': False, 'failure': None}, 'the only new key'
+    # Added to the result since the recording:
+    assert result.pop('smoke_helper_boxes') == {'used': False, 'failure': None}
+    assert result.pop('vehicle_detector') == {'model': 'yolo11n', 'reason': ''}
+    assert result.pop('smoke_detector') == {'source': 'dbnet', 'backup': False, 'note': ''}
     recorded = json.loads(RECORDED.read_text(encoding='utf-8'))[f'{clip}, {recorded_on}']
     assert files == recorded['files']
     assert result.keys() == recorded['result'].keys()
