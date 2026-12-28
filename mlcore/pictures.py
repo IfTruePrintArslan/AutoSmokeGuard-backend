@@ -8,8 +8,9 @@ frame of every other smoking vehicle, then the rest by the same order.  Where th
 frame without it is shown, even if that means fewer pictures.
 
 Which vehicles smoke is known only after the scan, when the frames are gone.  So
-:func:`shortlist` keeps candidates during the scan, among them the best frame of each vehicle
-that looks most like passing, and :func:`chosen` takes the pictures from them afterwards.
+:func:`shortlist` keeps candidates during the scan (:func:`candidates` says how many), among
+them the best frame of each vehicle that looks most like passing, and :func:`chosen` takes the
+pictures from them afterwards.
 Frames without a vehicle come from :mod:`mlcore.smoke_unowned`, which keeps its own.
 
 An *entry* is one candidate, as :mod:`mlcore.pipeline` and :mod:`mlcore.smoke_helpers` keep
@@ -24,9 +25,16 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .config import UNIDENTIFIED_VEHICLE_TYPE
 
-__all__ = ["chosen", "findings", "show_strongest", "shortlist", "smoke_interest", "vehicle_names"]
+__all__ = ["candidates", "chosen", "findings", "show_strongest", "shortlist", "smoke_interest", "vehicle_names"]
 
 Entry = tuple[Any, ...]
+
+#: Candidates for each picture of the result.  Where many show only smoke that is not reported in
+#: the end, one for each would leave pictures out although the video has frames for them.
+CANDIDATES_PER_PICTURE = 2
+#: ... for frames of up to this many pixels (1920x1088).  Of larger ones there is one for each: 12
+#: frames of 4K take twice the memory of 24 of this size.
+CANDIDATES_MAX_PIXELS = 2_100_000
 
 
 def smoke_interest(vehicles: Iterable[Mapping[str, Any]]) -> tuple[float, int, int, int, float]:
@@ -58,6 +66,12 @@ def _best_entries(entries: Sequence[Entry]) -> dict[Any, int]:
                 if track not in best or strength > best[track][0]:
                     best[track] = (strength, position)
     return {track: position for track, (_strength, position) in best.items()}
+
+
+def candidates(pictures: int, frame_shape: Sequence[int]) -> int:
+    """How many frames of this ``.shape`` to keep during the scan for a result with *pictures* of them."""
+    small = frame_shape[0] * frame_shape[1] <= CANDIDATES_MAX_PIXELS
+    return pictures * CANDIDATES_PER_PICTURE if small else pictures
 
 
 def shortlist(entries: Sequence[Entry], new: Entry, size: int, evidence: Callable[[int], Any]) -> list[Entry]:

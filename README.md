@@ -587,7 +587,9 @@ request (`settings.model`) is used as it is.
   score; between equal ones the frame with more smoke. After it comes the best frame of
   every other smoking vehicle (`mlcore/pictures.py`). Smoke without a vehicle also has a
   picture of the frame with its strongest region. If any picture shows smoke, those without
-  are left out, so a video with an alarm can have fewer than the usual twelve.
+  are left out, so a video with an alarm can have fewer than the usual twelve. Which
+  vehicles smoke is known only after the scan, so it keeps 24 candidates for the twelve; of
+  frames larger than 1920x1080 only twelve, because of the memory they take.
 - *On the pictures* (`draw_findings` in `mlcore/annotate.py`) a vehicle has the name it has
   on the result page and its severity on that frame, "Truck 1: HIGH 0.82". Specks of a few
   patches beside a plume are left out of the drawing; they are in the mask and in the score.

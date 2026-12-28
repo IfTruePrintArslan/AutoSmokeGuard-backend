@@ -46,7 +46,7 @@ from .intensity import (
     smoke_density,
 )
 from .listing import best_plate, duplicate_tracks, joined_tracks
-from .pictures import chosen, findings, show_strongest, shortlist, smoke_interest, vehicle_names
+from .pictures import candidates, chosen, findings, show_strongest, shortlist, smoke_interest, vehicle_names
 # Only the crop bank here: the plate runtime and the ONNX wrappers are
 # imported inside the functions that use them (_plate_gate, _run_plate_reader),
 # so importing this module -- and with it ``mlcore`` -- never loads
@@ -944,7 +944,8 @@ def _analyze_media(
                 entry["track_index"] = int(track_index)
             if on_map:
                 best_frames = shortlist(best_frames, (interest, int(frame_index), float(timestamp), working, slim),
-                                        MAX_ANNOTATED_FRAMES, partial(_evidence, tracker.tracks))
+                                        candidates(MAX_ANNOTATED_FRAMES, working.shape),
+                                        partial(_evidence, tracker.tracks))
             else:
                 best_frames.append((interest, int(frame_index), float(timestamp), working.copy(), slim))
                 # Sort worst-severity-first; ties break toward the earlier frame.

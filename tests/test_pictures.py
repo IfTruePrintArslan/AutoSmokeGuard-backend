@@ -8,10 +8,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from mlcore import annotate
+from mlcore import annotate, pictures
 from mlcore import pipeline as P
 from mlcore.annotate import EDGE_COLOR_BGR, FILL_ALPHA, SEVERITY_COLORS_BGR, draw_findings
-from mlcore.pictures import chosen, findings, show_strongest, shortlist, smoke_interest, vehicle_names
+from mlcore.pictures import candidates, chosen, findings, show_strongest, shortlist, smoke_interest, vehicle_names
 
 from .test_joined_vehicles import twice
 from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
@@ -92,6 +92,12 @@ def test_a_likely_vehicle_keeps_its_best_frame_beside_a_stronger_stray():
     assert frames(keep(stream, size=2, evidence={0: 9, 1: 1}.get)) == [3, 1]
 
 
+def test_at_most_half_of_the_places_are_safe():
+    """However many vehicles smoke, the other half is for the most interesting frames."""
+    stream = [entry(n, on(n, 0.1 + n / 100)) for n in range(10)]
+    assert frames(keep(stream, evidence=lambda track: -track)) == [9, 8, 7, 2, 1, 0]
+
+
 def test_the_picture_is_copied_only_when_it_stays():
     """The decoder may use its memory again for the next frame."""
     first, second, weak = entry(0, on(0, 0.9)), entry(1, on(0, 0.8)), entry(2, on(0, 0.1))
@@ -101,6 +107,13 @@ def test_the_picture_is_copied_only_when_it_stays():
     assert not kept[0][3].any()
     (still,) = shortlist(kept, weak, 1, lambda track: 0)
     assert still is kept[0], 'what is kept already is not copied again'
+
+
+@pytest.mark.parametrize('height, width, kept', [
+    (240, 320, 24), (1080, 1920, 24), (1088, 1920, 24), (1920, 1080, 24), (1440, 2560, 12), (2160, 3840, 12)])
+def test_twice_as_many_candidates_as_pictures_unless_the_frames_are_large(height, width, kept):
+    assert candidates(P.MAX_ANNOTATED_FRAMES, (height, width, 3)) == kept
+    assert kept * height * width <= 12 * 2160 * 3840, 'never more memory than twelve frames of 4K'
 
 
 # --------------------------------------------------------------------------- #
@@ -350,6 +363,17 @@ def test_the_main_picture_is_the_strongest_frame_of_the_video(run, drawn):  # no
     assert stamp == 'frame 2  |  t=0.40s'
     assert [(v['name'], [s['intensity'] for s in v['smoke']]) for v in vehicles] == [
         ('Car 1', [best['smoke']['intensity']]), ('Bus', [])]
+
+
+def test_a_strong_stray_does_not_cost_the_smoking_vehicle_its_pictures(run, drawn, monkeypatch):  # noqa: F811
+    """The bus has the strongest smoke on 12 of the 30 frames, but never on three in a row."""
+    clip = [([CAR_ROW, BUS_ROW], [(*BUS_SMOKE, 0.999) if n % 5 < 2 else (*CAR_SMOKE, 0.85)]) for n in range(30)]
+    result = run(clip)
+    assert {row['vehicle_type'] for row in result['vehicles'] if row['smoke']} == {'car'}, 'the premise'
+    assert len(result['annotated_frames']) == len(drawn) == 12
+    assert all([v['name'] for v in vehicles if v['smoke']] == ['Car 1'] for vehicles, _stamp in drawn)
+    monkeypatch.setattr(pictures, 'CANDIDATES_MAX_PIXELS', 320 * 240 - 1)
+    assert 1 <= len(run(clip, name='larger')['annotated_frames']) < 12, 'of large frames there are fewer to choose from'
 
 
 @pytest.mark.parametrize('clip, name, regions', [
