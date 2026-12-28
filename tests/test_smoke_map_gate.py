@@ -3,10 +3,10 @@ Which smoke source a run uses, and whole runs on the smoke map.
 
 ``_smoke_gate`` decides once per run: the smoke map if its two files verify and load,
 else exactly what the app did before the map existed (DB-Net for videos, the shipped
-exhaust-ROI path for photos), and the result says why.  A map that fails in the middle
-of a run hands over to the shipped path.  Photos and one-frame videos may have other
-thresholds than videos; a run whose frame count was guessed wrong is done again only
-when that would change something.
+exhaust-ROI path for photos), and the result says why.  Photos and one-frame videos may
+have other thresholds than videos; a run whose frame count was guessed wrong is done
+again only when that would change something.  What happens when the map fails in the middle
+of a run is in ``test_smoke_map_failure.py``.
 
 Whole runs: only the networks are scripted (``ScriptedNetworks``); the frame analyzer,
 the source, trackers, persistence rule, helper boxes and files are real.
@@ -63,14 +63,15 @@ def networks(monkeypatch):
         def resolved_mode():
             return 'unet'
 
-    def use(smoke_map_problem=None, dbnet_problem=None, device='cpu', grid=ScriptedNetworks.grid):
+    def use(smoke_map_problem=None, dbnet_problem=None, device='cpu', grid=ScriptedNetworks.grid, dbnet_grid=None):
         monkeypatch.setattr(P, 'SmokeSegmenter', Segmenter)
         monkeypatch.setattr(MLConfig, 'torch_device', lambda self: torch.device(device))
         monkeypatch.setattr(smoke_map, 'load_smoke_map', lambda *a: (
             (None, smoke_map_problem) if smoke_map_problem else ('map', '')))
         monkeypatch.setattr(dbnet, 'load_dbnet', lambda *a: (None, dbnet_problem) if dbnet_problem else ('dbnet', ''))
         monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device: grid(raw))
-        monkeypatch.setattr(dbnet, 'predict_grid', lambda net, raw, device: grid(raw))
+        monkeypatch.setattr(dbnet, 'predict_grid', lambda net, raw, device: (dbnet_grid or grid)(raw))
+        monkeypatch.setattr(P, 'empty_device_cache', lambda device: None)      # no real GPU in these tests
 
     return use
 
@@ -181,10 +182,13 @@ def test_helper_boxes_are_on_for_every_device_unless_switched_off(networks, devi
     assert P._smoke_gate(config(smoke_helper_boxes='off').validate(), *MEDIA[media]).helper_boxes is False
 
 
-@pytest.mark.parametrize('threshold, expected', [(0.15, False), (0.16, True), (0.35, True), (0.36, False)])
-def test_the_vehicle_threshold_limits_them_as_on_the_dbnet_path(networks, threshold, expected):
+@pytest.mark.parametrize('threshold, expected', [(0.15, False), (0.16, True), (0.35, True), (0.36, True), (0.75, True)])
+def test_a_stricter_vehicle_threshold_keeps_them(networks, threshold, expected):
+    """Unlike on the DB-Net path; a threshold down where they begin leaves none on either."""
     networks()
-    assert P._smoke_gate(config(conf_threshold=threshold).validate(), 'video').helper_boxes is expected
+    cfg = config(conf_threshold=threshold)
+    assert P._smoke_gate(cfg.validate(), 'video').helper_boxes is expected
+    assert P._smoke_gate(cfg.validate(), 'image').helper_boxes is expected
 
 
 def test_the_smoke_unets_stricter_threshold_is_not_used_for_the_map(networks):
@@ -283,6 +287,22 @@ def test_a_photo_on_the_map(photo_networks, monkeypatch, tmp_path):
     assert files(tmp_path / 'out') == written(result)
 
 
+@pytest.mark.parametrize('boxed', [True, False])
+@pytest.mark.parametrize('shape, grid_shape', [((1, 1), (56, 56)), ((2, 3), (37, 56))])
+def test_a_photo_of_a_few_pixels(networks, monkeypatch, tmp_path, shape, grid_shape, boxed):
+    """Whatever the networks make of it."""
+    middle = np.zeros(grid_shape, np.float32)
+    middle[grid_shape[0] // 4, grid_shape[1] // 4 + 1:][:2] = 0.95
+    networks(grid=lambda raw: middle)
+    car = {'vehicle_type': 'car', 'confidence': 0.9, 'bbox': {'x': 0, 'y': 0, 'w': shape[1], 'h': shape[0]}}
+    monkeypatch.setattr(P.VehicleDetector, 'detect_with_helpers', lambda *a: ([car] if boxed else [], []))
+    cv2.imwrite(str(tmp_path / 'photo.png'), np.full((*shape, 3), 90, np.uint8))
+    result = P.analyze_media(tmp_path / 'photo.png', tmp_path / 'out', config())
+    assert result['smoke_detector'] == {'source': 'smoke_map', 'backup': False, 'note': ''}
+    assert smoking(result) == [(0, 'car') if boxed else (None, 'unidentified')]
+    assert files(tmp_path / 'out') == written(result)
+
+
 @pytest.mark.parametrize('blobs, expected', [([], []), ([CAR_SMOKE], [(0, 'car')]), ([TRUCK_SMOKE], [(1, 'vehicle')])],
                          ids=['clean', 'the car', 'the missed truck'])
 def test_a_photos_helper_boxes_show_up_only_with_smoke(photo_networks, tmp_path, blobs, expected):
@@ -302,7 +322,8 @@ def test_a_photo_without_the_map_gets_the_shipped_path(photo_networks, networks,
     before = run_photo(tmp_path, scripted, 'before', smoke_source='cver')
     assert result['smoke_source'] == {**before['smoke_source'], 'reason': (
         f'{P.SMOKE_REASON_STILL}; smoke map not used: {NOT_FOUND}')}
-    for key in set(result) - {'smoke_source', 'elapsed_seconds', 'plate_run'}:
+    assert (before['smoke_detector']['backup'], result['smoke_detector']['backup']) == (False, True)
+    for key in set(result) - {'smoke_source', 'smoke_detector', 'elapsed_seconds', 'plate_run'}:
         assert result[key] == before[key], key
 
 
@@ -320,8 +341,8 @@ def passes(monkeypatch):
     """The frame counts of the passes a run made over its media."""
     seen = []
     original = P._smoke_gate
-    monkeypatch.setattr(P, '_smoke_gate', lambda cfg, kind, planned=None: (
-        seen.append(planned) or original(cfg, kind, planned)))
+    monkeypatch.setattr(P, '_smoke_gate', lambda cfg, kind, planned=None, *failure: (
+        seen.append(planned) or original(cfg, kind, planned, *failure)))
     return seen
 
 
@@ -383,7 +404,7 @@ def test_a_wrong_probe_and_a_shrinking_video_end_after_two_repeats(networks, mon
 
 
 # --------------------------------------------------------------------------- #
-# the map failing in the middle of a run
+# errors
 # --------------------------------------------------------------------------- #
 def broken_from(frame):
     def grid(raw):
@@ -392,28 +413,6 @@ def broken_from(frame):
         return ScriptedNetworks.grid(raw)
 
     return grid
-
-
-@pytest.mark.parametrize('first_bad, rest', [
-    (0, 'it was the first frame, so the whole run used the SmokeUNet exhaust-ROI path'),
-    (1, 'that frame and the rest used the SmokeUNet exhaust-ROI path, the 1 earlier frame the smoke map'),
-    (3, 'that frame and the rest used the SmokeUNet exhaust-ROI path, the 3 earlier frames the smoke map'),
-])
-def test_a_failing_map_hands_over_to_the_shipped_path(networks, monkeypatch, tmp_path, caplog, first_bad, rest):
-    networks(device='mps', grid=broken_from(first_bad))
-    clip = scripted_clip(monkeypatch, tmp_path, [([CAR_ROW], [CAR_SMOKE])] * 6)
-    asked = []
-    monkeypatch.setattr(P.SmokeSegmenter, 'segment_many', lambda self, rois, *, fallback=True: (
-        asked.append(fallback) or [(np.zeros(roi.shape[:2], np.float32), 0.0) for roi in rois]))
-    with caplog.at_level('WARNING', logger='asg.ml'):
-        result = P.analyze_media(clip, tmp_path / 'out', config())
-    assert result['frames_processed'] == 6 == result['total_vehicles']
-    assert result['smoke_source'] == {
-        'status': 'fallback', 'detector': 'smokeunet_exhaust_roi', 'dbnet_stride': None,
-        'reason': f'the smoke map failed during the run (RuntimeError) at frame {first_bad}; {rest}'}
-    assert result['smoke_helper_boxes'] == {'used': first_bad > 0, 'failure': None}
-    assert asked == [True] * (6 - first_bad), 'the shipped path as it always is'
-    assert len([r for r in caplog.records if 'Smoke source (the smoke map) failed' in r.getMessage()]) == 1
 
 
 def fail(*_args, **_kwargs):
@@ -450,8 +449,8 @@ def test_an_error_anywhere_in_the_map_step_never_ends_the_analysis(photo_network
     monkeypatch.setattr(module, name, staticmethod(fail) if name == 'score' else fail)
     result = run_photo(tmp_path, frame) if kind == 'photo' else run_video(monkeypatch, tmp_path, [frame] * 4)
     assert result['frames_processed'] == result['total_vehicles'] == (1 if kind == 'photo' else 4)
-    assert result['smoke_source']['status'] == 'fallback'
-    assert 'the smoke map failed during the run (RuntimeError) at frame 0' in result['smoke_source']['reason']
+    assert result['smoke_source']['status'] != 'smoke_map', 'some of these are steps of DB-Net too: it fails as well'
+    assert 'smoke map not used: it failed during the run (RuntimeError) at frame 0' in result['smoke_source']['reason']
     assert files(tmp_path / 'out') == written(result)
 
 
@@ -485,16 +484,6 @@ def test_when_the_stand_in_fails_too_both_reasons_are_given(networks, monkeypatc
     assert result['smoke_source']['status'] == 'fallback'
     assert reason.startswith('DB-Net failed during the run (RuntimeError) at frame 2; that frame and the rest used')
     assert reason.endswith(f'; smoke map not used: {NOT_FOUND}')
-
-
-def test_a_map_failing_on_a_photo_says_so(photo_networks, networks, monkeypatch, tmp_path):
-    networks(grid=broken_from(0))
-    monkeypatch.setattr(ScriptedSegmenter, 'segment_many', lambda self, rois, *, fallback=True: [
-        (np.zeros(roi.shape[:2], np.float32), 0.0) for roi in rois])
-    result = run_photo(tmp_path, ([CAR_ROW], [CAR_SMOKE]))
-    assert result['total_vehicles'] == 1
-    assert result['smoke_source']['status'] == 'fallback'
-    assert result['smoke_source']['reason'].startswith('the smoke map failed during the run (RuntimeError) at frame 0')
 
 
 @pytest.mark.parametrize('kind, reason', [('video', P.SMOKE_REASON_NO_FRAMES), ('photo', P.SMOKE_REASON_NO_PICTURE)])

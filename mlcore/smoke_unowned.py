@@ -8,9 +8,10 @@ stayed silent however plain it was.
 
 Rule
 ----
-* A sampled frame is *free* when the detector kept no vehicle box on it; helper boxes do not
-  matter.  On a free frame every region of the smoke map that no helper box owns counts, on
-  any other frame none: there it is as a rule the smoke of the vehicle in the picture.
+* A sampled frame is *free* when the detector has no vehicle box on it; helper boxes do not
+  matter, except those a vehicle threshold above the default has made of vehicle boxes.  On a
+  free frame every region of the smoke map that no helper box owns counts, on any other frame
+  none: there it is as a rule the smoke of the vehicle in the picture.
 * Regions are joined into *chains*, frame by frame.  A chain takes a region when its own newest
   one is at most :data:`MAX_GAP` sampled frames without it back, and the two boxes overlap (IoU
   over :data:`MIN_IOU`) or lie close (their centres less than :data:`MAX_DISTANCE` of the

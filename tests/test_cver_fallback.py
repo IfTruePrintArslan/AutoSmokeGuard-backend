@@ -268,7 +268,7 @@ def recorded_gate(monkeypatch, video, fail_from):
         return grids[seq]
 
     gate = P._SmokeGate(P.SMOKE_STATUS_DBNET, '', 1, 'cpu', grid_fn)
-    monkeypatch.setattr(P, '_smoke_gate', lambda _cfg, kind, planned=None: gate)
+    monkeypatch.setattr(P, '_smoke_gate', lambda _cfg, kind, planned=None, failure=None: gate)
 
 
 @pytest.mark.parametrize('fail_from', [0, 10], ids=['every-frame', 'mid-run'])
@@ -354,7 +354,8 @@ def test_a_video_that_turns_out_to_have_one_frame_is_redone_on_the_still_path(mo
     # the probe "cannot tell" how many frames there are, so the run starts on DB-Net
     monkeypatch.setattr(P, '_planned_frames', lambda probe, c: None)
     monkeypatch.setattr(P, '_smoke_gate',
-                        lambda c, kind, planned=None: ready if planned is None else real_gate(c, kind, planned))
+                        lambda c, kind, planned=None, *failure: (
+                            ready if planned is None else real_gate(c, kind, planned, *failure)))
     progress = []
     result = P.analyze_media(clip, tmp_path / 'out', cfg(), progress_cb=lambda p, s: progress.append(p))
 
@@ -405,7 +406,8 @@ def test_a_probe_that_under_reports_the_frames_still_gets_dbnet(monkeypatch, tmp
     real_gate = P._smoke_gate
     monkeypatch.setattr(P, '_planned_frames', lambda probe, c: 1)
     monkeypatch.setattr(P, '_smoke_gate',
-                        lambda c, kind, planned=None: ready if planned is None else real_gate(c, kind, planned))
+                        lambda c, kind, planned=None, *failure: (
+                            ready if planned is None else real_gate(c, kind, planned, *failure)))
     progress = []
     result = P.analyze_media(video, tmp_path / 'out', cfg(), progress_cb=lambda p, s: progress.append(p))
 
@@ -481,9 +483,9 @@ def _record_modes(monkeypatch):
     modes = []
     real = P._analyze_media
 
-    def spy(media_path, output_dir, config, progress_cb, started, gate_mode):
+    def spy(media_path, output_dir, config, progress_cb, started, gate_mode, map_failure):
         modes.append(gate_mode)
-        return real(media_path, output_dir, config, progress_cb, started, gate_mode)
+        return real(media_path, output_dir, config, progress_cb, started, gate_mode, map_failure)
 
     monkeypatch.setattr(P, '_analyze_media', spy)
     return modes
@@ -499,7 +501,8 @@ def test_the_redo_chain_ends_on_the_still_path(monkeypatch, tmp_path):
     real_gate = P._smoke_gate
     monkeypatch.setattr(P, '_planned_frames', lambda probe, c: 1)
     monkeypatch.setattr(P, '_smoke_gate',
-                        lambda c, kind, planned=None: ready if planned is None else real_gate(c, kind, planned))
+                        lambda c, kind, planned=None, *failure: (
+                            ready if planned is None else real_gate(c, kind, planned, *failure)))
     modes = _record_modes(monkeypatch)
     progress = []
     result = P.analyze_media(video, tmp_path / 'out', cfg(), progress_cb=lambda p, s: progress.append(p))

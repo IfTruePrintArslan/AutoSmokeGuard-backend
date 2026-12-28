@@ -366,9 +366,8 @@ def track_is_persistent(
     * **min_strength** -- :func:`mean_strength` of the hits over their
       *strength_frames* strongest frames.  For a source whose hits are regions of
       any strength (the smoke map): it rejects the vehicle with a faint region on
-      many frames.  Not asked at 0, nor of a track without strengths: when a source
-      fails part-way, the hits come from the path that took over.  It is asked of the whole
-      track, whatever *window_rows* is.
+      many frames.  Not asked at 0, nor of a track without strengths: the hits of the
+      other sources have none.  It is asked of the whole track, whatever *window_rows* is.
 
     With *window_rows*, a track of more rows needs the first three on some stretch of that many
     in a row: a vehicle that smokes for ten seconds and is then seen for a minute

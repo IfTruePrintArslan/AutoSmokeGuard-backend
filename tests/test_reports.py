@@ -1679,7 +1679,7 @@ class TestSmokeDetectorInPdf:
             'status': 'dbnet_confirmed', 'detector': 'dbnet+smokeunet', 'reason': '', 'dbnet_stride': 1})
         assert _in_pdf('Smoke detector DB-Net regions confirmed by SmokeUNet', text)
         assert not _in_pdf('exhaust ROI', text)
-        assert _in_pdf('Smoke mask threshold 0.5', text) and not _in_pdf('not used by the smoke map', text)
+        assert _in_pdf('Smoke mask threshold 0.5', text)
         assert _in_pdf('severity score (0-1) is the vehicle detector’s confidence multiplied by', text)
 
     @pytest.mark.parametrize('kind', ['video', 'image'])
@@ -1689,7 +1689,7 @@ class TestSmokeDetectorInPdf:
             'smoke_map_stride': 1})
         assert _in_pdf('Smoke detector Smoke map (DINOv3)', text)
         assert not _in_pdf('exhaust ROI', text) and not _in_pdf('DB-Net', text)
-        assert _in_pdf('Smoke mask threshold 0.5 (not used by the smoke map)', text)
+        assert _in_pdf('Smoke mask threshold 0.5', text)
         assert _in_pdf('severity score (0-1) combines how dense the smoke is with how large it is', text)
         assert not _in_pdf('confidence multiplied by', text)
 
@@ -1711,10 +1711,16 @@ class TestSmokeDetectorInPdf:
         assert _in_pdf(f'Smoke detector SmokeUNet exhaust ROI ({note})', text)
         assert not _in_pdf('DB-Net', text)
 
-    @pytest.mark.parametrize('source', ['the smoke map', 'DB-Net'])
-    def test_fallback_names_the_detector_and_the_whole_reason(self, auth_client, source):
-        reason = (f'{source} failed during the run (RuntimeError) at frame 40; that frame and the rest used the '
-                  f'SmokeUNet exhaust-ROI path, the 8 earlier frames {source}')
+    def test_a_map_that_failed_on_the_way_is_named_too(self, auth_client):
+        why = ('smoke map not used: it failed during the run (RuntimeError) at frame 40, twice; the whole file was '
+               'analysed again')
+        text = _smoke_source_text(auth_client.user, 'video', {
+            'status': 'dbnet_confirmed', 'detector': 'dbnet+smokeunet', 'reason': why, 'dbnet_stride': 1})
+        assert _in_pdf(f'Smoke detector DB-Net regions confirmed by SmokeUNet ({why})', text)
+
+    def test_fallback_names_the_detector_and_the_whole_reason(self, auth_client):
+        reason = ('DB-Net failed during the run (RuntimeError) at frame 40; that frame and the rest used the '
+                  'SmokeUNet exhaust-ROI path, the 8 earlier frames DB-Net')
         text = _smoke_source_text(auth_client.user, 'video', {
             'status': 'fallback', 'detector': EXHAUST_ROI, 'reason': reason, 'dbnet_stride': None})
         assert _in_pdf(f'Smoke detector SmokeUNet exhaust ROI (fallback: {reason})', text)

@@ -31,7 +31,7 @@ CONTRACT_KEYS = {
 }
 RUNTIME_KEYS = {
     'device', 'detector_model', 'segmenter_mode', 'yolo_weights_present',
-    'segmenter_weights_present', 'worker_threads', 'model_metrics',
+    'segmenter_weights_present', 'smoke_map', 'worker_threads', 'model_metrics',
 }
 
 
@@ -333,6 +333,7 @@ class TestRuntimeBlock:
     def test_runtime_survives_a_missing_mlcore(
             self, auth_client, settings_row, monkeypatch):
         monkeypatch.setitem(sys.modules, 'mlcore', None)
+        monkeypatch.setitem(sys.modules, 'mlcore.smoke_map', None)
 
         response = auth_client.get(SETTINGS_URL)
 
@@ -340,6 +341,7 @@ class TestRuntimeBlock:
         runtime = response.data['runtime']
         assert runtime['device'] == 'unknown'
         assert runtime['segmenter_mode'] == 'unknown'
+        assert runtime['smoke_map'] is False
 
 
 # ---------------------------------------------------------------------------

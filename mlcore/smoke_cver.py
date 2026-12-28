@@ -206,6 +206,9 @@ class RegionSource:
 
     #: What messages call the source.
     label = ""
+    #: What happens when it fails on a frame: the file is done again without it (``True``), or the
+    #: shipped path takes over from that frame on.
+    ends_the_pass = False
 
     @staticmethod
     def score(features: Mapping[str, float], detection: Mapping[str, Any], frame_shape) -> float:
@@ -310,8 +313,7 @@ class RegionSource:
         """Smoke of the frame in hand that belongs to no box, as one vehicle record; ``None``: not reported."""
         return None
 
-    def free_regions(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
-                     index: int) -> Any:
+    def free_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> Any:
         """Regions of a video frame without a vehicle (:mod:`mlcore.smoke_unowned`); ``None``: not collected."""
         return None
 

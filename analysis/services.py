@@ -318,25 +318,33 @@ SELECTABLE_DETECTOR_MODELS = frozenset({'yolo11n', 'yolo11s', 'yolov8n'})
 SMOKE_MAP_DETECTOR_MODEL = 'yolo11s'
 
 
+def smoke_map_runs():
+    """
+    Whether a new analysis is going to use the smoke map, by the setting and
+    the files.
+
+    ``mlcore`` is imported lazily and may be missing or broken; that must not
+    take the settings page down, so any error means no.
+    """
+    try:
+        from mlcore.smoke_map import smoke_map_in_use
+
+        return smoke_map_in_use()
+    except Exception:  # noqa: BLE001 - see above
+        logger.debug('Could not ask mlcore for the smoke map.', exc_info=True)
+        return False
+
+
 def default_model_name():
     """
     Model id (file stem, never a path) of the detector a run uses when the
     client names none: :data:`SMOKE_MAP_DETECTOR_MODEL` if the smoke map is
     going to run and that file is there, else the configured default.
-
-    ``mlcore`` is imported lazily and may be missing or broken; that must not
-    take the settings page down, so any error means the configured default.
     """
     from pathlib import Path
 
-    if _resolve_model_weights(SMOKE_MAP_DETECTOR_MODEL):
-        try:
-            from mlcore.smoke_map import smoke_map_in_use
-
-            if smoke_map_in_use():
-                return SMOKE_MAP_DETECTOR_MODEL
-        except Exception:  # noqa: BLE001 - see above
-            logger.debug('Could not ask mlcore for the smoke map.', exc_info=True)
+    if _resolve_model_weights(SMOKE_MAP_DETECTOR_MODEL) and smoke_map_runs():
+        return SMOKE_MAP_DETECTOR_MODEL
     return Path(str(settings.ASG['YOLO_WEIGHTS'])).stem
 
 
@@ -391,11 +399,14 @@ def build_settings_snapshot(setting=None, overrides=None):
     apart again.
 
     The two ascend **together**: a higher ``sensitivity`` means a *stricter*
-    run.  ``smoke_mask_threshold`` binarises the segmenter's probability
-    map, so raising it keeps only the pixels the model is most confident
-    about — the same direction as the ``confidence_threshold`` the client
-    sends alongside it.  The slider's right-hand "Strict" end is therefore
-    the strictest configuration the API allows.
+    run.  With the smoke map ``smoke_mask_threshold`` moves the strength smoke
+    must have (``MLConfig.moved_by_sensitivity``); with the older smoke
+    detectors it binarises the segmenter's probability map, so raising it keeps
+    only the pixels the model is most confident about.
+
+    ``confidence_threshold``, the detector's threshold for a *vehicle*, is
+    another matter: it stays the administrator's unless a client sends one of
+    its own next to the slider, which the API allows.
 
     This was inverted until review finding F21: the mapping was
     ``smoke_mask_threshold = 1 - s/100`` and this docstring asserted the two
@@ -403,9 +414,7 @@ def build_settings_snapshot(setting=None, overrides=None):
     ``Strict`` the loosest, highest-false-positive setting on offer — on a
     run whose PDF is explicitly framed as enforcement evidence.  An
     inspector dragging toward "Strict" was getting the noisiest possible
-    analysis.  The client half (ascending ``confidence_threshold``
-    0.15 -> 0.75, raw un-inverted ``sensitivity``) has already landed; this
-    is the server half.
+    analysis.
 
     The mapping is now ``0.25 + (s/100) * 0.50`` — 0.25 at Low, 0.50 at
     Balanced, 0.75 at Strict — which sits wholly inside
@@ -495,6 +504,8 @@ def build_ml_config(snapshot):
     overlap; ``from_dict`` ignores unknown keys, so the shorthand would throw
     away the confidence and mask thresholds without a word.
     """
+    from pathlib import Path
+
     from mlcore import MLConfig
 
     snapshot = snapshot or {}
@@ -502,10 +513,15 @@ def build_ml_config(snapshot):
     model = snapshot.get('model') or default_model_name()
     weights = _resolve_model_weights(model) or default_weights
     with_smoke_map = model == SMOKE_MAP_DETECTOR_MODEL and weights != default_weights
+    # '': the detector above, also when the smoke map runs.
+    for_smoke_map = weights if with_smoke_map else ''
+    if weights == default_weights and not _resolve_model_weights(SMOKE_MAP_DETECTOR_MODEL):
+        # Not installed, so the default was all there was to choose.  The pipeline
+        # is given the missing file: it falls back the same way, and says so.
+        for_smoke_map = str(Path(settings.ASG['ML_ASSETS_DIR']) / f'{SMOKE_MAP_DETECTOR_MODEL}.pt')
     kwargs = {
         'yolo_weights': default_weights if with_smoke_map else weights,
-        # '': the detector above, also when the smoke map runs.
-        'smoke_map_yolo_weights': weights if with_smoke_map else '',
+        'smoke_map_yolo_weights': for_smoke_map,
         'segmenter_weights': str(settings.ASG['SEGMENTER_WEIGHTS']),
         'dbnet_weights': (str(settings.ASG['DBNET_WEIGHTS'])
                           if settings.ASG.get('DBNET_WEIGHTS') else None),

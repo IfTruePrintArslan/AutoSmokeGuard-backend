@@ -16,9 +16,10 @@ Where
   confirms every region, a normal vehicle's too, at
   ``smoke_helper_confirm_min_prob`` instead of ``cver_confirm_min_prob``.
 
-``MLConfig.smoke_helper_boxes`` can say otherwise, and above a vehicle threshold of
-:data:`MAX_VEHICLE_THRESHOLD` they are off.  Test numbers: backend README, "Helper
-boxes".
+``MLConfig.smoke_helper_boxes`` can say otherwise.  Above a vehicle threshold of
+:data:`MAX_VEHICLE_THRESHOLD` the DB-Net path has none; the smoke map keeps them, so a
+stricter threshold leaves clean vehicles out of the list but none that smokes.  Test
+numbers: backend README, "Helper boxes".
 
 Rule
 ----
@@ -45,10 +46,13 @@ Rule
   boxes.
 * A confirmed vehicle is reported in one of two ways:
 
-  - it has normal boxes: all its rows get the id of its first normal track, and the
-    helper rows its type if normal boxes make up half of the rows;
-  - otherwise it is a new vehicle: an id after the last normal one, type
-    :data:`HELPER_VEHICLE_TYPE`, because the detector's label is a guess there.
+  - it has normal boxes: all its rows get the id of its first normal track;
+  - otherwise it is a new vehicle: an id after the last normal one.
+
+  The helper rows get the type the detector gave most often where it was sure, if that is
+  half of the rows; else :data:`HELPER_VEHICLE_TYPE`, because its label is a guess there.
+  It is sure of a normal box, and of a helper box from ``sure_conf`` on: at a stricter
+  vehicle threshold those the default would have kept.
 
   Helper boxes linked to a normal vehicle that is reported without them add nothing.
 * Every other helper box is dropped, with its files.  What is left is the result of
@@ -80,9 +84,10 @@ MIN_SHARED_ROWS = 2
 #: the verdict, a joint track with that many is as good a candidate as one with more.
 LIKELY_HITS = 4
 
-#: Helper boxes are off above this vehicle threshold, the app's default and the one the
-#: final test used.  A stricter one would turn the boxes it leaves out into helper boxes
-#: and bring their alarms back.
+#: The app's default vehicle threshold, and the one of the final test of the DB-Net path.  That
+#: path has no helper boxes above it: a stricter one would turn the boxes it leaves out into helper
+#: boxes and bring their alarms back.  With the smoke map it raises none (backend README), and boxes
+#: from here on say that a vehicle is in view, and what kind, also when they are not listed.
 MAX_VEHICLE_THRESHOLD = 0.35
 
 #: ``vehicle_type`` of a vehicle known only from helper boxes.
@@ -150,10 +155,12 @@ class _Vehicle:
 class HelperVehicles:
     """Collects one run's helper boxes and decides, after the scan, which are reported."""
 
-    def __init__(self, budget: Any, plate_crops: int = 0) -> None:
+    def __init__(self, budget: Any, plate_crops: int = 0, sure_conf: float | None = None) -> None:
         #: The pipeline's artifact counters, a copy of *budget* for every joint track: the many
         #: stray boxes cannot use up the files of a vehicle that is reported in the end.
         self.budgets: defaultdict[int, Any] = defaultdict(lambda: copy(budget))
+        #: Confidence from which on a helper box's type is no guess; ``None``: it always is.
+        self.sure_conf = sure_conf
         self.row_count = 0
         self._tracker = VehicleTracker()
         self._step = -1
@@ -236,15 +243,18 @@ class HelperVehicles:
             track = vehicle.evidence()
             if not track_is_persistent(track, *rule):
                 continue
+            # The detector's type counts when it was sure of it on half of the rows.
+            sure = [r["vehicle_type"] for r in records
+                    if self.sure_conf is not None and r["confidence"] >= self.sure_conf]
+            types = sum((self._vehicle_types[own] for own in sorted(vehicle.normal)), Counter())
+            types.update(sure)
+            kind = (types.most_common(1)[0][0] if types and 2 * (len(records) - len(sure)) <= track.observations
+                    else HELPER_VEHICLE_TYPE)
             if vehicle.normal:
                 index = min(vehicle.normal)
-                # The detector's type counts when it was sure of it on half of the rows.
-                sure = 2 * len(records) <= track.observations
-                types = sum((self._vehicle_types[own] for own in sorted(vehicle.normal)), Counter())
-                kind = types.most_common(1)[0][0] if sure else HELPER_VEHICLE_TYPE
                 reported |= vehicle.normal
             else:
-                index, kind = new_index, HELPER_VEHICLE_TYPE
+                index = new_index
                 new_index += 1
             for record in records:
                 record["track_index"], record["vehicle_type"] = index, kind

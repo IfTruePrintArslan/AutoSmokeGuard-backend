@@ -92,6 +92,8 @@ SMOKE_MAP_BACKBONE: Path = SMOKE_MAP_DIR / "dinov3_vits16.safetensors"
 SMOKE_MAP_BACKBONE_SHA256: str = "2a1ec16ae28ffa07bc0ead0241ee7df9fc26451fe6f9f839b7b3afa0a906b040"
 SMOKE_MAP_BACKBONE_SIZE_BYTES: int = 86_362_376
 SMOKE_MAP_HEAD: Path = SMOKE_MAP_DIR / "smoke_map_head.pt"
+if not SMOKE_MAP_HEAD.is_file():    # ASG_ML_ASSETS points elsewhere: nothing downloads the head into that folder
+    SMOKE_MAP_HEAD = BACKEND_ROOT / "ml_assets" / "smoke_map" / SMOKE_MAP_HEAD.name
 SMOKE_MAP_HEAD_SHA256: str = "52ee6409e45949cbe7c85e40a3acbef15547740a092be91973c4794f9e11523f"
 
 #: Smoke sources (``MLConfig.smoke_source``), best first.  A source whose weights are
@@ -174,6 +176,17 @@ def device_string(device: torch.device | str) -> str:
     return dev.type
 
 
+def empty_device_cache(device: torch.device) -> None:
+    """Give the memory back that the allocator of a GPU keeps for later use; never raises."""
+    try:
+        if device.type == "mps":
+            torch.mps.empty_cache()
+        elif device.type == "cuda":
+            torch.cuda.empty_cache()
+    except Exception as exc:  # noqa: BLE001 - only an attempt to make room
+        logger.debug("Could not empty the cache of %s: %s", device, exc)
+
+
 # --------------------------------------------------------------------------- #
 # MLConfig
 # --------------------------------------------------------------------------- #
@@ -208,7 +221,8 @@ class MLConfig:
     device: str | None = None
     #: Minimum YOLO confidence for a vehicle detection to be kept.
     conf_threshold: float = 0.35
-    #: Probability threshold applied to the segmenter's sigmoid output.
+    #: Probability threshold applied to the segmenter's sigmoid output.  With the smoke map
+    #: the sensitivity: it moves the map's own thresholds (:meth:`moved_by_sensitivity`).
     mask_threshold: float = 0.5
     #: Process every Nth video frame.
     frame_sample_rate: int = 5
@@ -263,6 +277,11 @@ class MLConfig:
     #: missing or does not load.  ``None``: ``yolo11s.pt`` in place of the default
     #: ``yolo11n.pt``, any other ``yolo_weights`` stays.  ``""``: ``yolo_weights`` stays.
     smoke_map_yolo_weights: str | None = None
+    # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
+    # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``
+    # and the two for photos, ``..._photo_confirm_threshold`` and ``..._photo_unowned_threshold``),
+    # not the region thresholds or the counts of frames.
+    #
     # Videos.  Which regions there are, and what a vehicle needs over the frames to count
     # as smoking.
     #: P(smoke) at or above which a patch belongs to a region, and the smallest region
@@ -352,9 +371,9 @@ class MLConfig:
     #: ``"auto"``: with the smoke map on every device; on the DB-Net path on an Apple GPU
     #: (mps) only, not on cuda and CPU, which its final test did not cover.  ``"on"`` /
     #: ``"off"`` (or true / false) replaces that rule.
-    #: ``ASG_SMOKE_HELPER_BOXES`` overrides.  Off above a ``conf_threshold`` of 0.35
-    #: (``smoke_helpers.MAX_VEHICLE_THRESHOLD``): a stricter one would turn the boxes it
-    #: leaves out into helper boxes and bring their alarms back.
+    #: ``ASG_SMOKE_HELPER_BOXES`` overrides.  The DB-Net path has none above a
+    #: ``conf_threshold`` of 0.35 (``smoke_helpers.MAX_VEHICLE_THRESHOLD``): a stricter one
+    #: would turn the boxes it leaves out into helper boxes and bring their alarms back.
     #: The final test of the DB-Net path, scored once, on mps, with the threshold below:
     #: 113 of 145 smoky clips caught, 105 without helper boxes; a false alarm on 30 of 141
     #: clean clips both ways.  Backend README, "Helper boxes".
@@ -396,12 +415,25 @@ class MLConfig:
 
     # -- derived ----------------------------------------------------------- #
 
+    def moved_by_sensitivity(self, strength: float) -> float:
+        """*strength*, a threshold of the smoke map, moved by ``mask_threshold``: higher is stricter.
+
+        Their logits are added.  So 0.5 changes nothing, and 0.25 and 0.75 make 0.65 and 0.94 of
+        0.85: the same step for every threshold, in the unit the map is trained in.  0 means "not
+        asked" and stays 0.
+        """
+        if strength <= 0 or self.mask_threshold == 0.5:
+            return strength
+        odds = strength / (1 - strength) * self.mask_threshold / (1 - self.mask_threshold)
+        return odds / (1 + odds)
+
     def smoke_map_regions(self, one_frame: bool) -> SmokeMapRegions:
         """What makes a region of the smoke map in a photo (*one_frame*) or a video."""
         if one_frame:
             return SmokeMapRegions(self.smoke_map_photo_region_threshold, self.smoke_map_photo_min_blocks,
-                                   self.smoke_map_photo_score, self.smoke_map_photo_confirm_threshold,
-                                   self.smoke_map_photo_unowned_threshold)
+                                   self.smoke_map_photo_score,
+                                   self.moved_by_sensitivity(self.smoke_map_photo_confirm_threshold),
+                                   self.moved_by_sensitivity(self.smoke_map_photo_unowned_threshold))
         return SmokeMapRegions(self.smoke_map_region_threshold, self.smoke_map_min_blocks,
                                self.smoke_map_score, self.smoke_map_confirm_threshold)
 

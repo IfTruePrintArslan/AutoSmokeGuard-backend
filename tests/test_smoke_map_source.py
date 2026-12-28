@@ -261,6 +261,20 @@ def test_smoke_at_the_edge_of_the_picture_is_drawn_up_to_the_edge(row, column, e
     assert (whole(record)[edge] >= 0.3).all()
 
 
+@pytest.mark.parametrize('shape, grid_shape', [((1, 1), (56, 56)), ((2, 3), (37, 56)), ((3, 2), (56, 37)),
+                                               ((1, 40), (1, 56))])
+def test_in_a_picture_of_a_few_pixels_smoke_can_lie_between_their_centres(shape, grid_shape):
+    frame = np.full((*shape, 3), 90, np.uint8)
+    whole_picture = det(0, 0, shape[1], shape[0])
+    for row, column in np.ndindex(grid_shape[0], grid_shape[1] - 1):
+        grid = np.zeros(grid_shape, np.float32)
+        grid[row, column:column + 2] = 0.9
+        src, _calls = source(grid, one_frame=True)
+        smoke = analyze(src, [whole_picture], frame)[0]
+        assert 0 < smoke['mask'].size == smoke['roi']['w'] * smoke['roi']['h']
+        assert whole(smoke, shape).shape == shape and smoke['strength'] == pytest.approx(0.9)
+
+
 def test_a_region_beside_another_vehicles_is_not_drawn_with_it():
     """The mask may reach half a patch further than the region, but not onto the patches of the next one."""
     grid = np.zeros(GRID_SHAPE, np.float32)
@@ -403,9 +417,9 @@ def test_free_regions_are_measured_after_the_scan_like_those_of_a_vehicle():
     corner, far = plume(0.6, 0.5, row=0, column=6), plume(0.8, 0.9, row=8, column=1)
     src, _ = source(np.maximum(PLUME, np.maximum(corner, far)), np.zeros(GRID_SHAPE, np.float32))
     analyze(src, [], index=0)
-    free = src.free_regions(FRAME_IMG, FRAME_IMG, [], 0)
+    free = src.free_regions(FRAME_IMG, FRAME_IMG, 0)
     analyze(src, [], index=1)
-    assert src.free_regions(FRAME_IMG, FRAME_IMG, [], 1) is None, 'nothing on the next one'
+    assert src.free_regions(FRAME_IMG, FRAME_IMG, 1) is None, 'nothing on the next one'
     assert free.shape == FRAME_IMG.shape[:2] and len(free.regions) == 3
     place, = (n for n, region in enumerate(free.regions) if region.box[1] == 128)
 

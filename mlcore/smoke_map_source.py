@@ -49,6 +49,7 @@ import numpy as np
 from .config import UNIDENTIFIED_VEHICLE_TYPE
 from .intensity import cut_score, map_severity_score
 from .smoke_cver import Box, GridFn, RegionSource, _region_crop
+from .smoke_helpers import MAX_VEHICLE_THRESHOLD
 from .smoke_unowned import FreeFrame, FreeRegion, box_around
 
 
@@ -81,6 +82,8 @@ def _drawn_mask(region: Mapping[str, np.ndarray], pixels: np.ndarray,
     y = np.floor((np.arange(h) + 0.5) * rows / h + 0.5).astype(int)
     x = np.floor((np.arange(w) + 0.5) * cols / w + 0.5).astype(int)
     down, across = np.flatnonzero(squares.any(axis=1)[y]), np.flatnonzero(squares.any(axis=0)[x])
+    if not down.size or not across.size:    # a picture of a few pixels: none of them has its centre there
+        return _region_mask(region, pixels)
     box = (int(across[0]), int(down[0]), int(across[-1]) + 1, int(down[-1]) + 1)
     inside = squares[np.ix_(y[box[1]:box[3]], x[box[0]:box[2]])]
     return box, np.where(inside, pixels[box[1]:box[3], box[0]:box[2]], 0.0).astype(np.float32)
@@ -106,6 +109,7 @@ class MapSource(RegionSource):
     """Per-media smoke analyser on the smoke map."""
 
     label = "the smoke map"
+    ends_the_pass = True
     score = staticmethod(map_severity_score)
 
     def __init__(self, config: Any, grid_fn: GridFn, stride: int, one_frame: bool = False) -> None:
@@ -115,6 +119,10 @@ class MapSource(RegionSource):
         #: (index of the frame, its regions).
         self._collects_free = not one_frame and config.smoke_map_unowned_min_strength > 0
         self._free: tuple[int, FreeFrame | None] = (-1, None)
+        #: Set when the vehicle threshold is above the default: a box from this confidence on is not listed
+        #: then, but there is a vehicle in the picture all the same, and loose smoke is as a rule that vehicle's.
+        self.in_view_conf = (MAX_VEHICLE_THRESHOLD
+                             if self._collects_free and config.conf_threshold > MAX_VEHICLE_THRESHOLD else None)
 
     def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
         owned: dict[int, list[Mapping[str, np.ndarray]]] = {}
@@ -157,15 +165,14 @@ class MapSource(RegionSource):
                                       self._grid.shape, None, working),
         }
 
-    def free_regions(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
-                     index: int) -> FreeFrame | None:
-        """The regions no helper box owns on a video frame without a vehicle; ``None``: none, or another frame.
+    def free_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> FreeFrame | None:
+        """The regions no helper box owns on a video frame without a vehicle in view; ``None``: there are none.
 
-        Call it after :meth:`analyze` and :meth:`analyze_helpers`.  They have no use for the map
-        on a frame without any box, so there it runs here.  A skipped frame (stride 2) takes over
-        the regions of the frame before, unchanged, if that had no vehicle either.
+        For such a frame only, after :meth:`analyze` and :meth:`analyze_helpers`.  They have no use
+        for the map on a frame without any box, so there it runs here.  A skipped frame (stride 2)
+        takes over the regions of the frame before, unchanged, if that had no vehicle either.
         """
-        if detections or not self._collects_free:
+        if not self._collects_free:
             return None
         if self.stride > 1 and index % self.stride:
             at, free = self._free

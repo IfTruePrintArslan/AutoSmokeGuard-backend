@@ -9,6 +9,7 @@ for each frame; how it is found there is in ``test_smoke_unowned.py``, what beco
 Networks are scripted; no model runs here.
 """
 import json
+import re
 
 import cv2
 import numpy as np
@@ -229,8 +230,8 @@ def test_an_error_never_ends_the_analysis_and_is_named(photo_networks, networks,
         (np.zeros(roi.shape[:2], np.float32), 0.0) for roi in rois])
     result = run_photo(tmp_path, (boxes, [FAR_SMOKE]))
     assert result['total_vehicles'] == len(result['vehicles']) == len(boxes) and result['total_smoke'] == 0
-    assert result['smoke_source']['status'] == 'fallback'
-    assert result['smoke_source']['reason'].startswith('the smoke map failed during the run (RuntimeError) at frame 0')
+    assert result['smoke_source']['status'] == 'still_image'
+    assert 'smoke map not used: it failed during the run (RuntimeError) at frame 0' in result['smoke_source']['reason']
 
 
 # --------------------------------------------------------------------------- #
@@ -317,6 +318,16 @@ def test_the_api_names_it_and_claims_no_vehicle(auth_client, analysis):
         assert (row['vehicle_type'], row['vehicle_type_label']) == ('unidentified', 'Vehicle not identified')
         assert row['confidence'] is row['crop_path'] is row['identified_vehicle_id'] is None
         assert row['smoke']['severity'] == 'high' and row['bounding_box'] and row['smoke']['mask_path']
+
+
+@pytest.mark.django_db
+def test_the_admin_site_shows_no_confidence(client, user_factory, analysis):
+    analysis.vehicles.create(vehicle_type='car', confidence=0.87, bounding_box={'x': 1, 'y': 2, 'w': 3, 'h': 4})
+    client.force_login(user_factory(is_staff=True, is_superuser=True))
+    for page in ('detectedvehicle/', f'analysisresult/{analysis.pk}/change/'):
+        html = client.get(f'/admin/analysis/{page}').content.decode()
+        shown = re.findall(r'<td class="field-detector_confidence">(?:\s*<p>)?([^<]*)<', html)
+        assert sorted(shown) == ['-'] * len(frames_of(analysis)) + ['0.87'], page
 
 
 @pytest.mark.django_db

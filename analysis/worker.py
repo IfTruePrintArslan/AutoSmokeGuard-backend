@@ -1167,6 +1167,7 @@ def _persist(analysis, result, output_dir):
     vehicle_detector = result.get('vehicle_detector')
     if not isinstance(vehicle_detector, dict):
         vehicle_detector = {}
+    smoke_detector = result.get('smoke_detector')
 
     annotated_frames = [
         rebase(frame) for frame in (result.get('annotated_frames') or [])
@@ -1179,6 +1180,8 @@ def _persist(analysis, result, output_dir):
         # confirmed for videos and the shipped exhaust-ROI path otherwise.
         'smoke_source': (result.get('smoke_source')
                          if isinstance(result.get('smoke_source'), dict) else {}),
+        # The same in plain words, for the API (mlcore.run_notes).
+        'smoke_detector': smoke_detector if isinstance(smoke_detector, dict) else None,
         # Which vehicle detector ran, and why not the one that goes with the smoke map.
         'vehicle_detector': vehicle_detector,
         # Whether low-confidence helper boxes took part (mlcore.smoke_helpers).

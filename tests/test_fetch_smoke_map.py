@@ -181,6 +181,21 @@ def test_every_component_honours_asg_ml_assets(tmp_path):
     assert done.stdout.split() == [str(tmp_path / 'assets' / 'smoke_map' / 'dinov3_vits16.safetensors')] * 4
 
 
+@pytest.mark.parametrize('has_one', [False, True])
+def test_an_assets_folder_without_a_head_gets_the_committed_one(tmp_path, has_one):
+    """The download only brings the backbone, so a folder outside the repository has no head at first."""
+    head = tmp_path / 'smoke_map' / 'smoke_map_head.pt'
+    if has_one:
+        head.parent.mkdir()
+        head.write_bytes(b'x')
+    probe = "from mlcore.config import MLConfig, SMOKE_MAP_HEAD\nprint(SMOKE_MAP_HEAD)\nprint(MLConfig().smoke_map_head)"
+    env = {**os.environ, 'ASG_ML_ASSETS': str(tmp_path), 'PYTHONPATH': str(BACKEND)}
+    done = subprocess.run([sys.executable, '-c', probe], cwd=BACKEND, env=env, capture_output=True, text=True,
+                          timeout=300)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == [str(head if has_one else BACKEND / 'ml_assets' / 'smoke_map' / head.name)] * 2
+
+
 @pytest.mark.skipif(shutil.which('git') is None or not (BACKEND / '.git').exists(), reason='not a git checkout')
 @pytest.mark.parametrize('name, ignored', [
     ('dinov3_vits16.safetensors', True), ('dinov3_vits16.safetensors.k3x_9ab2.part', True),

@@ -1496,9 +1496,7 @@ def _methodology_section(analysis):
     rows = [['Setting', 'Value']]
     for key, label in labelled:
         if key in snapshot:
-            # The smoke map has thresholds of its own (mlcore.config.MLConfig).
-            unused = key == 'smoke_mask_threshold' and smoke_detector == _SMOKE_MAP_NAME
-            rows.append([label, _esc(snapshot[key]) + (' (not used by the smoke map)' if unused else '')])
+            rows.append([label, _esc(snapshot[key])])
     # Paragraphs, because a reason can need more than one line.
     rows.append(['Vehicle detector', Paragraph(_esc(_vehicle_detector_name(analysis)), styles['cell_left'])])
     rows.append(['Smoke detector', Paragraph(_esc(smoke_detector), styles['cell_left'])])

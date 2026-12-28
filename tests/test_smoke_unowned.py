@@ -497,7 +497,8 @@ def test_files_and_pictures_are_limited(run, monkeypatch, tmp_path):  # noqa: F8
 # --------------------------------------------------------------------------- #
 # when something goes wrong
 # --------------------------------------------------------------------------- #
-def test_nothing_is_reported_once_the_map_has_failed(run, monkeypatch, tmp_path):  # noqa: F811
+def test_a_map_that_fails_leaves_nothing_of_it(run, monkeypatch, tmp_path):  # noqa: F811
+    """The file is analysed again with DB-Net, which has no such finding."""
     def broken(raw):
         if ScriptedNetworks.index(raw) >= 5:
             raise RuntimeError('MPS backend out of memory')
@@ -506,8 +507,8 @@ def test_nothing_is_reported_once_the_map_has_failed(run, monkeypatch, tmp_path)
     monkeypatch.setattr(ScriptedSegmenter, 'segment_many', lambda self, rois, *, fallback=True: [])
     added, add = [], UnownedSmoke.add
     monkeypatch.setattr(UnownedSmoke, 'add', lambda self, step, *rest: added.append(step) or add(self, step, *rest))
-    result = run([*PASSING, EMPTY, EMPTY], grid=broken)
-    assert result['smoke_source']['status'] == 'fallback' and result['frames_processed'] == 7
+    result = run([*PASSING, EMPTY, EMPTY], grid=broken, dbnet_grid=lambda raw: np.zeros((15, 20), np.float32))
+    assert result['smoke_source']['status'] == 'dbnet_confirmed' and result['frames_processed'] == 7
     assert result['vehicles'] == [] and result['total_smoke'] == 0
     assert files(tmp_path / 'out') == written(result)
     assert added == [0, 1, 2, 3, 4], 'and the regions of the last good frame are not taken for those of the others'

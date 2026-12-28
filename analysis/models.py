@@ -343,6 +343,7 @@ class AnalysisResult(models.Model):
     #     _runtime = {
     #         'segmenter_mode':   'unet' | 'classical',
     #         'device':           'cpu' | 'mps' | 'cuda',
+    #         'smoke_detector':   {'source', 'backup', 'note'} | None,
     #         'annotated_frames': [<MEDIA_ROOT-relative path>, ...],
     #         'elapsed_seconds':  float | None,
     #         'mean_intensity':   float | None,
@@ -532,6 +533,8 @@ class DetectedVehicle(models.Model):
         verbose_name_plural = 'detected vehicles'
 
     def __str__(self):
+        if self.vehicle_type == VEHICLE_UNIDENTIFIED:       # the detector has no confidence in what it did not find
+            return self.vehicle_type
         return f'{self.vehicle_type} @ {self.confidence:.2f}'
 
     @property

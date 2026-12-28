@@ -17,7 +17,6 @@ from mlcore import pipeline as P
 from mlcore.config import MLConfig
 from mlcore.tracking import PersistenceRule, Track, VehicleTracker, mean_strength, track_is_persistent
 
-from .test_cver_rules import ScriptedSegmenter
 from .test_plate_pipeline import plates  # noqa: F401  (fixture: scripted plate reader)
 from .test_smoke_before_helper_boxes import BUS, CAR, TRUCK, ScriptedNetworks, scripted_clip
 from .test_smoke_map_gate import CAR_ROW, CAR_SMOKE, config, files, networks, smoking, written  # noqa: F401
@@ -50,8 +49,8 @@ def map_of(raw):
 @pytest.fixture
 def run(networks, monkeypatch, tmp_path):  # noqa: F811
     """Analyse a clip of scripted frames; with ``device='cpu'`` every other frame has a map."""
-    def analyse(frames, name='out', device='mps', grid=map_of, **settings):
-        networks(device=device, grid=grid)
+    def analyse(frames, name='out', device='mps', grid=map_of, dbnet_grid=None, **settings):
+        networks(device=device, grid=grid, dbnet_grid=dbnet_grid)
         clip = scripted_clip(monkeypatch, tmp_path, frames)
         return P.analyze_media(clip, tmp_path / name, config(**{**RULE, **settings}))
 
@@ -270,7 +269,7 @@ def test_an_error_while_looking_for_second_boxes_does_not_end_the_analysis(run, 
 
 
 # --------------------------------------------------------------------------- #
-# helper boxes, and the path that takes over
+# helper boxes
 # --------------------------------------------------------------------------- #
 def flickering(sure, unsure):
     """The car's box is above the vehicle threshold on even frames only; its smoke has these two strengths."""
@@ -294,19 +293,3 @@ def test_a_vehicle_known_only_from_helper_boxes_needs_the_strength_too(run, stre
     result = run([([(*CAR_ROW[:4], 0.2, CAR)], [(*CAR_SMOKE, strength)])] * 8)
     assert smoking(result) == ([(0, 'vehicle')] * 8 if alarm else [])
 
-
-@pytest.mark.parametrize('strength, alarm', [(0.9, True), (0.5, False)])
-@pytest.mark.parametrize('first_bad', [0, 2])
-def test_the_hits_of_the_path_that_takes_over_have_no_strength(run, monkeypatch, first_bad, strength, alarm):
-    """The map fails: a vehicle without a hit from it is judged by the other conditions, one with
-    hits from it by their strength as well."""
-    def broken(raw):
-        if ScriptedNetworks.index(raw) >= first_bad:
-            raise RuntimeError('MPS backend out of memory')
-        return map_of(raw)
-
-    monkeypatch.setattr(ScriptedSegmenter, 'segment_many', lambda self, rois, *, fallback=True: [
-        (np.full(roi.shape[:2], 0.9, np.float32), 0.9) for roi in rois])     # smoke under every vehicle
-    result = run(car_smoke(*[strength] * 8), grid=broken)
-    assert result['smoke_source']['status'] == 'fallback'
-    assert (result['total_smoke'] == 8) is (alarm or first_bad == 0)

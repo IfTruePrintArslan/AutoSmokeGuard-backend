@@ -527,7 +527,8 @@ as well. It is then **one finding of the type `unidentified`, "Vehicle not ident
   on frames in a row, and a strength of at least 0.90 over its strongest ones is smoke
   (`smoke_map_unowned_min_strength`, 0 switches it off): more than a vehicle needs, because
   no vehicle supports it. Frames with a vehicle box are left out, because there loose
-  smoke is nearly always that vehicle's.
+  smoke is nearly always that vehicle's. A box from 0.35 on counts for that also when a
+  stricter vehicle threshold keeps it out of the list.
 
 The finding is a row in `vehicles` with the box around the smoke, without a detector
 confidence, a crop or a plate reading; in a video it is one such row for every sampled
@@ -535,7 +536,7 @@ frame with a region of it. All its regions on a frame are drawn and measured tog
 those of a vehicle. It is smoke and not a detected vehicle: `total_smoke` and the severity
 count its rows as they count the rows of a smoking vehicle, `total_vehicles`, the average
 confidence and the dashboard's vehicle numbers do not, so "0 vehicles, 1 smoke region" is a
-valid result. If the map fails during a run, a video has no such finding.
+valid result. The other two smoke detectors have no such finding.
 
 The map runs on every sampled frame on a GPU (mps/cuda) and on every other one on
 CPU, where a vehicle on the skipped frame keeps the previous frame's region if its box
@@ -582,21 +583,27 @@ request (`settings.model`) is used as it is.
   clips that include most of them). `python -m mlcore.selftest` uses that folder with the
   map and `sample_media/` with the other detectors.
 - **Speed** has not been timed on an idle machine yet.
-- The admin **`smoke_mask_threshold` has no effect** on it: regions start at the
-  region threshold above, and are measured and drawn from there.
-- If it fails during a run (for example a GPU out-of-memory error), that frame
-  keeps its vehicles, it and the rest of the run use the exhaust-ROI path, and
-  `smoke_source` becomes a `fallback` naming the error and the frame. The vehicle
-  detector stays the same until the end of the run.
+- **Sensitivity.** The admin's `smoke_mask_threshold` (0.5 by default) and the slider of
+  the upload page, which sets it for one run (0.25 to 0.75), move the strength that smoke
+  must have: with and without a vehicle, in videos and in photos. The logits are added
+  (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.85
+  becomes 0.65 at 0.25 and 0.94 at 0.75. The region thresholds and the counts of frames
+  stay, and so does the vehicle threshold.
+- **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a
+  second try. If that fails too, the whole file is analysed again with the next detector,
+  exactly as if there were no map: with that detector's own rule and vehicle detector, and
+  without anything the first pass had found or written. The reason in `smoke_source` names
+  the error and the frame. The progress stands still until the second pass has caught up.
 
 **Weights.** The backbone (86 MB) is not in the repository: the launcher (phase "ML
 assets — smoke map backbone"), the Docker build (`--build-arg FETCH_SMOKE_MAP=0` to
 skip) or `python tools/fetch_smoke_map.py` download it from a fixed revision on
 Hugging Face into `$ASG_ML_ASSETS/smoke_map/` (default `backend/ml_assets/smoke_map/`).
-The head is committed there. Both are used only if their sha256 matches the pins in
-`mlcore/config.py`. The backbone is under the **DINOv3 License**, not an open-source
-licence: its text is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main points in
-`THIRD_PARTY_NOTICES.md`.
+The head is committed in `backend/ml_assets/smoke_map/` and is read from there when
+`ASG_ML_ASSETS` points to a folder that has none. Both are used only if their sha256
+matches the pins in `mlcore/config.py`. The backbone is under the **DINOv3 License**, not
+an open-source licence: its text is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main
+points in `THIRD_PARTY_NOTICES.md`.
 
 **Which detector ran.** `analyze_media(...)["smoke_source"]` is `{"status":
 "smoke_map" | "dbnet_confirmed" | "still_image" | "fallback" | "off", "detector",
@@ -611,6 +618,18 @@ helper boxes are on), its closing summary says when a weaker detector is in use 
 to fix that, and the self-test prints it above its table. `ASG_SMOKE_SOURCE=cver` starts
 at the second detector, `unet` at the third.
 
+`["smoke_detector"]` says the same to the reader of a result, in `GET /api/analysis/{id}`
+as well (`null` for analyses from before): `{"source": "smoke_map" | "dbnet" |
+"exhaust_roi" | "classical", "backup", "note"}` (`mlcore/run_notes.py`). When `backup` is
+true, something stood in for a better part or did not work, and `note` says what in a plain
+sentence, without file names and errors: a smoke detector that was not available or
+failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("0 vehicles"
+says nothing then), a file of which no frame could be processed. A detector chosen by a
+setting is no backup. Before a run, `GET /api/health/` says whether both files of the map
+are there and match (`ml_assets.smoke_map`; without them the app still works, so `status`
+stays `ok`), and `GET /api/settings` whether the next analysis will use it
+(`runtime.smoke_map`).
+
 ### Helper boxes: smoke of vehicles the detector is unsure about
 
 A close or cropped vehicle, or one the detector has no class for (a tractor), often
@@ -622,7 +641,8 @@ part in the smoke step, and nowhere else (`mlcore/smoke_helpers.py`):
 - it is reported only when its vehicle is confirmed — in a video by the persistence
   rule, counted over all of that vehicle's boxes: either under a normal vehicle that it
   turns out to be, or as a vehicle of its own with the type `vehicle`, because the
-  detector's label is a guess at that confidence;
+  detector's label is a guess at that confidence (below 0.35, whatever the vehicle
+  threshold is; a vehicle with boxes above it on half of its frames keeps their type);
 - a vehicle confirmed this way is listed once, also when its normal boxes had formed
   several tracks; boxes in view at the same time stay different vehicles;
 - all other helper boxes are dropped, with their files.
@@ -631,17 +651,21 @@ With the smoke map they are on for photos and videos on every device. On the DB-
 path they are on for videos on Apple GPUs (mps) only, and there the SmokeUNet must
 then reach 0.7, not 0.5, for every region (`smoke_helper_confirm_min_prob`).
 
-**Above a vehicle threshold of 0.35 helper boxes are off**, even when switched `on`.
-A stricter threshold would turn the boxes it leaves out into helper boxes and bring
-their alarms back: at 0.75 (the strict end of the upload page's slider), false alarms
-of the DB-Net path on 14 clean tuning clips, picked because they are prone to them,
-fell from 11 to 4 without helper boxes and stayed at 11 with them. So a strict run also
-misses the smoke that only helper boxes would catch, as it did before they existed. On
-the DB-Net path the SmokeUNet threshold is 0.5 again there, so a slightly stricter
-vehicle threshold can show more smoke, not less: `sample_truck_smoking.mp4` has 1
-confirmed vehicle at 0.35 and 2 at 0.36. On the upload page the untouched slider shows
-50 but sends nothing, so the admin's threshold applies (0.35 by default, with helper
-boxes); moved and put back to 50 it sends 0.45, without them.
+**A vehicle threshold above 0.35** is set by the admin or an API client
+(`confidence_threshold`); the slider of the upload page leaves it alone.
+
+- *With the smoke map* it leaves clean vehicles out of the list, but none that smokes:
+  the boxes below it become helper boxes. On 182 development videos (102 clean, 80 with
+  smoke) no clean one had an alarm at 0.50 or 0.75 that it did not have at 0.35. For fewer
+  alarms, use the sensitivity.
+- *On the DB-Net path* helper boxes are off above 0.35, even when switched `on`, because
+  there they would bring back the alarms of the boxes a stricter threshold leaves out: at
+  0.75, false alarms on 14 clean tuning clips, picked because they are prone to them, fell
+  from 11 to 4 without helper boxes and stayed at 11 with them. So a strict run also misses
+  the smoke that only helper boxes would catch, as it did before they existed. The
+  SmokeUNet threshold is 0.5 again there, so a slightly stricter vehicle threshold can show
+  more smoke, not less: `sample_truck_smoking.mp4` has 1 confirmed vehicle at 0.35 and 2 at
+  0.36.
 
 `MLConfig.smoke_helper_boxes` is `auto` (the rule above), `on` or `off`;
 `ASG_SMOKE_HELPER_BOXES` overrides it (a value it does not know is ignored, with a
@@ -806,7 +830,7 @@ above).
 | `ASG_DEV_PG_PORT`, `ASG_DEV_DOCKER_PORT`, `ASG_DEV_DB_NAME`, … | see `tools/dev_db.py` | launcher-only overrides for where it looks for / provisions the development database |
 | `ASG_WORKER_THREADS` | `2` | analysis worker pool size |
 | `ASG_WORKER_ENABLED` | `True` | `False` accepts uploads but never processes them (used by CI/tests) |
-| `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets, including the plate-reading models in `anpr/` (copy them with their names unchanged: they are checked against sha256 pins) |
+| `ASG_ML_ASSETS` | `backend/ml_assets` | override where `mlcore` looks for weights/datasets, including the plate-reading models in `anpr/` (copy them with their names unchanged: they are checked against sha256 pins). The smoke map's head is read from `backend/ml_assets` when that folder has none |
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `smoke_map` | the smoke detector to start with; one that cannot run hands over to the next. `smoke_map`: photos and videos; `cver`: videos use DB-Net regions confirmed by the SmokeUNet, stills the exhaust-ROI path; `unet`: the exhaust-ROI path for everything |
 | `ASG_SMOKE_MAP_STRIDE` | `auto` | run the smoke map on every (`1`) or every other (`2`) sampled frame of a video; `auto` = 1 on mps/cuda, 2 on CPU |
@@ -835,6 +859,7 @@ See the data-model table above for the full field list; `PATCH` requires
 `role=admin` (else `403 admin_required`) and stamps `updated_at`/`updated_by`.
 The response also includes a read-only `runtime` block: `device`
 (`mps`/`cpu`/`cuda`), `detector_model` (the vehicle detector a new analysis uses),
+`smoke_map` (whether it uses the smoke map or one of its stand-ins),
 `segmenter_mode` (`unet`/`classical`),
 `yolo_weights_present`, `segmenter_weights_present`, `worker_threads`, and
 `model_metrics` (the `dice`/`iou`/`pixel_accuracy` from `ml_assets/metrics.json`,

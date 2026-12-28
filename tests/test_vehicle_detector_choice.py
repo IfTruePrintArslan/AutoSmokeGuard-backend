@@ -32,7 +32,7 @@ from .test_analysis import (  # noqa: F401  (fixtures)
 )
 from .test_cver_rules import ScriptedSegmenter
 from .test_launcher_plate_check import _run_phase, ml_launcher  # noqa: F401  (fixture)
-from .test_smoke_before_helper_boxes import ScriptedYolo, scripted_clip
+from .test_smoke_before_helper_boxes import ScriptedNetworks, ScriptedYolo, scripted_clip
 from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     CAR_ROW,
     CAR_SMOKE,
@@ -185,13 +185,13 @@ def test_a_named_detector_is_used_with_the_map_too(networks, monkeypatch, tmp_pa
     assert result['vehicle_detector'] == {'model': 'yolov8n', 'reason': ''} and set(found(result)) == {'truck'}
 
 
-def test_a_map_failing_part_way_keeps_the_detector(networks, shipped_path, monkeypatch, tmp_path, detectors):  # noqa: F811
-    """The vehicles are followed across the frames, so the boxes must not change in the middle."""
-    networks(device='mps', grid=broken_from(3))
+def test_a_map_failing_part_way_takes_its_detector_along(networks, monkeypatch, tmp_path, detectors):  # noqa: F811
+    """The file is analysed again with DB-Net and the detector that goes with it: no box of the larger one is left."""
+    networks(device='mps', grid=broken_from(3), dbnet_grid=ScriptedNetworks.grid)
     result = run(monkeypatch, tmp_path, detectors)
-    assert result['smoke_source']['status'] == 'fallback'
-    assert result['vehicle_detector'] == LARGE
-    assert found(result) == {'car': (8, 0), 'truck': (8, 0)} and set(detectors.loaded) == {'yolo11s'}
+    assert result['smoke_source']['status'] == 'dbnet_confirmed'
+    assert result['vehicle_detector'] == DEFAULT
+    assert found(result) == {'car': (8, 8)} and set(detectors.loaded) == {'yolo11s', 'yolo11n'}
 
 
 def test_helper_boxes_come_from_it_as_well(networks, monkeypatch, tmp_path, detectors):  # noqa: F811
@@ -269,10 +269,18 @@ def test_the_snapshot_becomes_the_two_detector_settings(map_in_use, model, defau
     assert built.validate().smoke_map_yolo_weights == built.smoke_map_yolo_weights
 
 
-def test_a_snapshot_of_a_detector_that_is_gone_still_runs(map_in_use):
+@pytest.mark.parametrize('model', ['yolo11s', 'yolo11n', None])
+def test_a_larger_detector_that_is_not_installed_is_named_all_the_same(map_in_use, model):
+    """The default was all there was to choose; the pipeline finds the file missing and says so in the result."""
     assets = map_in_use(files=('yolo11n',))
-    built = services.build_ml_config({'model': 'yolo11s'})
-    assert (Path(built.yolo_weights), built.smoke_map_yolo_weights) == (assets / 'yolo11n.pt', '')
+    built = services.build_ml_config({'model': model} if model else {})
+    assert Path(built.yolo_weights) == assets / 'yolo11n.pt'
+    assert P._smoke_map_vehicle_detector(built.validate()) == (None, 'yolo11s.pt not found')
+
+
+def test_another_detector_that_was_asked_for_needs_no_larger_one(map_in_use):
+    map_in_use(files=('yolo11n', 'yolov8n'))
+    assert services.build_ml_config({'model': 'yolov8n'}).smoke_map_yolo_weights == ''
 
 
 @pytest.mark.django_db

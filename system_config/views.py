@@ -52,6 +52,7 @@ _EXAMPLE_SETTINGS = {
         'segmenter_mode': 'unet',
         'yolo_weights_present': True,
         'segmenter_weights_present': True,
+        'smoke_map': True,
         'worker_threads': 2,
         'model_metrics': {'dice': 0.87, 'iou': 0.79, 'pixel_accuracy': 0.94},
     },

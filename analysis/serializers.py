@@ -499,6 +499,24 @@ class HistoryRowSerializer(AnalysisRowSerializer):
         return shown
 
 
+class SmokeDetectorSerializer(serializers.Serializer):
+    """Which smoke detector made a result (``mlcore.run_notes``)."""
+
+    source = serializers.ChoiceField(choices=[
+        ('smoke_map', 'Smoke map'),
+        ('dbnet', 'DB-Net regions confirmed by SmokeUNet'),
+        ('exhaust_roi', 'SmokeUNet at the exhaust of each vehicle'),
+        ('classical', 'Image filter at the exhaust of each vehicle'),
+    ])
+    backup = serializers.BooleanField(
+        help_text='Something stood in for a better part of the detector, or '
+                  'did not work.')
+    note = serializers.CharField(
+        allow_blank=True,
+        help_text='What and why, in a plain sentence; empty when `backup` is '
+                  'false.')
+
+
 class AnalysisDetailSerializer(AnalysisRowSerializer):
     """
     The full result: the row plus every detection and the run's provenance.
@@ -517,6 +535,7 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
                                                       read_only=True)
     plate_run = serializers.SerializerMethodField()
     report_stale = serializers.SerializerMethodField()
+    smoke_detector = serializers.SerializerMethodField()
 
     class Meta(AnalysisRowSerializer.Meta):
         # ``report_status`` is appended, never inserted: the key is additive
@@ -525,7 +544,7 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
             'settings_snapshot', 'frames_processed', 'error_message',
             'annotated_frames', 'vehicles', 'segmenter_mode', 'device',
             'report_status', 'identified_vehicles', 'plate_run',
-            'report_stale',
+            'report_stale', 'smoke_detector',
         )
         read_only_fields = fields
 
@@ -554,6 +573,15 @@ class AnalysisDetailSerializer(AnalysisRowSerializer):
         snapshot = analysis.settings_snapshot or {}
         runtime = snapshot.get(RUNTIME_KEY)
         return runtime if isinstance(runtime, dict) else {}
+
+    @extend_schema_field(SmokeDetectorSerializer(allow_null=True))
+    def get_smoke_detector(self, analysis):
+        """Which smoke detector ran and whether it was a backup; ``null`` before this was recorded."""
+        found = self._runtime(analysis).get('smoke_detector')
+        if not isinstance(found, dict) or not found.get('source'):
+            return None
+        note = str(found.get('note') or '')
+        return {'source': str(found['source']), 'backup': bool(found.get('backup')), 'note': note}
 
     @extend_schema_field(serializers.DictField())
     def get_settings_snapshot(self, analysis):

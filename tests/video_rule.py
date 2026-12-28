@@ -69,7 +69,7 @@ def collected(video, cfg):
     for step, boxes in enumerate(video['vehicles']):
         detections = [A_CAR] * boxes
         source.analyze(step, picture, detections, 0, index=step)
-        found = source.free_regions(step, picture, detections, step)
+        found = None if detections else source.free_regions(step, picture, step)
         if found is not None:
             unowned.add(step, step, step / 3, found, picture)
     return unowned

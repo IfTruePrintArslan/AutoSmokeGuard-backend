@@ -1305,7 +1305,7 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
         'severity_counts', 'preview_url', 'report', 'settings_snapshot',
         'frames_processed', 'error_message', 'annotated_frames', 'vehicles',
         'segmenter_mode', 'device', 'report_status',
-        'identified_vehicles', 'plate_run', 'report_stale',
+        'identified_vehicles', 'plate_run', 'report_stale', 'smoke_detector',
     }
     # With auto-PDF pinned off above, 'no report is coming' is the *only*
     # possible answer here — and the payload has to say so rather than leave
