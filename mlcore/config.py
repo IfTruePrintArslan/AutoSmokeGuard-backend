@@ -339,7 +339,11 @@ class MLConfig:
         self.cver_confirm_min_pixels = max(1, int(self.cver_confirm_min_pixels))
         self.cver_confirm_min_prob = float(min(max(self.cver_confirm_min_prob, 0.01), 0.99))
         self.cver_carry_iou = float(min(max(self.cver_carry_iou, 0.0), 1.0))
-        helper_boxes = os.environ.get("ASG_SMOKE_HELPER_BOXES", "").strip() or self.smoke_helper_boxes
+        env_helpers = os.environ.get("ASG_SMOKE_HELPER_BOXES", "").strip()
+        if env_helpers and not _auto_on_off(env_helpers):
+            logger.warning("Ignoring ASG_SMOKE_HELPER_BOXES=%r: not auto, on or off.", env_helpers)
+            env_helpers = ""
+        helper_boxes = env_helpers or self.smoke_helper_boxes
         self.smoke_helper_boxes = _auto_on_off(helper_boxes)
         if not self.smoke_helper_boxes:
             logger.warning("Unknown smoke_helper_boxes %r; using 'auto'.", helper_boxes)

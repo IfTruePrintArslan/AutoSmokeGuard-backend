@@ -227,6 +227,16 @@ def _unquote_env_value(raw):
     return re.split(r'\s+#', raw, maxsplit=1)[0].strip()
 
 
+def read_env_keys(path):
+    """The keys assigned in the dotenv file at ``path``, in order; none if it cannot be read."""
+    try:
+        text = Path(path).read_text(encoding='utf-8-sig')
+    except (OSError, UnicodeDecodeError):
+        return []
+    found = (_ENV_ASSIGNMENT.match(line) for line in text.splitlines() if not line.lstrip().startswith('#'))
+    return list(dict.fromkeys(match.group('key') for match in found if match))
+
+
 def read_env_value(path, key):
     """The value of ``key`` in the dotenv file at ``path``, or ``None``.
 
