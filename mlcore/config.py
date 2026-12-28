@@ -11,7 +11,7 @@ import logging
 import os
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 import torch
 
@@ -80,10 +80,33 @@ DBNET_SHA256: str = "5b889a47246b2e29b2a22b8bf2a034e185dbc78a414cd8a01f3ead47c9c
 DBNET_SIZE_BYTES: int = 34_397_165
 DBNET_DRIVE_ID: str = "1M7PR7yU48SeyJWkhLPFKyk23ilbAtENb"
 
-#: Smoke sources (``MLConfig.smoke_source``).
-SMOKE_SOURCE_CVER = "cver"   # videos: DB-Net regions confirmed by SmokeUNet; stills: shipped path
-SMOKE_SOURCE_UNET = "unet"   # shipped path for everything
-SMOKE_SOURCES = frozenset({SMOKE_SOURCE_CVER, SMOKE_SOURCE_UNET})
+#: Smoke map (:mod:`mlcore.smoke_map`): the published DINOv3 ViT-S/16 backbone and
+#: the head trained for this project.  The backbone is NOT committed (86 MB, DINOv3
+#: License): the launcher / Docker build download it from a pinned revision
+#: (``tools/fetch_smoke_map.py``, which repeats these pins; a test keeps the two in
+#: step).  The head is committed.  Either missing or unverified -> next smoke source.
+SMOKE_MAP_DIR: Path = ML_ASSETS_DIR / "smoke_map"
+SMOKE_MAP_BACKBONE: Path = SMOKE_MAP_DIR / "dinov3_vits16.safetensors"
+SMOKE_MAP_BACKBONE_SHA256: str = "2a1ec16ae28ffa07bc0ead0241ee7df9fc26451fe6f9f839b7b3afa0a906b040"
+SMOKE_MAP_BACKBONE_SIZE_BYTES: int = 86_362_376
+SMOKE_MAP_HEAD: Path = SMOKE_MAP_DIR / "smoke_map_head.pt"
+SMOKE_MAP_HEAD_SHA256: str = "52ee6409e45949cbe7c85e40a3acbef15547740a092be91973c4794f9e11523f"
+
+#: Smoke sources (``MLConfig.smoke_source``), best first.  A source whose weights are
+#: missing or do not verify hands over to the next one.
+SMOKE_SOURCE_MAP = "smoke_map"   # photos and videos: regions of the smoke map
+SMOKE_SOURCE_CVER = "cver"       # videos: DB-Net regions confirmed by SmokeUNet; stills: shipped path
+SMOKE_SOURCE_UNET = "unet"       # shipped path for everything
+SMOKE_SOURCES = frozenset({SMOKE_SOURCE_MAP, SMOKE_SOURCE_CVER, SMOKE_SOURCE_UNET})
+
+#: How strong a region of the smoke map is: its highest patch, or the mean of its five
+#: highest (``MLConfig.smoke_map_score``, ``smoke_map_photo_score``).
+SMOKE_MAP_SCORES = frozenset({"max", "top5"})
+
+#: ``vehicle_type`` of smoke in a photo that belongs to no vehicle the detector found
+#: (``MLConfig.smoke_map_photo_unowned_threshold``).  Not a detected vehicle: no count of
+#: vehicles includes it.
+UNIDENTIFIED_VEHICLE_TYPE = "unidentified"
 
 SAMPLE_MEDIA_DIR: Path = BACKEND_ROOT / "sample_media"
 
@@ -149,6 +172,17 @@ def device_string(device: torch.device | str) -> str:
 # MLConfig
 # --------------------------------------------------------------------------- #
 
+class SmokeMapRegions(NamedTuple):
+    """Which patches of the smoke map make a region, and which regions are smoke."""
+
+    threshold: float
+    min_blocks: int
+    score: str
+    confirm_threshold: float
+    #: Strength from which regions that belong to no box are reported as well; 0: never.
+    unowned_threshold: float = 0.0
+
+
 @dataclass
 class MLConfig:
     """Tunable knobs for the whole analysis pipeline.
@@ -175,7 +209,7 @@ class MLConfig:
     max_frames: int = 300
     #: Hard cap on how much wall-clock video we will read.
     max_video_seconds: int = 300
-    #: Severity score (``intensity.severity_score``) at or below this is ``"low"``.
+    #: Severity score (:mod:`mlcore.intensity`) at or below this is ``"low"``.
     #: Mirrors ``intensity.DEFAULT_SEVERITY_LOW_MAX`` and the SystemSetting default.
     severity_low_max: float = 0.50
     #: Severity score at or below this (and above ``severity_low_max``) is ``"moderate"``.
@@ -203,7 +237,55 @@ class MLConfig:
     plate_ocr_weights: str = str(PLATE_OCR_WEIGHTS)
     plate_ocr_config: str = str(PLATE_OCR_CONFIG)
 
-    # -- video smoke source: DB-Net regions confirmed by SmokeUNet ---------- #
+    #: Where smoke evidence comes from: ``"smoke_map"`` (photos and videos), ``"cver"``
+    #: (videos DB-Net + SmokeUNet confirmation, stills the exhaust-ROI path) or
+    #: ``"unet"`` (exhaust-ROI path for everything).  A source that cannot run hands
+    #: over to the next one.  ``ASG_SMOKE_SOURCE`` overrides.
+    smoke_source: str = SMOKE_SOURCE_MAP
+
+    # -- smoke map (mlcore.smoke_map, mlcore.smoke_map_source) --------------- #
+    #: Weight files, sha256-pinned (``SMOKE_MAP_BACKBONE_SHA256``, ``SMOKE_MAP_HEAD_SHA256``).
+    smoke_map_backbone: str = str(SMOKE_MAP_BACKBONE)
+    smoke_map_head: str = str(SMOKE_MAP_HEAD)
+    #: Run the map on every ``N``-th sampled frame of a video; same meaning as
+    #: ``dbnet_stride`` below.  ``ASG_SMOKE_MAP_STRIDE`` overrides.
+    smoke_map_stride: str = "auto"
+    # Videos.  Which regions there are, and what a vehicle needs over the frames to count
+    # as smoking.
+    #: P(smoke) at or above which a patch belongs to a region, and the smallest region
+    #: considered, in patches (8-connected).
+    smoke_map_region_threshold: float = 0.2
+    smoke_map_min_blocks: int = 2
+    #: A region's strength: ``"max"``, its highest patch, or ``"top5"``, the mean of its five
+    #: highest (of all if it has fewer).  A vehicle's strength on a frame is that of its
+    #: strongest region.
+    smoke_map_score: str = "max"
+    #: A region counts only from this strength on.  0: every region counts, however faint,
+    #: and ``smoke_map_min_strength`` judges the vehicle.
+    smoke_map_confirm_threshold: float = 0.0
+    #: Persistence rule: this many rows with smoke, this many of them in a row, and this
+    #: share of the vehicle's rows (what the ``MIN_SMOKE_TRACK_*`` of
+    #: :mod:`mlcore.pipeline` are for the other sources).
+    smoke_map_min_hits: int = 4
+    smoke_map_min_run: int = 3
+    smoke_map_min_fraction: float = 0.30
+    #: ... and this mean strength over its ``smoke_map_strength_frames`` strongest frames,
+    #: averaged as logits (over all its frames with smoke if there are fewer).  0: not asked.
+    smoke_map_min_strength: float = 0.772
+    smoke_map_strength_frames: int = 6
+    # Photos, and videos with a single sampled frame: one look decides, so a region needs
+    # the confirm threshold by itself and no persistence rule follows.  Values of their own.
+    smoke_map_photo_region_threshold: float = 0.3
+    smoke_map_photo_min_blocks: int = 2
+    smoke_map_photo_score: str = "top5"
+    smoke_map_photo_confirm_threshold: float = 0.44
+    #: Smoke in a photo whose vehicle was not found: when no vehicle and no helper box has
+    #: smoke, the regions that belong to no box count from this strength on, together as one
+    #: finding of the type ``UNIDENTIFIED_VEHICLE_TYPE``.  Higher than the threshold above,
+    #: because no vehicle supports it.  0: never.
+    smoke_map_photo_unowned_threshold: float = 0.60
+
+    # -- fallback for videos: DB-Net regions confirmed by SmokeUNet ---------- #
     # Selected and measured on the real-footage evaluation protocol (112 tuning
     # items from 52 scenes, scored leave-one-scene-out; a frozen 17-item final
     # test).  Every value below was chosen leave-one-scene-out on the tuning pool
@@ -214,12 +296,9 @@ class MLConfig:
     # caught with the evidence on the plume 28/64 (stride 1) and 27/64 (stride 2)
     # vs 19/64; clean false alarms 3/44 and 5/44 vs 8/44.  Final test (scored
     # once): catches 1/3 for all; clean false alarms 3/14 and 1/14 vs 4/14.
-    # Backend README, "Video smoke: DB-Net regions confirmed by SmokeUNet".
+    # Backend README, "Fallback for videos: DB-Net regions confirmed by SmokeUNet".
     # Single still images always use the shipped path: the evidence here is
     # multi-frame confirmation, and it has no validation on stills.
-    #: ``"cver"`` (videos use DB-Net + SmokeUNet confirmation) or ``"unet"``
-    #: (shipped path for everything).  ``ASG_SMOKE_SOURCE`` overrides.
-    smoke_source: str = SMOKE_SOURCE_CVER
     #: DB-Net checkpoint (sha256-pinned, see ``DBNET_SHA256``).  ``ASG_DBNET_WEIGHTS`` overrides.
     dbnet_weights: str = str(DBNET_WEIGHTS)
     #: Run DB-Net on every ``N``-th sampled frame.  ``"auto"``: every frame on a
@@ -246,21 +325,22 @@ class MLConfig:
     cver_confirm_min_prob: float = 0.5
     #: IoU for carrying a confirmed region onto a skipped frame (stride 2).
     cver_carry_iou: float = 0.3
-    #: Helper boxes (mlcore.smoke_helpers), videos on the DB-Net path only: vehicle
-    #: boxes from ``smoke_helper_min_conf`` up to ``conf_threshold`` take part in the
-    #: smoke step alone, and reach the result only when confirmed as smoking.
-    #: ``"auto"``: on for an Apple GPU (mps), off for cuda and CPU, which the final test
-    #: did not cover; ``"on"`` / ``"off"`` (or true / false) replaces that device rule.
+    #: Helper boxes (mlcore.smoke_helpers), with the smoke map and on the DB-Net path:
+    #: vehicle boxes from ``smoke_helper_min_conf`` up to ``conf_threshold`` take part in
+    #: the smoke step alone, and reach the result only when confirmed as smoking.
+    #: ``"auto"``: with the smoke map on every device; on the DB-Net path on an Apple GPU
+    #: (mps) only, not on cuda and CPU, which its final test did not cover.  ``"on"`` /
+    #: ``"off"`` (or true / false) replaces that rule.
     #: ``ASG_SMOKE_HELPER_BOXES`` overrides.  Off above a ``conf_threshold`` of 0.35
     #: (``smoke_helpers.MAX_VEHICLE_THRESHOLD``): a stricter one would turn the boxes it
     #: leaves out into helper boxes and bring their alarms back.
-    #: The final test, scored once, on mps, with the threshold below: 113 of 145 smoky
-    #: clips caught, 105 without helper boxes; a false alarm on 30 of 141 clean clips
-    #: both ways.  Backend README, "Helper boxes".
+    #: The final test of the DB-Net path, scored once, on mps, with the threshold below:
+    #: 113 of 145 smoky clips caught, 105 without helper boxes; a false alarm on 30 of 141
+    #: clean clips both ways.  Backend README, "Helper boxes".
     smoke_helper_boxes: str = "auto"
     smoke_helper_min_conf: float = 0.15
-    #: Takes the place of ``cver_confirm_min_prob``, for every region, in a run with
-    #: helper boxes.  The two were tested together, not one by one.
+    #: DB-Net path only: takes the place of ``cver_confirm_min_prob``, for every region,
+    #: in a run with helper boxes.  The two were tested together, not one by one.
     smoke_helper_confirm_min_prob: float = 0.70
 
     # -- construction ------------------------------------------------------ #
@@ -295,6 +375,15 @@ class MLConfig:
 
     # -- derived ----------------------------------------------------------- #
 
+    def smoke_map_regions(self, one_frame: bool) -> SmokeMapRegions:
+        """What makes a region of the smoke map in a photo (*one_frame*) or a video."""
+        if one_frame:
+            return SmokeMapRegions(self.smoke_map_photo_region_threshold, self.smoke_map_photo_min_blocks,
+                                   self.smoke_map_photo_score, self.smoke_map_photo_confirm_threshold,
+                                   self.smoke_map_photo_unowned_threshold)
+        return SmokeMapRegions(self.smoke_map_region_threshold, self.smoke_map_min_blocks,
+                               self.smoke_map_score, self.smoke_map_confirm_threshold)
+
     def torch_device(self) -> torch.device:
         """Resolve :attr:`device` into a concrete :class:`torch.device`."""
         return get_device(self.device)
@@ -324,13 +413,29 @@ class MLConfig:
             self.smoke_source = env_source
         self.smoke_source = str(self.smoke_source or "").strip().lower()
         if self.smoke_source not in SMOKE_SOURCES:
-            logger.warning("Unknown smoke_source %r; using %r.", self.smoke_source, SMOKE_SOURCE_CVER)
-            self.smoke_source = SMOKE_SOURCE_CVER
+            logger.warning("Unknown smoke_source %r; using %r.", self.smoke_source, SMOKE_SOURCE_MAP)
+            self.smoke_source = SMOKE_SOURCE_MAP
+        self.smoke_map_backbone = str(self.smoke_map_backbone or SMOKE_MAP_BACKBONE)
+        self.smoke_map_head = str(self.smoke_map_head or SMOKE_MAP_HEAD)
+        env_stride = os.environ.get("ASG_SMOKE_MAP_STRIDE", "").strip().lower()
+        self.smoke_map_stride = _stride(env_stride if env_stride in {"auto", "1", "2"} else self.smoke_map_stride)
+        for name, least in (("smoke_map_region_threshold", 0.01), ("smoke_map_photo_region_threshold", 0.01),
+                            ("smoke_map_confirm_threshold", 0.0), ("smoke_map_photo_confirm_threshold", 0.0),
+                            ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0)):
+            setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
+        for name in ("smoke_map_min_blocks", "smoke_map_photo_min_blocks", "smoke_map_min_hits",
+                     "smoke_map_min_run", "smoke_map_strength_frames"):
+            setattr(self, name, max(1, int(getattr(self, name))))
+        for name in ("smoke_map_score", "smoke_map_photo_score"):
+            score = str(getattr(self, name) or "").strip().lower()
+            if score not in SMOKE_MAP_SCORES:
+                logger.warning("Unknown %s %r; using %r.", name, score, getattr(MLConfig, name))
+                score = getattr(MLConfig, name)
+            setattr(self, name, score)
+        self.smoke_map_min_fraction = float(min(max(self.smoke_map_min_fraction, 0.0), 1.0))
         self.dbnet_weights = (os.environ.get("ASG_DBNET_WEIGHTS", "").strip()
                               or (str(self.dbnet_weights) if self.dbnet_weights else str(DBNET_WEIGHTS)))
-        self.dbnet_stride = (os.environ.get("ASG_DBNET_STRIDE", "").strip() or str(self.dbnet_stride)).lower()
-        if self.dbnet_stride not in {"auto", "1", "2"}:
-            self.dbnet_stride = "auto"
+        self.dbnet_stride = _stride(os.environ.get("ASG_DBNET_STRIDE", "").strip() or self.dbnet_stride)
         self.cver_block_threshold = float(min(max(self.cver_block_threshold, 0.01), 0.99))
         self.cver_min_blocks = max(1, int(self.cver_min_blocks))
         self.cver_match_distance_px = max(0.0, float(self.cver_match_distance_px))
@@ -351,6 +456,12 @@ class MLConfig:
 
 _TRUTHY = {"1", "true", "yes", "on", "t", "y"}
 _FALSEY = {"0", "false", "no", "off", "f", "n"}
+
+
+def _stride(value: Any) -> str:
+    """``"1"``, ``"2"`` or, for anything else, ``"auto"``."""
+    text = str(value).strip().lower()
+    return text if text in {"1", "2"} else "auto"
 
 
 def _auto_on_off(value: Any) -> str:

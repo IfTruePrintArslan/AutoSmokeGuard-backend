@@ -118,7 +118,11 @@ def plates(monkeypatch):
 
 def run(monkeypatch, tmp_path, script, *, kind='video', config=None,
         progress_cb=None, out='out', frames=None, analyzer=StubAnalyzer):
-    """Drive the real :func:`analyze_media` over a scripted detection stream."""
+    """Drive the real :func:`analyze_media` over a scripted detection stream.
+
+    On the exhaust-ROI source, whatever weights are installed: on the smoke map a track
+    that fails the persistence rule keeps no smoke (``test_smoke_map_rule.py``).
+    """
     # StubAnalyzer.__init__ reads StubAnalyzer.script by name, subclasses included.
     StubAnalyzer.script = script
     monkeypatch.setattr(P, '_FrameAnalyzer', analyzer)
@@ -136,6 +140,7 @@ def run(monkeypatch, tmp_path, script, *, kind='video', config=None,
         monkeypatch.setattr(P, 'load_image', lambda _path: stream[0][2])
         source = tmp_path / 'still.jpg'
     source.write_bytes(b'not really media; every decoder is stubbed out')
+    config = replace(config or MLConfig(), smoke_source='unet')
     return P.analyze_media(source, tmp_path / out, config, progress_cb=progress_cb)
 
 

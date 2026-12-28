@@ -6,7 +6,8 @@ scalars come out of those measurements and they answer different questions:
 * :func:`smoke_density` -- "is this response plume-like enough to count at
   all?"  It feeds the detection floor ``MIN_SMOKE_DENSITY`` in
   :mod:`mlcore.pipeline` and nothing else.
-* :func:`severity_score` -- "how bad is this emission?"  It is the value
+* :func:`severity_score`, for a region of the smoke map
+  :func:`map_severity_score` -- "how bad is this emission?"  It is the value
   stored as a region's ``intensity`` and the one the admin's severity bands
   (``severity_low_max`` / ``severity_moderate_max``) are applied to.
 
@@ -355,6 +356,73 @@ def severity_score(
     return round(float(np.clip(score, 0.0, 1.0)), 6)
 
 
+# --------------------------------------------------------------------------- #
+# Severity score of a smoke map region
+#
+#     raw = strength ** MAP_STRENGTH_POWER * size ** (1 - MAP_STRENGTH_POWER)
+#
+#   strength    The map's mean P inside the region: it is less sure of thin smoke
+#               than of thick smoke.
+#   size        How large the cloud is, on a log scale, the larger of two readings:
+#               against the picture, and against its vehicle's box.  The second one
+#               rates a truck far away, whose cloud is small in the picture but large
+#               beside the truck.  Smoke without a vehicle has the first one only.
+#
+# The raw score is then moved so that the points where the grades part (MAP_CUTS) fall
+# on the default band edges; the admin's bands keep their meaning.
+#
+# How it was chosen: on 942 photo regions and 229 video regions whose smoke was graded
+# faint, clear or thick by eye, all from training material.  The constants are round
+# numbers from a flat optimum, only the two cuts are fitted.  Share of regions in the
+# right band (mean over the grades): photos 0.59, videos 0.55; severity_score() above
+# reaches 0.30 and 0.31, two people who grade the same photos agree on 0.72.  Darkness,
+# edges and the vehicle's confidence do not order the grades and are left out.
+# --------------------------------------------------------------------------- #
+MAP_STRENGTH_POWER = 0.3
+#: Mean P at which the strength is 0 and 1.
+MAP_STRENGTH_RANGE = (0.35, 0.90)
+#: Region pixels / picture pixels at which the size is 0 and 1.
+MAP_PICTURE_SHARE_RANGE = (0.003, 0.25)
+#: Region pixels / pixels of the vehicle's box at which the size is 0 and 1.
+MAP_VEHICLE_SHARE_RANGE = (0.05, 2.0)
+#: Raw scores that part faint from clear and clear from thick smoke.  They become
+#: DEFAULT_SEVERITY_LOW_MAX and DEFAULT_SEVERITY_MODERATE_MAX.
+MAP_CUTS = (0.64, 0.94)
+
+
+def map_severity_score(
+    features: Mapping[str, float],
+    vehicle: Mapping[str, Any] | None,
+    frame_shape: Sequence[int] | None,
+) -> float:
+    """How bad one region of the smoke map is, in ``[0, 1]`` (see the block comment above).
+
+    Args:
+        features: :func:`extract_features` of the region, binarised at the region
+            threshold of the run.
+        vehicle: The detection that owns the region (``bbox`` in pixels of the same
+            frame); ``None`` for smoke without a vehicle.
+        frame_shape: ``.shape`` of that frame.
+
+    Returns:
+        The score, rounded to 6 decimals; ``0.0`` when there is no smoke.
+    """
+    pixels = float(features.get("mask_pixels", 0.0)) if features else 0.0
+    if pixels < 1.0:
+        return 0.0
+    box = (vehicle or {}).get("bbox") or {}
+    picture_pixels = float(frame_shape[0]) * float(frame_shape[1]) if frame_shape else 0.0
+    vehicle_pixels = float(box.get("w", 0.0)) * float(box.get("h", 0.0))
+    size = max(
+        float(np.interp(np.log(pixels / area), np.log(ends), (0.0, 1.0))) if area > 0.0 else 0.0
+        for area, ends in ((picture_pixels, MAP_PICTURE_SHARE_RANGE), (vehicle_pixels, MAP_VEHICLE_SHARE_RANGE))
+    )
+    strength = float(np.interp(float(features.get("mean_opacity", 0.0)), MAP_STRENGTH_RANGE, (0.0, 1.0)))
+    raw = strength ** MAP_STRENGTH_POWER * size ** (1.0 - MAP_STRENGTH_POWER)
+    return round(float(np.interp(raw, (0.0, *MAP_CUTS, 1.0),
+                                 (0.0, DEFAULT_SEVERITY_LOW_MAX, DEFAULT_SEVERITY_MODERATE_MAX, 1.0))), 6)
+
+
 def classify_severity(
     score: float,
     low_max: float = DEFAULT_SEVERITY_LOW_MAX,
@@ -370,7 +438,7 @@ def classify_severity(
     labelled differently per region and overall.)
 
     Args:
-        score: Score from :func:`severity_score`.
+        score: Score from :func:`severity_score` or :func:`map_severity_score`.
         low_max: Inclusive upper bound of ``"low"``.
         moderate_max: Inclusive upper bound of ``"moderate"``.
 

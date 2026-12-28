@@ -1,4 +1,7 @@
-"""When DB-Net cannot run -- and for every still image -- analyses use the shipped smoke path and say why.
+"""The sources below the smoke map: when DB-Net cannot run -- and for every still image -- the shipped path does.
+
+These runs ask for the DB-Net path (``smoke_source="cver"``), which is what takes over
+when the smoke map is not available; ``test_smoke_map_gate.py`` covers that step.
 
 ``analyze_media(...)["smoke_source"]`` records the decision, like ``plate_run``
 does for plates:
@@ -44,7 +47,7 @@ def fresh_dbnet_cache():
 
 
 def cfg(**overrides):
-    return MLConfig(device='cpu', plate_enabled=False, **overrides).validate()
+    return MLConfig(**{'device': 'cpu', 'plate_enabled': False, 'smoke_source': 'cver', **overrides}).validate()
 
 
 def sample(name):
@@ -190,8 +193,7 @@ PROBE = (
 
 
 def run_probe(**env):
-    merged = {**os.environ, 'PYTHONPATH': str(BACKEND), 'ASG_FORCE_CPU': '1', **env}
-    merged.pop('ASG_SMOKE_SOURCE', None)
+    merged = {**os.environ, 'PYTHONPATH': str(BACKEND), 'ASG_FORCE_CPU': '1', 'ASG_SMOKE_SOURCE': 'cver', **env}
     done = subprocess.run([sys.executable, '-c', PROBE], cwd=BACKEND, env=merged, capture_output=True,
                           text=True, timeout=300)
     assert done.returncode == 0, done.stderr
@@ -292,7 +294,7 @@ def test_a_dbnet_failure_during_the_run_keeps_the_vehicles_and_falls_back(monkey
         assert 'earlier' not in source['reason']
     else:
         assert source['reason'].endswith(f'the {fail_from} earlier frames DB-Net')
-    failures = [r for r in caplog.records if 'DB-Net smoke source failed' in r.getMessage()]
+    failures = [r for r in caplog.records if 'Smoke source (DB-Net) failed' in r.getMessage()]
     assert len(failures) == 1 and failures[0].exc_info
 
     if fail_from == 0:

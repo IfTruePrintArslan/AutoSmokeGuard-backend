@@ -515,8 +515,9 @@ class HistoryView(AnalysisListView):
             OpenApiParameter('severity', OpenApiTypes.STR,
                              description='low | moderate | high | none'),
             OpenApiParameter('vehicle_type', OpenApiTypes.STR,
-                             description='car | motorcycle | bus | truck | vehicle — '
-                                         'keeps runs containing at least one.'),
+                             description='car | motorcycle | bus | truck | vehicle | '
+                                         'unidentified — keeps runs containing at '
+                                         'least one.'),
             OpenApiParameter('status', OpenApiTypes.STR,
                              description='pending | queued | running | done | '
                                          'failed | cancelled'),

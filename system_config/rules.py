@@ -51,7 +51,8 @@ SEVERITY_MIN = 0.0
 SEVERITY_MAX = 1.0
 
 #: Default severity band edges, on the scale of ``mlcore.intensity.severity_score``
-#: (detector confidence x (0.6 x plume size + 0.4 x plume darkness), 0-1).
+#: (detector confidence x (0.6 x plume size + 0.4 x plume darkness), 0-1), which
+#: ``map_severity_score``, the smoke map's formula, is made to share.
 #: Both edges are inclusive: a score at or below ``severity_low_max`` is low,
 #: at or below ``severity_moderate_max`` moderate, above it high.  Until
 #: system_config migration 0003 the bands applied to a different score (the
@@ -61,8 +62,8 @@ SEVERITY_LOW_MAX_DEFAULT = 0.50
 SEVERITY_MODERATE_MAX_DEFAULT = 0.65
 
 SEVERITY_LOW_MAX_HELP = (
-    'Severity score (0-1) at or below this is "low". The score is detector '
-    'confidence x (0.6 x plume size + 0.4 x plume darkness).'
+    'Severity score (0-1) at or below this is "low". The score grows with the '
+    'size of the plume and with how dense or dark it is.'
 )
 SEVERITY_MODERATE_MAX_HELP = (
     'Severity score (0-1) at or below this is "moderate"; above it is "high".'

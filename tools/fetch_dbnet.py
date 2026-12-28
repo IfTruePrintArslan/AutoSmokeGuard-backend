@@ -16,7 +16,8 @@ Google Drive serves files of this size through an interstitial "can't scan this
 file for viruses" page: the first response is HTML carrying a small form whose
 hidden fields (``id``, ``export``, ``confirm``, ``uuid``) must be sent back to get
 the file itself.  :func:`fetch` handles that step; the form may only send it to
-an https Google host.
+an https Google host.  Everything after the request (deadline, temporary file,
+checks, installation) is :func:`install`, which ``fetch_smoke_map.py`` uses too.
 
 The server's certificate is always checked.  python.org's Python for macOS has no
 trusted certificates until its "Install Certificates" step is run, so an empty
@@ -149,6 +150,13 @@ def verified(path: Path, sha256: str = DBNET_SHA256, size: int = DBNET_SIZE_BYTE
     return path.is_file() and path.stat().st_size == size and sha256_of(path) == sha256
 
 
+def https_on(url: str, hosts: tuple[str, ...]) -> bool:
+    """Is *url* https on one of *hosts* or a subdomain of one?"""
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    return parts.scheme == "https" and any(host == h or host.endswith("." + h) for h in hosts)
+
+
 def confirm_request(page: str) -> tuple[str, dict[str, str]] | None:
     """``(action URL, form fields)`` of Drive's download-confirmation form, or ``None``."""
     form = re.search(r"<form[^>]*\baction=\"([^\"]+)\"[^>]*>(.*?)</form>", page, re.S | re.I)
@@ -170,11 +178,11 @@ def confirm_url(action: str, fields: dict[str, str], base: str = DOWNLOAD_URL) -
     """The URL the confirmation form submits to: *action* resolved against *base*,
     its own query merged with *fields*.  Raises :class:`FetchError` unless it is
     https on a Google host."""
-    parts = urllib.parse.urlsplit(urllib.parse.urljoin(base, action))
-    host = (parts.hostname or "").lower()
-    if parts.scheme != "https" or not any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS):
-        raise FetchError(f"the download confirmation form points somewhere unexpected ({parts.scheme}://{host}); "
-                         "not followed")
+    url = urllib.parse.urljoin(base, action)
+    parts = urllib.parse.urlsplit(url)
+    if not https_on(url, ALLOWED_HOSTS):
+        raise FetchError("the download confirmation form points somewhere unexpected "
+                         f"({parts.scheme}://{parts.hostname or ''}); not followed")
     query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
     query.update(fields)
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), ""))
@@ -238,39 +246,56 @@ def fetch(dest: Path = DEFAULT_DEST, *, file_id: str = DBNET_DRIVE_ID, sha256: s
           opener=None, progress=None, clock=time.monotonic) -> int:
     """Download, verify and atomically install the checkpoint at *dest*; return its size.
 
+    *opener* defaults to ``urlopen`` with :func:`trusted_context`.  Failures and what
+    is left behind: see :func:`install`.
+    """
+    if opener is None:
+        opener = functools.partial(urllib.request.urlopen, context=trusted_context())
+    return install(dest, lambda: _drive_file(file_id, timeout, opener), sha256=sha256, size=size,
+                   deadline_s=deadline_s, progress=progress, clock=clock)
+
+
+def _drive_file(file_id: str, timeout: float, opener):
+    """The response that carries the file, past Google Drive's confirmation page if there is one."""
+    response = _open(DOWNLOAD_URL + "?" + urllib.parse.urlencode({"id": file_id, "export": "download"}),
+                     timeout, opener)
+    if not _is_html(response):
+        return response
+    page = response.read(_MAX_PAGE_BYTES).decode("utf-8", "replace")
+    response.close()
+    confirm = confirm_request(page)
+    if confirm is None:
+        raise FetchError("Google Drive returned a web page instead of the file and no download "
+                         "confirmation form was found (the link may have changed or its download "
+                         "quota is exhausted; try again later)")
+    response = _open(confirm_url(*confirm), timeout, opener)
+    if _is_html(response):
+        response.close()
+        raise FetchError("Google Drive still returned a web page after the download confirmation "
+                         "(download quota exhausted or access restricted; try again later)")
+    return response
+
+
+def install(dest: Path, request, *, sha256: str, size: int, deadline_s: float = DEADLINE_SECONDS,
+            progress=None, clock=time.monotonic) -> int:
+    """Save the response *request()* returns as *dest*, if it verifies; return its size.
+
     Raises :class:`FetchError` with a readable message on any failure (network,
     HTTP protocol, disk, a wrong file, or the whole download taking longer than
     *deadline_s*); a partial or unverified file is never left behind.  The
     download goes to a temporary file of its own next to *dest*, so two fetches
     at once cannot mix their bytes, and the file is hashed again on disk before
-    it is moved into place.  *opener* defaults to ``urlopen`` with
-    :func:`trusted_context`; a certificate that cannot be checked raises
+    it is moved into place.  A certificate that cannot be checked raises
     :class:`CertificateError`.
     """
-    if opener is None:
-        opener = functools.partial(urllib.request.urlopen, context=trusted_context())
     dest = Path(dest)
     deadline = clock() + float(deadline_s)
-    url = DOWNLOAD_URL + "?" + urllib.parse.urlencode({"id": file_id, "export": "download"})
     part: Path | None = None
     installed = False
     try:
         _make_download_dir(dest.parent)
         remove_stale_temps(dest)
-        response = _open(url, timeout, opener)
-        if _is_html(response):
-            page = response.read(_MAX_PAGE_BYTES).decode("utf-8", "replace")
-            response.close()
-            confirm = confirm_request(page)
-            if confirm is None:
-                raise FetchError("Google Drive returned a web page instead of the file and no download "
-                                 "confirmation form was found (the link may have changed or its download "
-                                 "quota is exhausted; try again later)")
-            response = _open(confirm_url(*confirm), timeout, opener)
-            if _is_html(response):
-                response.close()
-                raise FetchError("Google Drive still returned a web page after the download confirmation "
-                                 "(download quota exhausted or access restricted; try again later)")
+        response = request()
         handle = tempfile.NamedTemporaryFile(dir=dest.parent, prefix=dest.name + ".", suffix=".part", delete=False)
         part = Path(handle.name)
         digest = hashlib.sha256()

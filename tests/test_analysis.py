@@ -1337,7 +1337,9 @@ def test_detail_matches_the_contract_shape(auth_client, media, settings_row,
     truck = next(v for v in body['vehicles'] if v['vehicle_type'] == 'truck')
     assert set(truck) == {'vehicle_id', 'vehicle_type', 'bounding_box',
                           'confidence', 'frame_number', 'timestamp_seconds',
-                          'crop_path', 'smoke', 'identified_vehicle_id'}
+                          'crop_path', 'smoke', 'identified_vehicle_id',
+                          'vehicle_type_label'}
+    assert (truck['vehicle_type_label'], truck['confidence']) == ('Truck', 0.93)
     assert truck['bounding_box'] == {'x': 412, 'y': 233, 'w': 180, 'h': 140}
     assert signed_media_path(truck['crop_path']).startswith(
         f'analyses/{job_id}/crops/')

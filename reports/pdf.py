@@ -90,6 +90,7 @@ from analysis.models import (
     PLATE_READ,
     PLATE_SOURCE_OFFICER,
     PLATE_UNCERTAIN,
+    VEHICLE_UNIDENTIFIED,
     IdentifiedVehicle,
     SmokeRegion,
     public_severity,
@@ -1134,13 +1135,15 @@ def _detections_section(analysis):
     for index, vehicle in enumerate(vehicles, start=1):
         smoke_regions = list(vehicle.smoke_regions.all())
         primary = smoke_regions[0] if smoke_regions else None
+        unidentified = vehicle.vehicle_type == VEHICLE_UNIDENTIFIED
         rows.append([
             str(index),
-            _esc((vehicle.vehicle_type or '').title()),
+            Paragraph(_esc(vehicle.get_vehicle_type_display()), styles['cell']) if unidentified
+                else _esc((vehicle.vehicle_type or '').title()),
             Paragraph(_plate_cell(vehicle.identified_vehicle), styles['cell']),
             str(vehicle.frame_number) if vehicle.frame_number is not None else '—',
             _fmt_seconds(vehicle.timestamp_seconds) if vehicle.timestamp_seconds is not None else '—',
-            _fmt_fixed(vehicle.confidence, 2),
+            '—' if unidentified else _fmt_fixed(vehicle.confidence, 2),
             _chip_drawing(primary.severity, width=20 * mm, height=5 * mm, font_size=7) if primary
                 else Paragraph('none', styles['cell']),
             _fmt_fixed(primary.intensity, 2) if primary else '—',
@@ -1201,6 +1204,12 @@ def _detections_section(analysis):
         blocks.append(Spacer(1, 1.5 * mm))
         blocks.append(Paragraph(
             'No smoke was detected on any vehicle in this analysis.', styles['muted'],
+        ))
+    if any(vehicle.vehicle_type == VEHICLE_UNIDENTIFIED for vehicle in vehicles):
+        blocks.append(Spacer(1, 1.5 * mm))
+        blocks.append(Paragraph(
+            '“Vehicle not identified”: smoke that belongs to none of the detected vehicles. '
+            'It is not counted as a vehicle detection.', styles['muted'],
         ))
     return blocks
 
@@ -1403,6 +1412,9 @@ def _runtime_info(analysis):
     return device, segmenter_mode
 
 
+_SMOKE_MAP_NAME = 'Smoke map (DINOv3)'
+
+
 def _smoke_detector_name(analysis, segmenter_mode):
     """
     The smoke detector *this* analysis used, from the worker's record of the run
@@ -1415,8 +1427,14 @@ def _smoke_detector_name(analysis, segmenter_mode):
     source = source if isinstance(source, dict) else {}
     detector = source.get('detector')
     reason = str(source.get('reason') or '')
+    # Why the smoke map did not run although it should have: the end of the reason
+    # (mlcore.pipeline.SMOKE_REASON_NO_MAP).
+    _own, marker, why = reason.partition('smoke map not used: ')
+    no_map = marker + why
+    if detector == 'dinov3_smoke_map':
+        return _SMOKE_MAP_NAME
     if detector == 'dbnet+smokeunet':
-        return 'DB-Net regions confirmed by SmokeUNet'
+        return 'DB-Net regions confirmed by SmokeUNet' + (f' ({no_map})' if no_map else '')
     if detector == 'none':
         return f'None ({reason})' if reason else 'None'
     if detector != 'smokeunet_exhaust_roi':
@@ -1426,7 +1444,8 @@ def _smoke_detector_name(analysis, segmenter_mode):
     status = source.get('status')
     if status == 'still_image':
         is_video = analysis.media.media_type == 'video'
-        return f"{name} ({'video with a single sampled frame' if is_video else 'still image'})"
+        kind = 'video with a single sampled frame' if is_video else 'still image'
+        return f"{name} ({'; '.join(filter(None, (kind, no_map)))})"
     if status == 'off':
         return f'{name} (DB-Net switched off)'
     if status == 'fallback':
@@ -1447,14 +1466,16 @@ def _methodology_section(analysis):
         ('frame_sample_rate', 'Frame sample rate'),
         ('max_video_seconds', 'Max video length (s)'),
     ]
+    smoke_detector = _smoke_detector_name(analysis, segmenter_mode)
     rows = [['Setting', 'Value']]
     for key, label in labelled:
         if key in snapshot:
-            rows.append([label, _esc(snapshot[key])])
+            # The smoke map has thresholds of its own (mlcore.config.MLConfig).
+            unused = key == 'smoke_mask_threshold' and smoke_detector == _SMOKE_MAP_NAME
+            rows.append([label, _esc(snapshot[key]) + (' (not used by the smoke map)' if unused else '')])
     rows.append(['Vehicle detector', 'YOLO (Ultralytics)'])
     # A Paragraph, because a fallback reason can need more than one line.
-    rows.append(['Smoke detector',
-                 Paragraph(_esc(_smoke_detector_name(analysis, segmenter_mode)), styles['cell_left'])])
+    rows.append(['Smoke detector', Paragraph(_esc(smoke_detector), styles['cell_left'])])
     rows.append(['Segmenter mode', _esc(segmenter_mode)])
     rows.append(['Compute device', _esc(device)])
 
@@ -1474,15 +1495,19 @@ def _methodology_section(analysis):
     return _kept_with_heading('Methodology &amp; Thresholds', styles, [table])
 
 
-def _disclaimer_section():
+def _disclaimer_section(analysis):
     styles = _styles()
+    # The two formulas of mlcore.intensity.
+    if _smoke_detector_name(analysis, '') == _SMOKE_MAP_NAME:
+        score = 'combines how dense the smoke is with how large it is, in the picture or beside its vehicle'
+    else:
+        score = 'is the vehicle detector’s confidence multiplied by the plume’s size and darkness'
     text = (
         'This report was generated automatically by AutoSmokeGuard’s vehicle '
         'detection and smoke segmentation pipeline, without human review. It is '
         'intended as supporting evidence for further investigation, not as a '
         'legal certification of an emissions violation. Each smoke region’s '
-        'severity score (0-1) is the vehicle detector’s confidence multiplied '
-        'by the plume’s size and darkness; the bands (low / moderate / high) '
+        f'severity score (0-1) {score}; the bands (low / moderate / high) '
         'apply the boundaries configured in the system at the time of '
         'analysis, each boundary inclusive — see “Methodology &amp; '
         'Thresholds” above for the exact values used.'
@@ -1607,7 +1632,7 @@ def build_report(analysis, report_id, output_path):
     story.extend(_identified_vehicles_section(analysis))
     story.append(Spacer(1, 4 * mm))
     story.extend(_methodology_section(analysis))
-    story.extend(_disclaimer_section())
+    story.extend(_disclaimer_section(analysis))
 
     # mkstemp (not a bare uuid name) so the reservation is made by the
     # kernel with O_EXCL: two renderers can never pick the same scratch

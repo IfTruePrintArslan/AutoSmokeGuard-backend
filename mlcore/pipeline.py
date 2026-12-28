@@ -24,7 +24,14 @@ import cv2
 import numpy as np
 
 from .annotate import draw, save_frame
-from .config import DBNET_SHA256, SMOKE_SOURCE_CVER, MLConfig, device_string
+from .config import (
+    DBNET_SHA256,
+    SMOKE_SOURCE_CVER,
+    SMOKE_SOURCE_MAP,
+    UNIDENTIFIED_VEHICLE_TYPE,
+    MLConfig,
+    device_string,
+)
 from .detector import VehicleDetector
 from .intensity import (
     REFERENCE_FRAME_AREA,
@@ -44,7 +51,7 @@ from .plates.crops import CropBank, crop_quality, touches_image_edge, whole_plat
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperVehicles, resolve_helper_boxes
-from .tracking import VehicleTracker, persistent_tracks
+from .tracking import PersistenceRule, Track, VehicleTracker, mean_strength, persistent_tracks
 
 logger = logging.getLogger("asg.ml")
 
@@ -251,6 +258,12 @@ def smoke_blob_floor(frame_shape: Sequence[int] | None) -> float:
 # track counts as emitting only when all three of the following hold.  The
 # media is reported as smoking when at least one track does.
 #
+# A run on the smoke map has values of its own and one condition more, the mean
+# strength over the vehicle's strongest frames (MLConfig.smoke_map_min_*): its hits
+# are regions of any strength, not checked one by one.  For the same reason only the
+# vehicles that pass keep their smoke there; with the other sources a clip with one
+# such vehicle also keeps the single responses of the others.
+#
 #   MIN_SMOKE_TRACK_HITS      Firing observations on one vehicle.  Rejects
 #       the vehicle that fired once or twice while crossing a shadow.  At the
 #       default frame_sample_rate=5 on 15 fps footage, 4 hits is ~1.3 s.
@@ -347,8 +360,8 @@ MAX_CLEAN_CROP_ARTIFACTS = 80
 # a per-track CropBank (at most MLConfig.plate_crops_per_track crops per
 # vehicle, each at most crops.MAX_CROP_SIDE px on its long side).  After the
 # persistence decision, every tracked vehicle that ends up with a smoke region in the
-# result -- including one that failed the rule itself but kept its regions
-# because another vehicle passed it -- has its plate read from those crops.
+# result -- without the smoke map including one that failed the rule itself but kept
+# its regions because another vehicle passed it -- has its plate read from those crops.
 # Every other vehicle is "skipped".  Plate reading never changes or fails the
 # smoke analysis: any problem becomes plate_run {"status": "unavailable" |
 # "failed", "reason": ...} with every plate "skipped".
@@ -418,27 +431,31 @@ class _FrameAnalyzer:
     """Holds the per-run models and turns one frame into vehicle records.
 
     Smoke evidence comes from the shipped exhaust-ROI SmokeUNet path below,
-    unless :func:`_use_dbnet` has switched the analyzer to
-    :class:`mlcore.smoke_cver.CVerSource` (videos with verified DB-Net weights;
-    see :func:`_smoke_gate`).
+    unless the analyzer has been switched to a region source (see
+    :func:`_smoke_gate`): :class:`mlcore.smoke_map_source.MapSource` by
+    :func:`_use_smoke_map`, or :class:`mlcore.smoke_cver.CVerSource` by
+    :func:`_use_dbnet` (videos only).
     """
 
     def __init__(self, config: MLConfig) -> None:
         self.config = config
         self.detector = VehicleDetector(config)
         self.segmenter = SmokeSegmenter(config)
-        #: Set by :func:`_use_dbnet`; ``None`` keeps the shipped path.
+        #: The region source (smoke map or DB-Net); ``None`` keeps the shipped path.
         self.cver: Any = None
-        #: Exception class name if the DB-Net source failed during this run.
+        #: Exception class name if the region source failed during this run.
         self.cver_failure: str | None = None
-        #: Sampled frames seen so far (sets the DB-Net stride phase).
+        #: Sampled frames seen so far (sets the region source's stride phase).
         self._sampled = 0
-        #: Whether this run uses helper boxes (mlcore.smoke_helpers); set by :func:`_use_dbnet`.
+        #: Whether this run uses helper boxes (mlcore.smoke_helpers); set with the source.
         self.helper_boxes = False
         #: The last frame's helper boxes with their smoke; empty when they are not used.
         self.helper_vehicles: list[dict[str, Any]] = []
         #: Exception class name if the helper step failed; it is off from then on.
         self.helper_failure: str | None = None
+        #: Smoke of the last frame that belongs to no box, as a vehicle record: photos on the
+        #: smoke map only, and only when no box has smoke.
+        self.unidentified: dict[str, Any] | None = None
 
     def process(self, frame_bgr: np.ndarray) -> tuple[list[dict[str, Any]], np.ndarray]:
         """Detect vehicles in *frame_bgr* and segment smoke under each one.
@@ -449,7 +466,7 @@ class _FrameAnalyzer:
             artifact matches what the model saw).
         """
         # Counted before anything can fail, so a frame lost to an error does not
-        # shift which later frames run DB-Net (stride 2).
+        # shift which later frames the region source runs on (stride 2).
         seq = getattr(self, "_sampled", 0)
         self._sampled = seq + 1
         working = enhance(frame_bgr) if self.config.enhance else frame_bgr
@@ -457,32 +474,37 @@ class _FrameAnalyzer:
         use_helpers = (cver is not None and getattr(self, "helper_boxes", False)
                        and getattr(self, "helper_failure", None) is None)
         self.helper_vehicles = []
+        self.unidentified = None
         if use_helpers:
             detections, helpers = self.detector.detect_with_helpers(working, self.config.smoke_helper_min_conf)
         else:
             detections = self.detector.detect(working)
 
         if cver is not None:
-            # Video smoke source: DB-Net regions confirmed by SmokeUNet (mlcore.smoke_cver).
+            # Region source: the smoke map (mlcore.smoke_map_source) or, for videos,
+            # DB-Net regions confirmed by SmokeUNet (mlcore.smoke_cver).
             try:
                 smoke = cver.analyze(frame_bgr, working, detections, smoke_blob_floor(working.shape), index=seq)
+                if use_helpers:
+                    self._analyze_helpers(cver, frame_bgr, working, detections, helpers, seq)
+                if not smoke and not any(map(_has_smoke, self.helper_vehicles)):
+                    self.unidentified = cver.unidentified(frame_bgr, working)
             except Exception as exc:  # noqa: BLE001 - keep the frame's vehicles; fall back for the run
-                # e.g. GPU out of memory or a driver reset inside DB-Net or the
-                # confirmation.  Logged once: the source is dropped for the rest of
-                # the run and this frame continues on the shipped path below.
-                logger.warning("DB-Net smoke source failed on sampled frame %d (%s); the shipped exhaust-ROI "
-                               "path analyses this frame and the rest of the run.", seq, type(exc).__name__,
-                               exc_info=True)
+                # e.g. GPU out of memory or a driver reset inside one of its networks.
+                # Logged once: the source is dropped for the rest of the run and this
+                # frame continues on the shipped path below.
+                logger.warning("Smoke source (%s) failed on sampled frame %d (%s); the shipped exhaust-ROI "
+                               "path analyses this frame and the rest of the run.",
+                               getattr(cver, "label", "DB-Net"), seq, type(exc).__name__, exc_info=True)
                 self.cver = None
                 self.cver_failure = type(exc).__name__
+                self.helper_vehicles = []
             else:
                 records: list[dict[str, Any]] = []
                 for i, detection in enumerate(detections):
                     record = dict(detection)
                     record["smoke"] = smoke.get(i)
                     records.append(record)
-                if use_helpers:
-                    self._analyze_helpers(cver, frame_bgr, working, detections, helpers, seq)
                 return records, working
 
         # Crop every exhaust ROI first, then segment them in one batched
@@ -581,7 +603,10 @@ def analyze_media(
         project spec).  All paths are relative to *output_dir*.  Plate
         reading adds ``vehicles[i]["track_index"]``, ``identified_vehicles``
         (one entry per tracked vehicle, duplicates merged) and ``plate_run``;
-        see :func:`_read_plates` and :func:`_list_duplicates_once`.
+        see :func:`_read_plates` and :func:`_list_duplicates_once`.  Smoke in a
+        photo that belongs to no vehicle is a row of ``vehicles`` too, of type
+        ``UNIDENTIFIED_VEHICLE_TYPE`` with ``confidence`` and ``track_index``
+        ``None``; ``total_vehicles`` does not count it, ``total_smoke`` does.
 
     Raises:
         MLPipelineError: The media could not be opened/decoded, or the output
@@ -589,10 +614,10 @@ def analyze_media(
     """
     started = time.time()
     progress = _MonotonicProgress(progress_cb) if progress_cb is not None else None
-    # The smoke source of a video depends on how many frames it yields, which the
-    # probe can get wrong.  "probe": trust it; "no_probe": the probe said one
-    # frame but more came (redo, DB-Net allowed); "still": a DB-Net run yielded
-    # one frame (redo on the still-image path).  At most two redos.
+    # A video that yields a single frame is analysed like a photo, and the probe can
+    # get the number of frames wrong.  "probe": trust it; "no_probe": the probe said
+    # one frame but more came (redo as a video); "still": a video run yielded one
+    # frame (redo as a photo).  At most two redos.
     mode = _GATE_BY_PROBE
     while True:
         try:
@@ -607,7 +632,7 @@ _GATE_BY_PROBE, _GATE_IGNORE_PROBE, _GATE_STILL = "probe", "no_probe", "still"
 
 
 class _SingleFrameRerun(Exception):
-    """Internal: redo a video that yielded one processed frame on the still-image smoke path."""
+    """Internal: redo a video that yielded one processed frame the way a photo is analysed."""
 
 
 class _MultiFrameRerun(Exception):
@@ -690,7 +715,7 @@ def _analyze_media(
         expected_frames = max(1, min(cfg.max_frames, sampled or cfg.max_frames))
 
     # Which smoke source runs: decided once, before the scan.  A video that will
-    # yield a single sampled frame gets the still-image path (no multi-frame
+    # yield a single sampled frame is treated like a photo (no multi-frame
     # evidence); one that turns out to yield a single frame is redone below.
     if kind == "image" or gate_mode == _GATE_STILL:
         planned: int | None = 1
@@ -699,7 +724,9 @@ def _analyze_media(
     else:
         planned = _planned_frames(probe, cfg)
     smoke_gate = _smoke_gate(cfg, kind, planned)
-    if smoke_gate.ready:
+    if smoke_gate.status == SMOKE_STATUS_MAP:
+        _use_smoke_map(analyzer, smoke_gate)
+    elif smoke_gate.ready:
         _use_dbnet(analyzer, cfg, smoke_gate)
     cver_failure: tuple[str, int, int] | None = None
 
@@ -708,6 +735,8 @@ def _analyze_media(
     # -- main loop --------------------------------------------------------- #
     all_vehicles: list[dict[str, Any]] = []
     smoke_regions: list[dict[str, Any]] = []
+    # Smoke of a photo that belongs to no box; kept apart from the vehicles until the end.
+    unidentified: list[dict[str, Any]] = []
     # (interest_key, frame_index, timestamp, working_bgr, drawable_vehicles)
     #
     # The *un-annotated* frame is kept, not the annotated one.  Annotation now
@@ -740,7 +769,7 @@ def _analyze_media(
             continue
         finally:
             if cver_failure is None and getattr(analyzer, "cver_failure", None):
-                # (exception class, source frame index, frames processed before it on DB-Net)
+                # (exception class, source frame index, frames the source processed before it)
                 cver_failure = (str(analyzer.cver_failure), int(frame_index), frames_processed)
 
         frames_processed += 1
@@ -765,21 +794,23 @@ def _analyze_media(
             detection_confidences.append(float(vehicle["confidence"]))
             smoke = vehicle.get("smoke")
             if isinstance(smoke, Mapping):
-                record["smoke"] = {
-                    "mask_path": None,
-                    "intensity": smoke["intensity"],
-                    "severity": smoke["severity"],
-                    "confidence": smoke["confidence"],
-                    "area_ratio": smoke["area_ratio"],
-                    "opacity": smoke["opacity"],
-                    "mask_box": None,
-                }
+                record["smoke"] = _reported_smoke(smoke)
                 smoke_regions.append(record["smoke"])
                 if plate_bank is not None:
                     # The raw frame, not `working`: enhancement smears plate characters.
                     _offer_plate_crop(plate_bank, int(track_index), raw_frame, vehicle["bbox"])
             _write_vehicle_artifacts(record, vehicle, working, out_root, len(all_vehicles), budget)
             all_vehicles.append(record)
+
+        shown = vehicles
+        lone = getattr(analyzer, "unidentified", None)
+        if lone is not None:
+            record = {"vehicle_type": lone["vehicle_type"], "bounding_box": lone["bbox"], "confidence": None,
+                      "frame_number": int(frame_index), "timestamp_seconds": float(timestamp),
+                      "track_index": None, "crop_path": None, "smoke": _reported_smoke(lone["smoke"])}
+            _write_vehicle_artifacts(record, lone, working, out_root, len(all_vehicles), budget)
+            unidentified.append(record)
+            shown = [*vehicles, lone]
 
         if not segmenting_announced:
             _emit(progress_cb, 40, "segmenting")
@@ -797,12 +828,11 @@ def _analyze_media(
         # already been chosen.  This is the same allocation draw() used to make
         # here every time, minus the drawing, so it is strictly cheaper than
         # what it replaces.
-        interest = _frame_interest(vehicles)
-        if vehicles and (len(best_frames) < MAX_ANNOTATED_FRAMES or interest > best_frames[-1][0]):
-            slim = _drawable(vehicles)
-            if helper_vehicles is not None:  # which vehicle each is, for _discard_transient_smoke
-                for entry, track_index in zip(slim, track_ids):
-                    entry["track_index"] = int(track_index)
+        interest = _frame_interest(shown)
+        if shown and (len(best_frames) < MAX_ANNOTATED_FRAMES or interest > best_frames[-1][0]):
+            slim = _drawable(shown)
+            for entry, track_index in zip(slim, track_ids):  # which vehicle each is, for _discard_transient_smoke
+                entry["track_index"] = int(track_index)
             best_frames.append((interest, int(frame_index), float(timestamp), working.copy(), slim))
             # Sort worst-severity-first; ties break toward the earlier frame.
             best_frames.sort(key=lambda item: (item[0], -item[1]), reverse=True)
@@ -813,31 +843,38 @@ def _analyze_media(
                              raw_frame, working, out_root, {entry[1] for entry in best_frames})
 
         # The frame (and every mask taken from it) is no longer needed.
-        del raw_frame, working, vehicles
+        del raw_frame, working, vehicles, shown, lone
 
-    # DB-Net confirmation is multi-frame evidence, so the smoke source must fit the
-    # number of frames the video actually yielded, whatever the probe said:
-    # - DB-Net ran but only one frame came: redo on the still-image path;
-    # - the probe said one frame (still-image path) but more came: redo without
-    #   trusting the probe;
+    # One frame is judged differently from several: DB-Net confirmation is multi-frame
+    # evidence, and the smoke map can have other thresholds for a single look.  So the
+    # source must fit the number of frames the video actually yielded, whatever the
+    # probe said:
+    # - set up for several frames but only one came: redo as a photo;
+    # - the probe said one frame but more came: redo without trusting the probe;
     # - no frame at all: nothing ran, and the result says so.
-    probe_single = smoke_gate.status == SMOKE_STATUS_STILL and smoke_gate.reason == SMOKE_REASON_SINGLE_FRAME
-    if smoke_gate.ready and frames_processed == 1:
-        _remove_written_artifacts(all_vehicles, out_root)
+    # With the smoke map a redo is only needed when its thresholds differ (one_frame
+    # is None when they do not).
+    probe_single = smoke_gate.status == SMOKE_STATUS_STILL and kind != "image"
+    unfit = (smoke_gate.one_frame is False and frames_processed == 1
+             or smoke_gate.one_frame is True and frames_processed > 1 and gate_mode == _GATE_BY_PROBE)
+    if smoke_gate.ready and unfit:
+        _remove_written_artifacts(all_vehicles + unidentified, out_root)
         if helper_vehicles is not None:
             _remove_written_artifacts(helper_vehicles.records(), out_root)
-        raise _SingleFrameRerun
+        raise _SingleFrameRerun if frames_processed == 1 else _MultiFrameRerun
     if probe_single and gate_mode == _GATE_BY_PROBE and frames_processed > 1:
         unprobed = _smoke_gate(cfg, kind, None)
         if unprobed.ready:
             _remove_written_artifacts(all_vehicles, out_root)
             raise _MultiFrameRerun
-        # DB-Net could not have run either (no weights, smoke_source "unet", ...):
+        # DB-Net could not have run either (no weights, ...):
         # the shipped result stands; only the label changes to the real reason.
         smoke_gate = unprobed
         probe_single = False
     if (smoke_gate.ready or probe_single) and frames_processed == 0:
-        smoke_gate = _SmokeGate(SMOKE_STATUS_FALLBACK, SMOKE_REASON_NO_FRAMES, detector="none")
+        smoke_gate = _SmokeGate(SMOKE_STATUS_FALLBACK,
+                                SMOKE_REASON_NO_PICTURE if kind == "image" else SMOKE_REASON_NO_FRAMES,
+                                detector="none")
         cver_failure = None
 
     if not segmenting_announced:
@@ -846,7 +883,7 @@ def _analyze_media(
     # -- aggregation ------------------------------------------------------- #
     _emit(progress_cb, 75, "aggregating")
 
-    # Persistence confirmation.  See the MIN_SMOKE_TRACK_* block above: the
+    # Persistence confirmation.  See the "Persistence confirmation" block above: the
     # per-ROI responses collected in the loop are measurements, and this is
     # the step that decides whether they add up to an emission.
     #
@@ -856,16 +893,18 @@ def _analyze_media(
     # that yielded exactly one decodable frame.
     single_frame = frames_processed <= 1
     tracks = tracker.tracks
-    confirmed = persistent_tracks(
-        tracks, MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION,
-    )
+    persistence = _persistence_rule(cfg, smoke_gate)
+    confirmed = persistent_tracks(tracks, *persistence)
     transient = bool(smoke_regions) and not single_frame and not confirmed
+    # The smoke map's rule judges every vehicle by itself, the others' the clip.
+    vehicle_by_vehicle = smoke_gate.status == SMOKE_STATUS_MAP and not single_frame
     helper_report: dict[str, Any] | None = None
     helper_tracks: list[Any] = []
     same_vehicle: frozenset[int] = frozenset()
+    # In a single frame one response is all there can be, as for the normal boxes.
+    helper_rule = PersistenceRule(1, 1, 0.0) if single_frame else persistence
     if helper_vehicles is not None:
-        helper_tracks = helper_vehicles.confirm(
-            tracks, confirmed, (MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION))
+        helper_tracks = helper_vehicles.confirm(tracks, confirmed, helper_rule)
         same_vehicle = frozenset().union(*(t.vehicle_tracks for t in helper_tracks))
         _remove_unconfirmed_helpers(helper_vehicles, helper_tracks, out_root)
         helper_report = helper_vehicles.report(cfg.smoke_helper_min_conf, helper_tracks,
@@ -873,8 +912,11 @@ def _analyze_media(
     if helper_tracks:
         best_frames = helper_vehicles.annotate(best_frames, helper_tracks)
     discarded_regions = 0
-    if transient:
-        discarded_regions = _discard_transient_smoke(all_vehicles, best_frames, out_root, same_vehicle)
+    if transient or vehicle_by_vehicle:
+        keep = same_vehicle
+        if vehicle_by_vehicle:
+            keep = _with_duplicates(all_vehicles, keep.union(track.track_id for track in confirmed))
+        discarded_regions = _discard_transient_smoke(all_vehicles, best_frames, out_root, keep)
         smoke_regions = [r["smoke"] for r in all_vehicles if _has_smoke(r)]
     if helper_tracks:
         added = [record for track in helper_tracks for record in track.records]
@@ -887,6 +929,15 @@ def _analyze_media(
         del best_frames[MAX_ANNOTATED_FRAMES:]
         if plate_bank is not None:
             helper_vehicles.hand_over_plate_crops(plate_bank, helper_tracks)
+
+    # Smoke without a vehicle joins after everything that judges and counts vehicles: it is
+    # a finding, not a detected vehicle, so "0 vehicles, 1 smoke region" is a result.
+    total_vehicles = len(all_vehicles)
+    if single_frame:
+        all_vehicles = all_vehicles + unidentified
+        smoke_regions = smoke_regions + [r["smoke"] for r in unidentified]
+    else:
+        _remove_written_artifacts(unidentified, out_root)
 
     summary = aggregate(smoke_regions)
 
@@ -903,7 +954,7 @@ def _analyze_media(
     # discarded every frame's severity key has collapsed, so the sort degrades
     # to "most vehicles" and the preview shows the busiest frame rather than
     # the one that happened to hold the loudest rejected response.
-    if transient:
+    if transient or discarded_regions:
         best_frames.sort(key=lambda item: (_frame_interest(item[4]), -item[1]), reverse=True)
 
     annotated_paths: list[str] = []
@@ -949,7 +1000,7 @@ def _analyze_media(
     tracked_vehicles = len(tracks) + sum(not t.vehicle_tracks for t in helper_tracks)
     confirmed_vehicles = len(confirmed) + len({t.index for t in helper_tracks})
     result: dict[str, Any] = {
-        "total_vehicles": len(all_vehicles),
+        "total_vehicles": total_vehicles,
         "total_smoke": len(smoke_regions),
         "frames_processed": frames_processed,
         "avg_confidence": round(float(np.mean(detection_confidences)), 6) if detection_confidences else 0.0,
@@ -969,16 +1020,13 @@ def _analyze_media(
         # result dict, the selftest or an evaluation harness can see *why* a
         # clip was or was not confirmed without re-running the pipeline.
         "smoke_persistence": {
-            "rule": {
-                "min_hits": MIN_SMOKE_TRACK_HITS,
-                "min_run": MIN_SMOKE_TRACK_RUN,
-                "min_fraction": MIN_SMOKE_TRACK_FRACTION,
-            },
+            "rule": persistence.as_dict(),
             "applied": not single_frame,
             "tracked_vehicles": tracked_vehicles,
             "confirmed_vehicles": confirmed_vehicles,
             "discarded_regions": discarded_regions,
-            "confirmed": [track.as_dict() for track in confirmed] + [t.as_dict() for t in helper_tracks],
+            "confirmed": ([{**track.as_dict(), **_strength(track, persistence)} for track in confirmed]
+                          + [{**t.as_dict(), **_strength(t.track, helper_rule)} for t in helper_tracks]),
             # Only in a run that uses helper boxes (mlcore.smoke_helpers).
             **({"helper_boxes": helper_report} if helper_report is not None else {}),
         },
@@ -1004,13 +1052,26 @@ def _analyze_media(
     return result
 
 
+def _reported_smoke(smoke: Mapping[str, Any]) -> dict[str, Any]:
+    """What the result says about a detection's *smoke*; the mask file is filled in when it is written."""
+    return {
+        "mask_path": None,
+        "intensity": smoke["intensity"],
+        "severity": smoke["severity"],
+        "confidence": smoke["confidence"],
+        "area_ratio": smoke["area_ratio"],
+        "opacity": smoke["opacity"],
+        "mask_box": None,
+    }
+
+
 def _drawable(vehicles: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The subset of a frame's detections that :func:`mlcore.annotate.draw` reads.
 
     Annotation is deferred until the persistence verdict is known, so a frame
     on the shortlist has to be carried past the end of its iteration.  Carrying
     the analyzer's own records would pin the full feature dicts and the
-    float32 probability maps; this keeps the four fields ``draw`` touches and
+    float32 probability maps; this keeps the fields ``draw`` touches and
     downcasts the mask to ``uint8`` (which ``overlay_mask`` accepts natively),
     for a quarter of the bytes.
     """
@@ -1034,8 +1095,26 @@ def _drawable(vehicles: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "severity": smoke.get("severity"),
                 "intensity": smoke.get("intensity"),
             }
+            if smoke.get("mask_threshold"):   # a smoke map region has its own cut-off
+                entry["smoke"]["mask_threshold"] = smoke["mask_threshold"]
         slim.append(entry)
     return slim
+
+
+def _with_duplicates(records: Sequence[Mapping[str, Any]], tracks: frozenset[int]) -> frozenset[int]:
+    """*tracks*, and every other track with smoke that is one of their vehicles boxed twice (:mod:`mlcore.listing`).
+
+    A region goes to one of the two boxes, not always to the same one, so the second track
+    can fall short of the persistence rule.  Without its smoke it would be listed beside the
+    first as a clean vehicle.
+    """
+    try:
+        listed_as = duplicate_tracks(records, {}, single_frame=False)
+    except Exception:  # noqa: BLE001 - the listing must never fail the analysis
+        logger.warning("Could not look for duplicate vehicles.", exc_info=True)
+        return tracks
+    first = {listed_as.get(track, track) for track in tracks}
+    return tracks.union(first, (track for track, survivor in listed_as.items() if survivor in first))
 
 
 def _discard_transient_smoke(
@@ -1044,11 +1123,11 @@ def _discard_transient_smoke(
     out_root: Path,
     keep: frozenset[int] = frozenset(),
 ) -> int:
-    """Strip smoke from a run no tracked vehicle sustained it on.
+    """Strip the smoke that no tracked vehicle sustained: from the whole run, or from all but *keep*.
 
-    The per-ROI responses were real measurements, but the media-level rule
+    The per-ROI responses were real measurements, but the persistence rule
     (see the ``MIN_SMOKE_TRACK_*`` block) has judged them transient, so the
-    run reports no smoke.  Everything downstream is kept consistent with that
+    run does not report them.  Everything downstream is kept consistent with that
     single decision rather than each consumer re-deriving it:
 
     * the vehicle records lose their ``smoke`` mapping, so ``total_smoke``,
@@ -1062,13 +1141,16 @@ def _discard_transient_smoke(
       a crop is a picture of a vehicle and stays valid either way.
 
     Vehicles whose ``track_index`` is in *keep* (confirmed with the help of helper
-    boxes, :mod:`mlcore.smoke_helpers`) are left alone, as are helper boxes.
+    boxes, :mod:`mlcore.smoke_helpers`, or with the smoke map by themselves) are left
+    alone, as are helper boxes.
 
     Returns:
         How many regions were discarded.
     """
     discarded = 0
-    removed: set[str] = set()
+    # A stride-2 carried record shares its source frame's PNG (mlcore.smoke_cver): a file is
+    # deleted once, and not at all if a vehicle that keeps its smoke uses it too.
+    settled = {str(r["smoke"]["mask_path"]) for r in records if _has_smoke(r) and r.get("track_index") in keep}
     for record in records:
         smoke = record.get("smoke")
         if not isinstance(smoke, Mapping) or record.get("track_index") in keep:
@@ -1076,10 +1158,9 @@ def _discard_transient_smoke(
         discarded += 1
         record["smoke"] = None
         mask_path = smoke.get("mask_path")
-        # A stride-2 carried record shares its source frame's PNG (mlcore.smoke_cver).
-        if not mask_path or str(mask_path) in removed:
+        if not mask_path or str(mask_path) in settled:
             continue
-        removed.add(str(mask_path))
+        settled.add(str(mask_path))
         try:
             (out_root / str(mask_path)).unlink()
         except OSError as exc:
@@ -1225,19 +1306,25 @@ def _plate_gate(cfg: MLConfig) -> _PlateGate:
 
 
 # --------------------------------------------------------------------------- #
-# Smoke source: DB-Net-confirmed for videos, shipped path otherwise
+# Smoke source: the smoke map, else DB-Net-confirmed for videos, else the shipped path
 #
-# Videos use DB-Net smoke regions confirmed by the SmokeUNet (mlcore.smoke_cver;
-# the evaluation behind it is cited on MLConfig.smoke_source).  A single still
-# image always uses the shipped exhaust-ROI SmokeUNet path: the new path's
-# evidence is multi-frame confirmation and it has no validation on stills.  When
-# the DB-Net weights are missing or fail their sha256 pin, every media uses the
-# shipped path and ``result["smoke_source"]`` says why -- like ``plate_run``.
+# 1. The smoke map (mlcore.smoke_map_source), for photos and videos.
+# 2. When its weights are missing, fail their sha256 pins or do not load: videos use
+#    DB-Net smoke regions confirmed by the SmokeUNet (mlcore.smoke_cver; the
+#    evaluation behind it is cited in MLConfig).  A single still image then uses the
+#    shipped exhaust-ROI SmokeUNet path: DB-Net's evidence is multi-frame
+#    confirmation and it has no validation on stills.
+# 3. Without DB-Net's weights as well, every media uses the shipped path.
 #
-# On an Apple GPU the DB-Net path also uses helper boxes (mlcore.smoke_helpers; the
-# evaluation is cited on MLConfig.smoke_helper_boxes).  ``result["smoke_helper_boxes"]``
-# says whether a run did.
+# ``result["smoke_source"]`` says which one ran and why the better ones did not --
+# like ``plate_run``.  A source that fails in the middle of a run is replaced by the
+# shipped path.  ``MLConfig.smoke_source`` can start the list at 2 or 3.
+#
+# Helper boxes (mlcore.smoke_helpers) go with the smoke map on every device and with
+# DB-Net on an Apple GPU (the evaluation is cited on MLConfig.smoke_helper_boxes).
+# ``result["smoke_helper_boxes"]`` says whether a run used them.
 # --------------------------------------------------------------------------- #
+SMOKE_STATUS_MAP = "smoke_map"
 SMOKE_STATUS_DBNET = "dbnet_confirmed"
 SMOKE_STATUS_STILL = "still_image"
 SMOKE_STATUS_OFF = "off"
@@ -1245,9 +1332,12 @@ SMOKE_STATUS_FALLBACK = "fallback"
 SMOKE_REASON_STILL = ("single still image: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame "
                       "evidence and has no validation on stills)")
 SMOKE_REASON_NO_FRAMES = "no frame of the video could be processed, so no smoke detector ran"
+SMOKE_REASON_NO_PICTURE = "the picture could not be processed, so no smoke detector ran"
 SMOKE_REASON_SINGLE_FRAME = ("video with a single sampled frame: SmokeUNet exhaust-ROI path, as for a still image "
                              "(DB-Net confirmation is multi-frame evidence)")
 SMOKE_REASON_OFF = "smoke_source is 'unet': SmokeUNet exhaust-ROI path for all media"
+#: Followed by why: the end of the reason of a run that should have used the smoke map and could not.
+SMOKE_REASON_NO_MAP = "smoke map not used: "
 
 
 @dataclass(frozen=True)
@@ -1261,14 +1351,22 @@ class _SmokeGate:
     grid_fn: Callable[[np.ndarray], np.ndarray] | None = None
     #: Overrides the reported detector (``"none"``: no frame was analysed).
     detector: str | None = None
-    #: The run uses helper boxes and their confirmation threshold; never without DB-Net.
+    #: The run uses helper boxes; never on the shipped path.
     helper_boxes: bool = False
+    #: Set up for a single frame (``True``) or for several (``False``); ``None``: the same for both.
+    one_frame: bool | None = False
+    #: The smoke map's analyser for this media.  Made with the gate, so that an error in
+    #: it picks the next source instead of ending the analysis.
+    source: Any = None
 
     @property
     def ready(self) -> bool:
         return self.grid_fn is not None
 
     def as_result(self) -> dict[str, Any]:
+        if self.status == SMOKE_STATUS_MAP:
+            return {"status": self.status, "detector": "dinov3_smoke_map", "reason": self.reason,
+                    "dbnet_stride": None, "smoke_map_stride": self.stride}
         detector = self.detector or ("dbnet+smokeunet" if self.ready else "smokeunet_exhaust_roi")
         return {
             "status": self.status,
@@ -1279,11 +1377,17 @@ class _SmokeGate:
 
 
 def _smoke_gate(cfg: MLConfig, kind: str, planned_frames: int | None = None) -> _SmokeGate:
-    """Decide the smoke source for one media; loads DB-Net once per process.  Never raises.
+    """Decide the smoke source for one media; loads its network once per process.  Never raises.
 
     *planned_frames* is how many frames the video will yield (``None``: unknown);
-    one or fewer gets the still-image path.
+    one or fewer is treated like a photo.
     """
+    if cfg.smoke_source == SMOKE_SOURCE_MAP:
+        gate = _smoke_map_gate(cfg, kind == "image" or (planned_frames is not None and planned_frames <= 1))
+        if gate.ready:
+            return gate
+        instead = _smoke_gate(replace(cfg, smoke_source=SMOKE_SOURCE_CVER), kind, planned_frames)
+        return replace(instead, reason="; ".join(filter(None, (instead.reason, SMOKE_REASON_NO_MAP + gate.reason))))
     if cfg.smoke_source != SMOKE_SOURCE_CVER:
         return _SmokeGate(SMOKE_STATUS_OFF, SMOKE_REASON_OFF)
     if kind == "image":
@@ -1313,13 +1417,58 @@ def _smoke_gate(cfg: MLConfig, kind: str, planned_frames: int | None = None) -> 
     def grid_fn(raw: np.ndarray) -> np.ndarray:
         return predict_grid(net, raw, device)
 
-    # A vehicle threshold at or below the helpers' own leaves no box to help with; for the
-    # upper limit see MAX_VEHICLE_THRESHOLD.  Without helper boxes the confirmation must
-    # not get stricter either.
-    helper_boxes = (resolve_helper_boxes(cfg.smoke_helper_boxes, device)
-                    and cfg.smoke_helper_min_conf < cfg.conf_threshold <= MAX_VEHICLE_THRESHOLD)
+    # Without helper boxes the confirmation must not get stricter either (_use_dbnet).
+    helper_boxes = resolve_helper_boxes(cfg.smoke_helper_boxes, device) and _room_for_helpers(cfg)
     return _SmokeGate(SMOKE_STATUS_DBNET, "", resolve_stride(cfg.dbnet_stride, device), device_string(device),
                       grid_fn, helper_boxes=helper_boxes)
+
+
+def _room_for_helpers(cfg: MLConfig) -> bool:
+    """A vehicle threshold at or below the helpers' own leaves no box to help with; for the
+    upper limit see MAX_VEHICLE_THRESHOLD."""
+    return cfg.smoke_helper_min_conf < cfg.conf_threshold <= MAX_VEHICLE_THRESHOLD
+
+
+def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
+    """The smoke map if its weights verify and load, else a gate that is not ready and says why."""
+    try:
+        from .smoke_cver import resolve_stride  # noqa: PLC0415
+        from .smoke_map import load_smoke_map, predict_map  # noqa: PLC0415
+        from .smoke_map_source import MapSource  # noqa: PLC0415
+
+        device = cfg.torch_device()
+        net, reason = load_smoke_map(cfg.smoke_map_backbone, cfg.smoke_map_head, device)
+        if net is None:
+            logger.info("Smoke map unavailable, next smoke source: %s", reason)
+            return _SmokeGate(SMOKE_STATUS_FALLBACK, reason)
+
+        def grid_fn(raw: np.ndarray) -> np.ndarray:
+            return predict_map(net, raw, device)
+
+        stride = resolve_stride(cfg.smoke_map_stride, device)
+        same = cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
+        return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
+                          helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
+                          one_frame=None if same else one_frame,
+                          source=MapSource(cfg, grid_fn, stride, one_frame))
+    except Exception as exc:  # noqa: BLE001 - the next source must still run
+        logger.warning("Smoke map check failed; using the next smoke source.", exc_info=True)
+        return _SmokeGate(SMOKE_STATUS_FALLBACK, f"smoke map check failed ({type(exc).__name__})")
+
+
+def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
+    """What a vehicle in a video needs to count as smoking; the smoke map has its own values."""
+    if gate.status == SMOKE_STATUS_MAP:
+        return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
+                               cfg.smoke_map_min_strength, cfg.smoke_map_strength_frames)
+    return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
+
+
+def _strength(track: Track, rule: PersistenceRule) -> dict[str, float]:
+    """The number the strength condition of *rule* judged *track* by, for the result; empty where it is not asked."""
+    if rule.min_strength <= 0 or not track.strengths:
+        return {}
+    return {"strength": round(mean_strength(track.strengths, rule.strength_frames), 6)}
 
 
 def _planned_frames(probe: Mapping[str, Any], cfg: MLConfig) -> int | None:
@@ -1336,27 +1485,30 @@ def _planned_frames(probe: Mapping[str, Any], cfg: MLConfig) -> int | None:
 
 
 def _smoke_source_result(gate: _SmokeGate, failure: tuple[str, int, int] | None) -> dict[str, Any]:
-    """``result["smoke_source"]``; a DB-Net failure during the run turns it into a fallback."""
+    """``result["smoke_source"]``; a failure of the source during the run turns it into a fallback."""
     if failure is None:
         return gate.as_result()
     name, frame_index, earlier = failure
+    source = "the smoke map" if gate.status == SMOKE_STATUS_MAP else "DB-Net"
     if earlier:
         rest = (f"that frame and the rest used the SmokeUNet exhaust-ROI path, the {earlier} earlier "
-                f"frame{'s' if earlier != 1 else ''} DB-Net")
+                f"frame{'s' if earlier != 1 else ''} {source}")
     else:
         rest = "it was the first frame, so the whole run used the SmokeUNet exhaust-ROI path"
     return {
         "status": SMOKE_STATUS_FALLBACK,
         "detector": "smokeunet_exhaust_roi",
-        "reason": f"DB-Net failed during the run ({name}) at frame {frame_index}; {rest}",
+        # gate.reason: why a better source had not been used in the first place.
+        "reason": "; ".join(filter(None, (
+            f"{source} failed during the run ({name}) at frame {frame_index}; {rest}", gate.reason))),
         "dbnet_stride": None,
     }
 
 
-def _helper_boxes_result(gate: _SmokeGate, dbnet_failure: tuple[str, int, int] | None,
+def _helper_boxes_result(gate: _SmokeGate, source_failure: tuple[str, int, int] | None,
                          helper_failure: str | None) -> dict[str, Any]:
     """``result["smoke_helper_boxes"]``: ``used``, and the error (class name) that stopped them part-way, if any."""
-    used = gate.helper_boxes and (dbnet_failure is None or dbnet_failure[2] > 0)
+    used = gate.helper_boxes and (source_failure is None or source_failure[2] > 0)
     return {"used": used, "failure": helper_failure if used else None}
 
 
@@ -1369,6 +1521,12 @@ def _remove_written_artifacts(records: Sequence[Mapping[str, Any]], out_root: Pa
                     (out_root / str(rel)).unlink(missing_ok=True)
                 except OSError as exc:
                     logger.warning("Could not remove %s: %s", rel, exc)
+
+
+def _use_smoke_map(analyzer: Any, gate: _SmokeGate) -> None:
+    """Switch one run's frame analyzer to the regions of the smoke map."""
+    analyzer.helper_boxes = gate.helper_boxes
+    analyzer.cver = gate.source
 
 
 def _use_dbnet(analyzer: Any, cfg: MLConfig, gate: _SmokeGate) -> None:
@@ -1695,7 +1853,9 @@ def _write_vehicle_artifacts(
     smoke = record.get("smoke")
     smoking = smoke is not None
 
-    if smoking:
+    if record.get("vehicle_type") == UNIDENTIFIED_VEHICLE_TYPE:
+        allowed = False                 # there is no vehicle to cut out
+    elif smoking:
         allowed = budget.smoke_crops < MAX_SMOKE_CROP_ARTIFACTS
     else:
         allowed = budget.clean_crops < MAX_CLEAN_CROP_ARTIFACTS
@@ -1713,7 +1873,7 @@ def _write_vehicle_artifacts(
         except (OSError, KeyError, cv2.error) as exc:
             logger.warning("Could not write vehicle crop for frame %s: %s", frame_index, exc)
 
-    # A region carried over from the previous DB-Net frame (stride 2,
+    # A region carried over from the previous analysed frame (stride 2,
     # mlcore.smoke_cver) wrote its mask PNG on that frame; no second copy.
     source_smoke = detection.get("smoke") or {}
     if smoking and source_smoke.get("carried"):
@@ -1735,7 +1895,7 @@ def _write_vehicle_artifacts(
             smoke["mask_path"] = _relative(target, out_root)
             smoke["mask_box"] = _mask_box(detection, mask_u8, frame)
             budget.masks += 1
-            if source_smoke.get("source") == "dbnet_confirmed" and isinstance(detection.get("smoke"), dict):
+            if source_smoke.get("source") and isinstance(detection.get("smoke"), dict):
                 # remembered on the analyzer's record, which stride-2 carry-over copies
                 detection["smoke"]["_mask_artifact"] = (smoke["mask_path"], smoke["mask_box"])
         except (OSError, cv2.error) as exc:
@@ -1794,7 +1954,7 @@ def warmup(config: MLConfig | None = None) -> dict[str, Any]:
     segmenter = SmokeSegmenter(cfg)
     detector_ready = detector.warmup()
     segmenter_ready = segmenter.warmup()
-    smoke_gate = _smoke_gate(cfg, "video")  # loads and warms DB-Net when it is usable
+    smoke_gate = _smoke_gate(cfg, "video")  # loads and warms the smoke map, or DB-Net in its place
 
     info = {
         "device": device_string(cfg.torch_device()),

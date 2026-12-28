@@ -42,6 +42,7 @@ from .models import (
     public_severity,
     STATUS_CHOICES,
     VEHICLE_TYPE_CHOICES,
+    VEHICLE_UNIDENTIFIED,
     PLATE_READ,
     PLATE_SKIPPED,
     PLATE_SOURCE_CHOICES,
@@ -183,8 +184,16 @@ class DetectedVehicleSerializer(serializers.ModelSerializer):
     ``smoke_regions`` is read through ``list(...)`` so a prefetched cache is
     used as-is.  Calling ``.first()`` would issue a fresh query per vehicle
     and reintroduce the N+1 the detail view's ``prefetch_related`` removes.
+
+    Smoke in a photo that belongs to no detected vehicle comes as a row of
+    type ``unidentified`` ("Vehicle not identified"), around the smoke instead
+    of a vehicle: ``confidence``, ``crop_path`` and ``identified_vehicle_id``
+    are ``null``, and ``total_vehicles`` does not count it.
     """
 
+    vehicle_type_label = serializers.CharField(source='get_vehicle_type_display',
+                                               read_only=True)
+    confidence = serializers.SerializerMethodField()
     bounding_box = BoundingBoxSerializer(read_only=True)
     crop_path = serializers.SerializerMethodField()
     smoke = serializers.SerializerMethodField()
@@ -195,8 +204,12 @@ class DetectedVehicleSerializer(serializers.ModelSerializer):
         model = DetectedVehicle
         fields = ('vehicle_id', 'vehicle_type', 'bounding_box', 'confidence',
                   'frame_number', 'timestamp_seconds', 'crop_path', 'smoke',
-                  'identified_vehicle_id')
+                  'identified_vehicle_id', 'vehicle_type_label')
         read_only_fields = fields
+
+    def get_confidence(self, vehicle) -> float | None:
+        """Detector confidence, 0-1; ``null`` when no detected vehicle is behind the row."""
+        return None if vehicle.vehicle_type == VEHICLE_UNIDENTIFIED else vehicle.confidence
 
     def get_crop_path(self, vehicle) -> str | None:
         """URL of the cropped vehicle JPEG, or ``null``."""

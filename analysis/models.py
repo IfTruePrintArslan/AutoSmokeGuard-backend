@@ -146,6 +146,11 @@ TERMINAL_REPORT_STATUSES = frozenset(
     {REPORT_READY, REPORT_FAILED, REPORT_SKIPPED},
 )
 
+#: Smoke in a photo that belongs to no vehicle the detector found (mlcore's
+#: ``UNIDENTIFIED_VEHICLE_TYPE``).  Such a ``DetectedVehicle`` row carries a smoke
+#: region but is no detected vehicle: no count or average includes it.
+VEHICLE_UNIDENTIFIED = 'unidentified'
+
 VEHICLE_TYPE_CHOICES = (
     ('car', 'Car'),
     ('truck', 'Truck'),
@@ -153,6 +158,7 @@ VEHICLE_TYPE_CHOICES = (
     ('motorcycle', 'Motorcycle'),
     # Known only from low-confidence boxes (mlcore.smoke_helpers): type not certain.
     ('vehicle', 'Vehicle'),
+    (VEHICLE_UNIDENTIFIED, 'Vehicle not identified'),
 )
 
 
@@ -538,7 +544,8 @@ class SmokeRegion(models.Model):
     One segmented exhaust-smoke region belonging to a detected vehicle.
 
     ``intensity`` is the scalar the severity banding is derived from
-    (``mlcore.intensity.severity_score``); the thresholds that turned it into
+    (``map_severity_score`` of ``mlcore.intensity`` with the smoke map,
+    ``severity_score`` without); the thresholds that turned it into
     ``severity`` are the ones recorded in the parent analysis's
     ``settings_snapshot``, so historical reports stay explainable after an
     admin retunes the system.  Rows written before system_config migration
@@ -571,8 +578,8 @@ class SmokeRegion(models.Model):
                   'in pixels. Null for rows saved before this was recorded.',
     )
     intensity = models.FloatField(
-        help_text='Severity score, 0-1: detector confidence x (0.6 x plume '
-                  'size + 0.4 x plume darkness). The severity bands apply to '
+        help_text='Severity score, 0-1: grows with the size of the plume and '
+                  'with how dense or dark it is. The severity bands apply to '
                   'this value.',
     )
     severity = models.CharField(max_length=10, choices=SEVERITY_CHOICES)

@@ -28,7 +28,6 @@ resolution).  Output: P(smoke) per 16x16 input block.
 
 from __future__ import annotations
 
-import hashlib
 import io
 import logging
 import math
@@ -43,6 +42,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
 
+from . import weights
+from .weights import PinnedFile
+
 logger = logging.getLogger("asg.ml")
 
 REF_W, REF_H, BLOCK = 960, 540, 16
@@ -51,7 +53,6 @@ _STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 _LOCK = threading.Lock()
 _NETS: dict[tuple[str, str], "DBNet"] = {}
-_SHA_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 class DBNet(nn.Module):
@@ -86,53 +87,15 @@ def input_size(h: int, w: int) -> tuple[int, int]:
     return max(BLOCK, int(round(w * s / BLOCK)) * BLOCK), max(BLOCK, int(round(h * s / BLOCK)) * BLOCK)
 
 
-def file_sha256(path: Path) -> str:
-    """sha256 of *path*, cached by (path, size, mtime) so a worker hashes it once."""
-    st = path.stat()
-    key = (str(path), int(st.st_size), int(st.st_mtime_ns))
-    if key not in _SHA_CACHE:
-        digest = hashlib.sha256()
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                digest.update(chunk)
-        _SHA_CACHE[key] = digest.hexdigest()
-    return _SHA_CACHE[key]
-
-
-def _not_found(p: Path) -> str:
-    # Valid on a developer machine and inside the container alike.
-    return f"DB-Net weights not found ({p.name}); fetch them with: python tools/fetch_dbnet.py"
+def _pinned(path: str | Path, expected_sha256: str) -> PinnedFile:
+    return PinnedFile("DB-Net weights", Path(path), expected_sha256, "fetch them with: python tools/fetch_dbnet.py")
 
 
 def dbnet_status(path: str | Path | None, expected_sha256: str) -> tuple[bool, str]:
     """``(usable, reason)`` for a DB-Net checkpoint; never raises."""
     if not path:
         return False, "no DB-Net weights path configured"
-    p = Path(path)
-    try:
-        if not p.is_file():
-            return False, _not_found(p)
-        sha = file_sha256(p)
-    except OSError as exc:
-        return False, f"DB-Net weights unreadable ({type(exc).__name__})"
-    if sha != expected_sha256:
-        return False, f"DB-Net weights failed the sha256 check (got {sha[:12]}...)"
-    return True, ""
-
-
-def _read_verified(p: Path, expected_sha256: str) -> tuple[bytes | None, str]:
-    """The checkpoint's bytes if they hash to the pin -- read once, so what is
-    checked is exactly what gets loaded."""
-    try:
-        if not p.is_file():
-            return None, _not_found(p)
-        data = p.read_bytes()
-    except OSError as exc:
-        return None, f"DB-Net weights unreadable ({type(exc).__name__})"
-    sha = hashlib.sha256(data).hexdigest()
-    if sha != expected_sha256:
-        return None, f"DB-Net weights failed the sha256 check (got {sha[:12]}...)"
-    return data, ""
+    return _pinned(path, expected_sha256).status()
 
 
 def load_dbnet(path: str | Path | None, expected_sha256: str, device: torch.device) -> tuple[DBNet | None, str]:
@@ -145,7 +108,7 @@ def load_dbnet(path: str | Path | None, expected_sha256: str, device: torch.devi
         net = _NETS.get(key)
         if net is not None and dbnet_status(p, expected_sha256)[0]:
             return net, ""
-        data, reason = _read_verified(p, expected_sha256)
+        data, reason = _pinned(p, expected_sha256).read()
         if data is None:
             _NETS.pop(key, None)
             return None, reason
@@ -178,7 +141,7 @@ def clear_cache() -> None:
     """Forget loaded networks and file hashes (tests)."""
     with _LOCK:
         _NETS.clear()
-        _SHA_CACHE.clear()
+        weights.clear_cache()
 
 
 def describe() -> dict[str, Any]:

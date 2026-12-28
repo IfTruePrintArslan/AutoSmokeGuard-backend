@@ -61,6 +61,7 @@ from .models import (
     STATUS_PENDING,
     STATUS_QUEUED,
     STATUS_RUNNING,
+    VEHICLE_UNIDENTIFIED,
     AnalysisResult,
     DetectedVehicle,
 )
@@ -875,7 +876,8 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
     # -- per-day vehicle detections (2 queries) ---------------------------
     # ``detections`` is VEHICLES, not analyses: the sum of ``total_vehicles``
     # over the user's DONE analyses created that day.  ``high`` is in the same
-    # unit: vehicles carrying at least one high-severity smoke region.
+    # unit: vehicles carrying at least one high-severity smoke region, so smoke
+    # without a vehicle is in neither.
     vehicles_per_day = {}
     done_in_series = owned.filter(status=STATUS_DONE, created_at__gte=start,
                                   created_at__lt=window_end)
@@ -888,6 +890,7 @@ def dashboard_stats(user, days=DASHBOARD_DAYS_DEFAULT):
         DetectedVehicle.objects.filter(
             analysis__in=done_in_series,
             smoke_regions__severity=SEVERITY_HIGH)
+        .exclude(vehicle_type=VEHICLE_UNIDENTIFIED)
         .annotate(day=TruncDate('analysis__created_at'))
         .values('day')
         .annotate(vehicles=Count('pk', distinct=True))

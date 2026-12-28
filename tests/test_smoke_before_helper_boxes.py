@@ -158,7 +158,8 @@ def analyse(monkeypatch, tmp_path, clip, device, **config):
     monkeypatch.setattr(dbnet, 'predict_grid', lambda net, raw, device: ScriptedNetworks.grid(raw))
     path = scripted_clip(monkeypatch, tmp_path, CLIPS[clip]())
     out = Path(tmp_path) / 'out'
-    result = json.loads(json.dumps(P.analyze_media(path, out, MLConfig(enhance=False, plate_enabled=False, **config))))
+    cfg = MLConfig(enhance=False, plate_enabled=False, smoke_source='cver', **config)
+    result = json.loads(json.dumps(P.analyze_media(path, out, cfg)))
     for timing_or_place in ('elapsed_seconds', 'device'):
         result.pop(timing_or_place)
     result['plate_run'].pop('elapsed_s')

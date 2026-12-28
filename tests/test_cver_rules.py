@@ -47,10 +47,9 @@ def det(x0, y0, x1, y1, conf=0.9):
 # configuration: the evaluated operating point is what ships
 # --------------------------------------------------------------------------- #
 def test_shipped_operating_point_is_the_evaluated_one(monkeypatch):
-    for name in ('ASG_SMOKE_SOURCE', 'ASG_DBNET_STRIDE', 'ASG_DBNET_WEIGHTS'):
+    for name in ('ASG_DBNET_STRIDE', 'ASG_DBNET_WEIGHTS'):
         monkeypatch.delenv(name, raising=False)
     cfg = MLConfig().validate()
-    assert cfg.smoke_source == 'cver'
     assert cfg.dbnet_stride == 'auto'
     assert (cfg.cver_block_threshold, cfg.cver_min_blocks, cfg.cver_match_distance_px) == (0.4, 2, 150.0)
     assert (cfg.cver_above_rise, cfg.cver_above_side) == (1.0, 0.25)
@@ -67,7 +66,8 @@ def test_environment_overrides_and_bad_values(monkeypatch):
     monkeypatch.delenv('ASG_SMOKE_SOURCE')
     monkeypatch.setenv('ASG_DBNET_STRIDE', 'every-third')
     cfg = MLConfig(smoke_source='nonsense').validate()
-    assert cfg.smoke_source == 'cver' and cfg.dbnet_stride == 'auto'
+    assert cfg.smoke_source == 'smoke_map' and cfg.dbnet_stride == 'auto'
+    assert MLConfig(smoke_source='cver').validate().smoke_source == 'cver'
 
 
 # --------------------------------------------------------------------------- #

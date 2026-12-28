@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 
 from mlcore import pipeline as P
+from mlcore.config import MLConfig
 from mlcore.tracking import (
     TRACK_IOU_THRESHOLD,
     Track,
@@ -92,7 +93,11 @@ class StubAnalyzer:
 
 
 def run_pipeline(monkeypatch, tmp_path, script, kind='video'):
-    """Drive the real :func:`analyze_media` over a scripted detection stream."""
+    """Drive the real :func:`analyze_media` over a scripted detection stream.
+
+    On the exhaust-ROI source, whatever weights are installed: the smoke map has a rule
+    of its own (``test_smoke_map_rule.py``).
+    """
     StubAnalyzer.script = script
     monkeypatch.setattr(P, '_FrameAnalyzer', StubAnalyzer)
 
@@ -113,7 +118,7 @@ def run_pipeline(monkeypatch, tmp_path, script, kind='video'):
         source = tmp_path / 'still.jpg'
     source.write_bytes(b'not really media; every decoder is stubbed out')
 
-    return P.analyze_media(source, tmp_path / 'out')
+    return P.analyze_media(source, tmp_path / 'out', MLConfig(smoke_source='unet'))
 
 
 def smoking_for(frames, hits, start=0, step=1, x=50):

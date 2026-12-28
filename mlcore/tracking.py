@@ -56,15 +56,18 @@ their outcomes.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 __all__ = [
     "TRACK_IOU_THRESHOLD",
     "TRACK_MAX_MISSED_FRAMES",
+    "PersistenceRule",
     "Track",
     "VehicleTracker",
     "iou",
+    "mean_strength",
     "track_is_persistent",
 ]
 
@@ -79,6 +82,9 @@ TRACK_IOU_THRESHOLD = 0.3
 #: again.  One: a vehicle briefly occluded, or missed by the detector for a
 #: single frame, is still the same vehicle.  Beyond that it starts a new track.
 TRACK_MAX_MISSED_FRAMES = 1
+
+#: Probabilities are kept this far from 0 and 1 before their logit is taken.
+_LOGIT_MARGIN = 1e-6
 
 
 def iou(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
@@ -110,8 +116,8 @@ def iou(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
 class Track:
     """One vehicle followed across sampled frames, and its smoke history.
 
-    Only counters are retained.  Nothing here holds a frame, a crop or a mask,
-    so a 300-frame clip with a hundred vehicles costs a few kilobytes.
+    Only counters, and one number per hit, are retained.  Nothing here holds a frame,
+    a crop or a mask, so a 300-frame clip with a hundred vehicles costs a few kilobytes.
     """
 
     track_id: int
@@ -124,6 +130,8 @@ class Track:
     longest_run: int = 0
     #: Strongest per-ROI intensity seen on this vehicle, whether it fired or not.
     peak_intensity: float = 0.0
+    #: P(smoke) of each hit whose smoke record states one (``strength``: the smoke map's do).
+    strengths: list[float] = field(default_factory=list, repr=False)
     first_frame: int | None = None
     last_frame: int | None = None
 
@@ -274,6 +282,8 @@ class VehicleTracker:
             except (TypeError, ValueError):
                 intensity = 0.0
             track.peak_intensity = max(track.peak_intensity, intensity)
+            if smoke.get("strength") is not None:
+                track.strengths.append(float(smoke["strength"]))
         else:
             track._current_run = 0
 
@@ -287,15 +297,42 @@ class VehicleTracker:
         return box if isinstance(box, Mapping) else None
 
 
+def mean_strength(strengths: Iterable[float], frames: int) -> float:
+    """Mean of the *frames* highest probabilities, taken as logits; of all if there are fewer, 0 if there are none."""
+    logits = []
+    for p in strengths:
+        p = min(max(p, _LOGIT_MARGIN), 1.0 - _LOGIT_MARGIN)
+        logits.append(math.log(p / (1.0 - p)))
+    best = sorted(logits, reverse=True)[:max(1, int(frames))]
+    return 1.0 / (1.0 + math.exp(-sum(best) / len(best))) if best else 0.0
+
+
+class PersistenceRule(NamedTuple):
+    """The conditions of :func:`track_is_persistent`, in its order: ``track_is_persistent(track, *rule)``."""
+
+    min_hits: int
+    min_run: int
+    min_fraction: float
+    #: Not asked at 0.
+    min_strength: float = 0.0
+    strength_frames: int = 0
+
+    def as_dict(self) -> dict[str, int | float]:
+        """Plain data, without the strength condition where it is not asked."""
+        return dict(zip(self._fields, self if self.min_strength > 0 else self[:3]))
+
+
 def track_is_persistent(
     track: Track,
     min_hits: int,
     min_run: int,
     min_fraction: float,
+    min_strength: float = 0.0,
+    strength_frames: int = 0,
 ) -> bool:
     """Is *track*'s smoke evidence persistent enough to be believed?
 
-    All three conditions must hold.  They are not redundant -- each removes a
+    All conditions must hold.  The first three are not redundant -- each removes a
     different failure mode, and each was measured to earn its place on the
     evaluation corpus (see :mod:`mlcore.pipeline`'s persistence block):
 
@@ -308,19 +345,21 @@ def track_is_persistent(
       and it is the condition that rejects tyre smoke: a car doing donuts
       fires on 7 of the 35 frames it is visible for (20%), a genuinely
       smoking exhaust on most of them.
+    * **min_strength** -- :func:`mean_strength` of the hits over their
+      *strength_frames* strongest frames.  For a source whose hits are regions of
+      any strength (the smoke map): it rejects the vehicle with a faint region on
+      many frames.  Not asked at 0, nor of a track without strengths: when a source
+      fails part-way, the hits come from the path that took over.
     """
     return (
         track.hits >= int(min_hits)
         and track.longest_run >= int(min_run)
         and track.hit_fraction >= float(min_fraction)
+        and (min_strength <= 0 or not track.strengths
+             or mean_strength(track.strengths, strength_frames) >= float(min_strength))
     )
 
 
-def persistent_tracks(
-    tracks: Iterable[Track],
-    min_hits: int,
-    min_run: int,
-    min_fraction: float,
-) -> list[Track]:
-    """Every track in *tracks* that satisfies :func:`track_is_persistent`."""
-    return [t for t in tracks if track_is_persistent(t, min_hits, min_run, min_fraction)]
+def persistent_tracks(tracks: Iterable[Track], *rule: float) -> list[Track]:
+    """Every track in *tracks* that satisfies :func:`track_is_persistent` under *rule* (:class:`PersistenceRule`)."""
+    return [t for t in tracks if track_is_persistent(t, *rule)]

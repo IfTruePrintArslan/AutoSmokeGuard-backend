@@ -14,6 +14,8 @@ from typing import Any, Mapping, Sequence
 import cv2
 import numpy as np
 
+from .config import UNIDENTIFIED_VEHICLE_TYPE
+
 logger = logging.getLogger("asg.ml")
 
 # --------------------------------------------------------------------------- #
@@ -307,8 +309,10 @@ def draw(
 
     Each entry of *vehicles* may carry a ``smoke`` mapping with ``mask``
     (``np.ndarray`` probabilities), ``roi`` (``{'x','y','w','h'}``),
-    ``severity`` and ``intensity``.  Vehicles without ``smoke`` are drawn with
-    the neutral box only.
+    ``severity`` and ``intensity``, and ``mask_threshold`` when its mask has a
+    cut-off of its own.  Vehicles without ``smoke`` are drawn with the neutral box
+    only.  Smoke that belongs to no vehicle (``UNIDENTIFIED_VEHICLE_TYPE``) gets no box,
+    and its chip says so.
 
     Args:
         frame: Source BGR image.
@@ -342,28 +346,33 @@ def draw(
         if mask is None or roi is None:
             continue
         color = SEVERITY_COLORS_BGR.get(str(smoke.get("severity", "low")), SEVERITY_COLORS_BGR["low"])
-        overlay_mask(canvas, mask, roi, color, alpha=MASK_ALPHA, threshold=mask_threshold)
+        overlay_mask(canvas, mask, roi, color, alpha=MASK_ALPHA,
+                     threshold=smoke.get("mask_threshold") or mask_threshold)
 
     # 2) Boxes for every vehicle; labels only for vehicles with smoke.
     #    Clean vehicles get a thin neutral box and no text -- in a dense scene
     #    a "car 53%" chip on every box buries the picture.  Smoking vehicles
     #    get a severity-coloured box and one chip (severity + intensity).
     clean_thickness = max(1, int(round(s)))
-    smoking: list[tuple[dict[str, int], Mapping[str, Any], str, tuple[int, int, int]]] = []
+    smoking: list[tuple[dict[str, int], Mapping[str, Any], str, tuple[int, int, int], bool]] = []
     for vehicle in vehicles or []:
         box = _bbox_of(vehicle)
         if box is None:
             continue
         smoke = vehicle.get("smoke")
+        identified = vehicle.get("vehicle_type") != UNIDENTIFIED_VEHICLE_TYPE
         if isinstance(smoke, Mapping):
             severity = str(smoke.get("severity", "low"))
-            smoking.append((box, smoke, severity, SEVERITY_COLORS_BGR.get(severity, SEVERITY_COLORS_BGR["low"])))
-        else:
+            smoking.append((box, smoke, severity, SEVERITY_COLORS_BGR.get(severity, SEVERITY_COLORS_BGR["low"]),
+                            identified))
+        elif identified:
             cv2.rectangle(
                 canvas, (box["x"], box["y"]), (box["x"] + box["w"], box["y"] + box["h"]),
                 VEHICLE_COLOR_BGR, clean_thickness, cv2.LINE_AA,
             )
-    for box, _smoke, _severity, color in smoking:
+    for box, _smoke, _severity, color, identified in smoking:
+        if not identified:
+            continue
         cv2.rectangle(
             canvas, (box["x"], box["y"]), (box["x"] + box["w"], box["y"] + box["h"]),
             color, box_thickness, cv2.LINE_AA,
@@ -393,11 +402,13 @@ def draw(
         reverse=True,
     )
     label_pad = max(2, int(3 * s))
-    for box, smoke, severity, color in smoking:
+    for box, smoke, severity, color, identified in smoking:
         chip = severity.upper()
         intensity = smoke.get("intensity")
         if intensity is not None:
             chip += f" {float(intensity):.2f}"
+        if not identified:
+            chip += ", vehicle not identified"
         roi = smoke.get("roi") if isinstance(smoke.get("roi"), Mapping) else None
         rect = _place_label(canvas, chip, box, roi, taken, font_scale, text_thickness, label_pad)
         if rect is None:

@@ -93,9 +93,10 @@ fi
 # processes (each with its own GIL and its own copy of ASG_WORKER_THREADS
 # analysis threads), which is how this deployment scales analysis capacity
 # horizontally on a single box short of introducing a real task broker.
-# Memory: every worker process loads its own models.  The DB-Net video smoke
-# detector (mlcore/smoke_cver.py) adds about 0.45 GB per worker on CPU, so the
-# default GUNICORN_WORKERS=2 needs about 0.9 GB more than without it.
+# Memory: every worker process loads its own models.  Measured on a CPU after one
+# video: about 0.8 GB per worker with the smoke map, about 2 GB when one of the
+# older smoke detectors stands in for it (no weights downloaded), so the default
+# GUNICORN_WORKERS=2 should have 4 GB.
 # Database connections: gunicorn serves requests from a fixed set of threads,
 # so keeping each thread's connection open for a while is safe and bounded by
 # workers x threads. The settings default is 0 (close after every request),

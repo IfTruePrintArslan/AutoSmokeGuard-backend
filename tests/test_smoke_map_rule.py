@@ -1,0 +1,290 @@
+"""
+What a vehicle in a video needs to count as smoking on the smoke map.
+
+Its regions are not checked one by one, so the persistence rule has a condition of its
+own there: the mean strength over the vehicle's strongest frames.  And because a region
+by itself says little, only the vehicles that pass keep their smoke in the result.  The
+other smoke sources do neither (``test_smoke_persistence.py``).
+
+Whole runs with scripted networks, as in ``test_smoke_map_gate.py``.
+"""
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from mlcore import pipeline as P
+from mlcore.config import MLConfig
+from mlcore.tracking import PersistenceRule, Track, VehicleTracker, mean_strength, track_is_persistent
+
+from .test_cver_rules import ScriptedSegmenter
+from .test_plate_pipeline import plates  # noqa: F401  (fixture: scripted plate reader)
+from .test_smoke_before_helper_boxes import BUS, CAR, TRUCK, ScriptedNetworks, scripted_clip
+from .test_smoke_map_gate import CAR_ROW, CAR_SMOKE, config, files, networks, smoking, written  # noqa: F401
+
+#: The rule these tests are written for, whatever the shipped numbers are.
+RULE = {'smoke_map_region_threshold': 0.2, 'smoke_map_min_blocks': 2, 'smoke_map_score': 'max',
+        'smoke_map_confirm_threshold': 0.0, 'smoke_map_min_hits': 4, 'smoke_map_min_run': 3,
+        'smoke_map_min_fraction': 0.30, 'smoke_map_min_strength': 0.772, 'smoke_map_strength_frames': 6}
+
+# 320x240 frames, next to CAR_ROW: a bus elsewhere, with a place for its smoke.
+BUS_ROW, BUS_SMOKE = (200, 100, 290, 180, 0.8, BUS), (224, 176, 272, 208)
+
+
+@pytest.fixture(autouse=True)
+def no_environment_override(monkeypatch):
+    for name in ('ASG_SMOKE_SOURCE', 'ASG_SMOKE_MAP_STRIDE', 'ASG_SMOKE_HELPER_BOXES', 'ASG_DBNET_STRIDE'):
+        monkeypatch.delenv(name, raising=False)
+
+
+def map_of(raw):
+    """The map of a frame scripted with smoke blobs ``(x0, y0, x1, y1, P)``."""
+    grid = np.zeros((15, 20), np.float32)
+    for x0, y0, x1, y1, p in ScriptedNetworks.frames[ScriptedNetworks.index(raw)][1]:
+        part = grid[y0 // 16:-(-y1 // 16), x0 // 16:-(-x1 // 16)]
+        np.maximum(part, p, out=part)
+    return grid
+
+
+@pytest.fixture
+def run(networks, monkeypatch, tmp_path):  # noqa: F811
+    """Analyse a clip of scripted frames; with ``device='cpu'`` every other frame has a map."""
+    def analyse(frames, name='out', device='mps', grid=map_of, **settings):
+        networks(device=device, grid=grid)
+        clip = scripted_clip(monkeypatch, tmp_path, frames)
+        return P.analyze_media(clip, tmp_path / name, config(**{**RULE, **settings}))
+
+    return analyse
+
+
+def car_smoke(*strengths):
+    """Frames with the car, whose smoke has these strengths (0: none)."""
+    return [([CAR_ROW], [(*CAR_SMOKE, p)] if p else []) for p in strengths]
+
+
+# --------------------------------------------------------------------------- #
+# the condition
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize('strengths, frames, expected', [
+    ([0.5, 0.9], 6, 0.75),                                     # logits 0 and 2.197, not (0.5 + 0.9) / 2
+    ([0.5, 0.9], 1, 0.9),
+    ([0.1, 0.9, 0.9, 0.2, 0.9], 3, 0.9),
+    ([1.0, 0.0], 6, 0.5),                                      # neither end is infinite
+    ([], 6, 0.0),
+], ids=['fewer than asked', 'one', 'the strongest, in any order', 'certain', 'none'])
+def test_the_strongest_frames_are_averaged_as_logits(strengths, frames, expected):
+    assert mean_strength(strengths, frames) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('strengths, passes', [
+    ([0.5] * 10, False), ([0.8] * 6 + [0.2] * 4, True), ([0.8] * 5 + [0.2] * 5, False),
+    ([0.772] * 10, True), ([0.771] * 10, False)])
+def test_a_lasting_track_must_be_strong_enough_as_well(strengths, passes):
+    track = Track(0, observations=10, hits=10, longest_run=10, strengths=strengths)
+    assert track_is_persistent(track, 4, 3, 0.3)
+    assert track_is_persistent(track, *PersistenceRule(4, 3, 0.3, 0.772, 6)) is passes
+    assert not track_is_persistent(Track(0, observations=10, hits=3, longest_run=3, strengths=[0.99] * 3),
+                                   *PersistenceRule(4, 3, 0.3, 0.772, 6)), 'strength alone is not enough'
+
+
+def test_the_tracker_keeps_the_strength_of_every_hit():
+    tracker = VehicleTracker()
+    box = {'bbox': {'x': 10, 'y': 10, 'w': 50, 'h': 50}}
+    for smoke in ({'intensity': 0.4, 'strength': 0.9}, None, {'intensity': 0.4, 'strength': 0.25}, {'intensity': 0.4}):
+        tracker.update(0, [{**box, 'smoke': smoke}])
+    (track,) = tracker.tracks
+    assert (track.hits, track.strengths) == (3, [0.9, 0.25])
+
+
+def test_the_values_are_sanitised():
+    cfg = MLConfig(smoke_map_min_hits=0, smoke_map_min_run=-2, smoke_map_min_fraction=7,
+                   smoke_map_min_strength=7, smoke_map_strength_frames=0).validate()
+    assert (cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction) == (1, 1, 1.0)
+    assert (cfg.smoke_map_min_strength, cfg.smoke_map_strength_frames) == (0.999, 1)
+    assert MLConfig(smoke_map_min_strength=-1).validate().smoke_map_min_strength == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# whole runs
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize('strengths, alarm', [
+    ([0.5] * 10, None),                                        # on every frame, but faint
+    ([0.8] * 6 + [0.25] * 4, 0.8),
+    ([0.8] * 5 + [0.25] * 5, None),
+    ([0.9] * 4 + [0] * 6, 0.9),                                # four frames only: their mean
+    ([0.99] * 3 + [0] * 7, None),                              # strong, but three frames
+    ([0, 0.99, 0.5] * 3, None),                                # never three in a row
+])
+def test_a_vehicle_must_smoke_long_and_strongly_enough(run, strengths, alarm):
+    result = run(car_smoke(*strengths))
+    hits = sum(p > 0 for p in strengths)
+    assert result['total_smoke'] == (hits if alarm else 0)
+    persistence = result['smoke_persistence']
+    assert persistence['rule'] == {name.removeprefix('smoke_map_'): RULE[name] for name in (
+        'smoke_map_min_hits', 'smoke_map_min_run', 'smoke_map_min_fraction', 'smoke_map_min_strength',
+        'smoke_map_strength_frames')}
+    assert [t['strength'] for t in persistence['confirmed']] == ([pytest.approx(alarm)] if alarm else [])
+    assert persistence['discarded_regions'] == (0 if alarm else hits)
+
+
+@pytest.mark.parametrize('setting, strengths, alarm', [
+    ({'smoke_map_min_strength': 0.5}, [0.5] * 10, True),
+    ({'smoke_map_min_strength': 0.0}, [0.25] * 10, True),      # not asked
+    ({'smoke_map_strength_frames': 5}, [0.8] * 5 + [0.25] * 5, True),
+    ({'smoke_map_min_hits': 3}, [0.9] * 3 + [0] * 7, True),
+    ({'smoke_map_min_hits': 5}, [0.9] * 4 + [0] * 6, False),
+    ({'smoke_map_min_run': 5}, [0.9] * 4 + [0] * 6, False),
+    ({'smoke_map_min_fraction': 0.41}, [0.9] * 4 + [0] * 6, False),
+    ({'smoke_map_confirm_threshold': 0.6}, [0.9] * 3 + [0.5] * 7, False),      # the faint ones are no hits
+], ids=lambda value: next(iter(value)) if isinstance(value, dict) else '')
+def test_every_number_is_a_setting(run, setting, strengths, alarm):
+    assert (run(car_smoke(*strengths), **setting)['total_smoke'] > 0) is alarm
+
+
+def test_a_vehicles_strength_on_a_frame_is_that_of_its_strongest_region(run):
+    """A large faint region and a small strong one: the large one is drawn, the strong one counts."""
+    small = (32, 48, 64, 64, 0.9)
+    result = run([([CAR_ROW], [(*CAR_SMOKE, 0.3), small])] * 8)
+    (track,) = result['smoke_persistence']['confirmed']
+    assert track['strength'] == pytest.approx(0.9) and result['total_smoke'] == 8
+    smoke = result['vehicles'][0]['smoke']
+    assert smoke['confidence'] == pytest.approx(0.9) and smoke['mask_box']['y'] > 90
+
+
+def test_the_other_sources_have_no_strength_condition(run):
+    result = run(car_smoke(*[0.5] * 10), smoke_source='cver')
+    assert result['smoke_source']['status'] == 'dbnet_confirmed' and result['total_smoke'] == 10
+    persistence = result['smoke_persistence']
+    assert persistence['rule'] == {'min_hits': 4, 'min_run': 3, 'min_fraction': 0.30}
+    assert 'strength' not in persistence['confirmed'][0]
+
+
+# --------------------------------------------------------------------------- #
+# only the vehicles that pass keep their smoke
+# --------------------------------------------------------------------------- #
+def car_and_bus(bus_strengths):
+    """The car smokes on every frame, the bus with these strengths."""
+    return [([CAR_ROW, BUS_ROW], [(*CAR_SMOKE, 0.9), *([(*BUS_SMOKE, p)] if p else [])]) for p in bus_strengths]
+
+
+@pytest.mark.parametrize('helper_boxes', ['auto', 'off'])
+def test_the_single_hits_of_another_vehicle_are_dropped(run, monkeypatch, tmp_path, helper_boxes):
+    drawn, draw = [], P.draw
+    monkeypatch.setattr(P, 'draw', lambda frame, vehicles, **k: drawn.append(vehicles) or draw(frame, vehicles, **k))
+    frames = car_and_bus([0, 0, 0.9, 0, 0.3, 0.3, 0, 0])
+    result = run(frames, smoke_helper_boxes=helper_boxes)
+    assert set(smoking(result)) == {(0, 'car')} and result['total_smoke'] == 8
+    assert result['smoke_persistence']['discarded_regions'] == 3
+    assert result['total_vehicles'] == 16 and len(result['identified_vehicles']) == 2, 'the bus itself stays'
+    assert files(tmp_path / 'out') == written(result), 'its mask files are gone'
+    shown = {(v['vehicle_type'], v['smoke'] is not None) for vehicles in drawn for v in vehicles}
+    assert shown == {('car', True), ('bus', False)}
+
+    before = run(frames, 'before', smoke_source='cver')
+    assert set(smoking(before)) == {(0, 'car'), (1, 'bus')}, 'the other sources judge the clip'
+
+
+def test_only_the_plate_of_a_vehicle_that_passes_is_read(run, plates):  # noqa: F811
+    result = run(car_and_bus([0, 0, 0.9, 0, 0.3, 0.3, 0, 0]), plate_enabled=True)
+    assert {e['vehicle_type']: e['plate']['status'] for e in result['identified_vehicles']} == {
+        'car': 'read', 'bus': 'skipped'}
+    assert len(plates.calls) == 1
+
+
+def test_the_pictures_are_ranked_by_the_smoke_that_is_left(run):
+    """The bus's one large region would come first; without it that frame shows no smoke at all."""
+    car, small = (*CAR_ROW[:4], 0.5, CAR), (48, 96, 80, 112, 0.85)
+    frames = [([car], [small])] * 8
+    frames[5] = ([car, (*BUS_ROW[:4], 0.95, BUS)], [(176, 144, 304, 240, 0.9)])
+
+    def pictures(result):
+        return [Path(path).stem for path in result['annotated_frames']]
+
+    both = run(frames, 'both', smoke_map_min_hits=1, smoke_map_min_run=1, smoke_map_min_fraction=0)
+    assert pictures(both)[0] == 'frame_000005', 'the premise'
+    result = run(frames)
+    assert result['total_smoke'] == 7 and pictures(result)[-1] == 'frame_000005'
+
+
+def test_two_smoking_vehicles_both_keep_theirs(run):
+    assert set(smoking(run(car_and_bus([0.85] * 8)))) == {(0, 'car'), (1, 'bus')}
+
+
+TWICE = [(20, 40, 112, 120, 0.9, CAR), (24, 40, 116, 120, 0.6, TRUCK)]
+ON_THE_CAR, ON_THE_TRUCK = (16, 96, 48, 128, 0.9), (96, 96, 128, 128, 0.9)
+
+
+@pytest.mark.parametrize('mostly, then', [(ON_THE_CAR, ON_THE_TRUCK), (ON_THE_TRUCK, ON_THE_CAR)])
+def test_the_second_box_on_a_smoking_vehicle_keeps_its_smoke(run, mostly, then):
+    """The region lies more on one box, then more on the other, which alone falls short of the rule."""
+    result = run([(TWICE, [mostly if i < 6 else then]) for i in range(8)])
+    assert result['total_smoke'] == 8 and result['smoke_persistence']['confirmed_vehicles'] == 1
+    assert len(result['identified_vehicles']) == 1, 'listed once, not once more as a clean vehicle'
+
+
+def test_a_vehicle_that_fails_loses_the_smoke_of_both_its_boxes(run):
+    hits = {2: [ON_THE_CAR], 3: [ON_THE_TRUCK]}
+    result = run([([*TWICE, BUS_ROW], [(*BUS_SMOKE, 0.9), *hits.get(i, [])]) for i in range(8)])
+    assert {kind for _track, kind in smoking(result)} == {'bus'}
+    assert result['smoke_persistence']['discarded_regions'] == 2
+
+
+def test_a_mask_file_used_by_two_vehicles_stays_for_the_one_that_passes(run, tmp_path):
+    """On a skipped frame the bus next to the car carries the car's region over, with its file."""
+    beside = (50, 40, 140, 120, 0.8, BUS)
+    result = run([([CAR_ROW, beside], [(16, 96, 48, 128, 0.9)])] * 8, device='cpu', smoke_map_min_fraction=0.6)
+    assert result['smoke_source']['smoke_map_stride'] == 2
+    assert set(smoking(result)) == {(0, 'car')} and result['total_smoke'] == 8
+    assert result['smoke_persistence']['discarded_regions'] == 4, 'the bus had carried it over'
+    assert files(tmp_path / 'out') == written(result)
+
+
+def test_an_error_while_looking_for_second_boxes_does_not_end_the_analysis(run, monkeypatch):
+    def broken(*_a, **_k):
+        raise RuntimeError('injected')
+
+    monkeypatch.setattr(P, 'duplicate_tracks', broken)
+    assert set(smoking(run(car_and_bus([0.9] + [0] * 7)))) == {(0, 'car')}
+
+
+# --------------------------------------------------------------------------- #
+# helper boxes, and the path that takes over
+# --------------------------------------------------------------------------- #
+def flickering(sure, unsure):
+    """The car's box is above the vehicle threshold on even frames only; its smoke has these two strengths."""
+    return [([(*CAR_ROW[:4], 0.2 if i % 2 else 0.9, CAR)], [(*CAR_SMOKE, unsure if i % 2 else sure)])
+            for i in range(10)]
+
+
+@pytest.mark.parametrize('unsure, alarm', [(0.6, False), (0.9, True)])
+def test_a_helper_track_is_judged_on_all_its_evidence(run, unsure, alarm):
+    """Five sure rows at 0.5 fail by themselves; with five unsure ones at 0.9 the six strongest reach 0.86."""
+    result = run(flickering(0.5, unsure))
+    assert run(flickering(0.5, unsure), 'off', smoke_helper_boxes='off')['total_smoke'] == 0
+    assert result['total_smoke'] == (10 if alarm else 0)
+    confirmed = result['smoke_persistence']['confirmed']
+    assert [t['strength'] for t in confirmed] == ([pytest.approx(0.8618, abs=1e-4)] if alarm else [])
+    assert set(smoking(result)) == ({(0, 'car')} if alarm else set())
+
+
+@pytest.mark.parametrize('strength, alarm', [(0.6, False), (0.8, True)])
+def test_a_vehicle_known_only_from_helper_boxes_needs_the_strength_too(run, strength, alarm):
+    result = run([([(*CAR_ROW[:4], 0.2, CAR)], [(*CAR_SMOKE, strength)])] * 8)
+    assert smoking(result) == ([(0, 'vehicle')] * 8 if alarm else [])
+
+
+@pytest.mark.parametrize('strength, alarm', [(0.9, True), (0.5, False)])
+@pytest.mark.parametrize('first_bad', [0, 2])
+def test_the_hits_of_the_path_that_takes_over_have_no_strength(run, monkeypatch, first_bad, strength, alarm):
+    """The map fails: a vehicle without a hit from it is judged by the other conditions, one with
+    hits from it by their strength as well."""
+    def broken(raw):
+        if ScriptedNetworks.index(raw) >= first_bad:
+            raise RuntimeError('MPS backend out of memory')
+        return map_of(raw)
+
+    monkeypatch.setattr(ScriptedSegmenter, 'segment_many', lambda self, rois, *, fallback=True: [
+        (np.full(roi.shape[:2], 0.9, np.float32), 0.9) for roi in rois])     # smoke under every vehicle
+    result = run(car_smoke(*[strength] * 8), grid=broken)
+    assert result['smoke_source']['status'] == 'fallback'
+    assert (result['total_smoke'] == 8) is (alarm or first_bad == 0)

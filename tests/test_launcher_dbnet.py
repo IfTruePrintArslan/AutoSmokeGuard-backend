@@ -1,5 +1,8 @@
 """The launcher's DB-Net phase: fetch the checkpoint, then say which smoke detector runs.
 
+Here the smoke map is out of the picture (``ASG_SMOKE_SOURCE=cver`` or its file is
+missing); the phase before this one and what the map changes: ``test_launcher_smoke_map.py``.
+
 The phase never fails the launch.  The download is ``tools/fetch_dbnet.py``
 (faked here); which detector the analysis will really use is answered by the
 backend interpreter (``python -m mlcore.smoke_cver``), because it holds the
@@ -120,9 +123,10 @@ def test_skip_ml_skips_the_download_and_the_check(dbnet_launcher, capsys):
     assert 'DB-Net' not in capsys.readouterr().out
 
 
-def test_the_phase_follows_the_ml_assets_phase(dbnet_launcher):
+def test_the_phase_follows_the_other_ml_asset_phases(dbnet_launcher):
     plan = [handler.__name__ for _title, handler in dbnet_launcher().build_plan()]
-    assert plan.index('phase_dbnet') == plan.index('phase_ml_assets') + 1
+    first = plan.index('phase_ml_assets')
+    assert plan[first:first + 3] == ['phase_ml_assets', 'phase_smoke_map', 'phase_dbnet']
     frontend = dev_runner.Launcher(dev_runner.build_parser().parse_args(['--frontend-only', '--no-color']))
     assert 'phase_dbnet' not in [h.__name__ for _t, h in frontend.build_plan()]
 
@@ -210,7 +214,7 @@ def test_the_ready_banner_says_the_weaker_detector_is_in_use_and_how_to_fix_it(d
                               fetch_error=fetch_dbnet.FetchError('download failed: offline'))
     run_phase(launcher)
     out = ready_banner(launcher, capsys)
-    assert 'The WEAKER smoke detector is in use for videos' in out
+    assert 'The WEAKER smoke detector is in use' in out
     assert 'Why: download failed: offline' in out
     assert 'start the app again' in out
     assert 'https://drive.google.com/file/d/%s' % fetch_dbnet.DBNET_DRIVE_ID in out
@@ -231,7 +235,7 @@ def test_a_fallback_without_a_download_problem_gives_the_backend_reason(dbnet_la
                                      '(RuntimeError))\n')
     run_phase(launcher)
     out = ready_banner(launcher, capsys)
-    assert 'The WEAKER smoke detector is in use for videos' in out
+    assert 'The WEAKER smoke detector is in use' in out
     assert 'Why: DB-Net check failed (RuntimeError)' in out
     assert 'drive.google.com' not in out, 'the weights are there; downloading them again would not help'
 

@@ -65,7 +65,7 @@ def segmenter():
 
 
 def _config(**overrides):
-    return MLConfig(device='cpu', **overrides).validate()
+    return MLConfig(**{'device': 'cpu', 'smoke_source': 'cver', **overrides}).validate()
 
 
 def _video(name):

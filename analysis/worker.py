@@ -117,6 +117,7 @@ from .models import (
     STATUS_QUEUED,
     STATUS_RUNNING,
     TERMINAL_STATUSES,
+    VEHICLE_UNIDENTIFIED,
     AnalysisResult,
     DetectedVehicle,
     IdentifiedVehicle,
@@ -1129,7 +1130,8 @@ def _persist(analysis, result, output_dir):
         if track in identified_by_track:
             vehicle.identified_vehicle = identified_by_track[track][1]
         vehicles.append(vehicle)
-        confidences.append(vehicle.confidence)
+        if vehicle.vehicle_type != VEHICLE_UNIDENTIFIED:   # smoke without a vehicle has no detector confidence
+            confidences.append(vehicle.confidence)
 
         smoke = record.get('smoke')
         if not smoke:
@@ -1169,8 +1171,8 @@ def _persist(analysis, result, output_dir):
         'segmenter_mode': result.get('segmenter_mode') or '',
         'device': result.get('device') or '',
         # Which smoke detector produced the evidence and, on a fallback, why
-        # (mlcore.pipeline._smoke_gate): DB-Net confirmed for videos, the
-        # shipped exhaust-ROI path for stills or when DB-Net is unavailable.
+        # (mlcore.pipeline._smoke_gate): the smoke map; without it DB-Net
+        # confirmed for videos and the shipped exhaust-ROI path otherwise.
         'smoke_source': (result.get('smoke_source')
                          if isinstance(result.get('smoke_source'), dict) else {}),
         # Whether low-confidence helper boxes took part (mlcore.smoke_helpers).
@@ -1194,7 +1196,7 @@ def _persist(analysis, result, output_dir):
     # process that has nothing to do with it.
     snapshot[RUNTIME_KEY] = runtime
 
-    analysis.total_vehicles = len(vehicles)
+    analysis.total_vehicles = sum(v.vehicle_type != VEHICLE_UNIDENTIFIED for v in vehicles)
     analysis.total_smoke = len(smoke_regions)
     analysis.frames_processed = int(result.get('frames_processed') or 0)
     analysis.avg_confidence = round(float(reported_confidence or 0.0), 6)
