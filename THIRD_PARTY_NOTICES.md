@@ -35,7 +35,8 @@ and therefore relies on AGPL-3.0 compliance.
     `mlcore/detector.py:86` (`from ultralytics import YOLO`), and pinned in
     `requirements.txt` (`ultralytics==8.4.157`).
   - Stock, unmodified pretrained weight files shipped in this repository:
-    `ml_assets/yolo11n.pt` and `ml_assets/yolov8n.pt` (vehicle detection).
+    `ml_assets/yolo11n.pt`, `ml_assets/yolo11s.pt` and `ml_assets/yolov8n.pt`
+    (vehicle detection).
   - Two packages installed automatically as part of the `ultralytics`
     dependency tree, also AGPL-3.0-only: `ultralytics-thop` (FLOPs/params
     counting utility) and `ultralytics-platform`. Neither is imported

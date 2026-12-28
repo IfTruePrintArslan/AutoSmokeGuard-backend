@@ -187,7 +187,9 @@ def same(got, want):
 def test_the_result_is_the_one_from_before(monkeypatch, tmp_path, clip, device, recorded_on, config):
     monkeypatch.delenv('ASG_SMOKE_HELPER_BOXES', raising=False)
     result, files = analyse(monkeypatch, tmp_path, clip, device, **config)
-    assert result.pop('smoke_helper_boxes') == {'used': False, 'failure': None}, 'the only new key'
+    # Added to the result since the recording:
+    assert result.pop('smoke_helper_boxes') == {'used': False, 'failure': None}
+    assert result.pop('vehicle_detector') == {'model': 'yolo11n', 'reason': ''}
     recorded = json.loads(RECORDED.read_text(encoding='utf-8'))[f'{clip}, {recorded_on}']
     assert files == recorded['files']
     assert result.keys() == recorded['result'].keys()

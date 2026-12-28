@@ -36,6 +36,8 @@ COCO128_LABELS_DIR: Path = COCO128_DIR / "labels" / "train2017"
 SYNTH_DATASET_DIR: Path = DATASETS_DIR / "smoke_synth"
 
 DEFAULT_YOLO_WEIGHTS: Path = ML_ASSETS_DIR / "yolo11n.pt"
+#: The larger vehicle detector that goes with the smoke map (``MLConfig.smoke_map_yolo_weights``).
+SMOKE_MAP_YOLO_WEIGHTS: Path = ML_ASSETS_DIR / "yolo11s.pt"
 DEFAULT_SEGMENTER_WEIGHTS: Path = ML_ASSETS_DIR / "smoke_unet.pt"
 TRAINING_CURVE_PATH: Path = ML_ASSETS_DIR / "training_curve.png"
 METRICS_PATH: Path = ML_ASSETS_DIR / "metrics.json"
@@ -193,7 +195,8 @@ class MLConfig:
     so the web layer can hand its settings dict straight through.
     """
 
-    #: Path to Ultralytics COCO detection weights.
+    #: Path to Ultralytics COCO detection weights (with the smoke map see
+    #: ``smoke_map_yolo_weights``).
     yolo_weights: str = str(DEFAULT_YOLO_WEIGHTS)
     #: Path to the trained :class:`~mlcore.model.SmokeUNet` checkpoint.
     segmenter_weights: str = str(DEFAULT_SEGMENTER_WEIGHTS)
@@ -250,6 +253,12 @@ class MLConfig:
     #: Run the map on every ``N``-th sampled frame of a video; same meaning as
     #: ``dbnet_stride`` below.  ``ASG_SMOKE_MAP_STRIDE`` overrides.
     smoke_map_stride: str = "auto"
+    #: Vehicle detector of a run on the smoke map, in place of ``yolo_weights``: a larger one
+    #: finds more vehicles, so more smoke has an owner.  The other sources keep
+    #: ``yolo_weights``, which they were measured with; so does this one if the file is
+    #: missing or does not load.  ``None``: ``yolo11s.pt`` in place of the default
+    #: ``yolo11n.pt``, any other ``yolo_weights`` stays.  ``""``: ``yolo_weights`` stays.
+    smoke_map_yolo_weights: str | None = None
     # Videos.  Which regions there are, and what a vehicle needs over the frames to count
     # as smoking.
     #: P(smoke) at or above which a patch belongs to a region, and the smallest region
@@ -423,6 +432,9 @@ class MLConfig:
                             ("smoke_map_confirm_threshold", 0.0), ("smoke_map_photo_confirm_threshold", 0.0),
                             ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0)):
             setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
+        if self.smoke_map_yolo_weights is None:
+            default = self.yolo_weights == str(DEFAULT_YOLO_WEIGHTS)
+            self.smoke_map_yolo_weights = str(SMOKE_MAP_YOLO_WEIGHTS) if default else ""
         for name in ("smoke_map_min_blocks", "smoke_map_photo_min_blocks", "smoke_map_min_hits",
                      "smoke_map_min_run", "smoke_map_strength_frames"):
             setattr(self, name, max(1, int(getattr(self, name))))

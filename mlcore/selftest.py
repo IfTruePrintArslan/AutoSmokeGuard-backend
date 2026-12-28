@@ -397,8 +397,10 @@ def run(
     warm_started = time.perf_counter()
     warm = warmup(cfg)
     warm_seconds = time.perf_counter() - warm_started
+    vehicles = warm.get("vehicle_detector") or {}
     print(
         f"  device  : {warm['device']}\n"
+        f"  vehicles: {vehicles.get('model')}{' (' + vehicles['reason'] + ')' if vehicles.get('reason') else ''}\n"
         f"  segmenter: {warm['segmenter_mode']}"
         f"{'' if warm['segmenter_ready'] else '  (checkpoint missing -- classical fallback)'}\n"
         f"  warmup  : {warm_seconds:.2f}s\n"

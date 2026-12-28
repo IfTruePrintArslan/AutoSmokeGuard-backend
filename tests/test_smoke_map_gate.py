@@ -43,7 +43,9 @@ def no_environment_override(monkeypatch):
 
 
 def config(**overrides):
-    return MLConfig(**{'device': 'cpu', 'enhance': False, 'plate_enabled': False, **overrides})
+    """``smoke_map_yolo_weights``: tested in ``test_vehicle_detector_choice.py``; here the map uses the default detector."""
+    return MLConfig(**{'device': 'cpu', 'enhance': False, 'plate_enabled': False, 'smoke_map_yolo_weights': '',
+                       **overrides})
 
 
 def must_not_run(*_args, **_kwargs):
@@ -512,11 +514,12 @@ def test_the_status_lines(networks):
     assert smoke_cver.status_lines(config()) == [
         'smoke detector: smoke map (photos and videos)',
         'smoke map on mps: photos; in videos every sampled frame',
+        'vehicle detector: yolo11n',
         'helper boxes: on (low-confidence vehicle boxes, smoke step only)']
     networks(device='cpu')
     assert smoke_cver.status_lines(config(smoke_helper_boxes='off'))[1:] == [
         'smoke map on cpu: photos; in videos every other sampled frame, regions carried over in between',
-        'helper boxes: off']
+        'vehicle detector: yolo11n', 'helper boxes: off']
 
 
 def test_the_status_line_of_a_stand_in_gives_the_reason(networks):

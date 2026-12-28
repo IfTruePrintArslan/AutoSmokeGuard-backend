@@ -1412,6 +1412,20 @@ def _runtime_info(analysis):
     return device, segmenter_mode
 
 
+def _vehicle_detector_name(analysis):
+    """
+    The vehicle detector *this* analysis used: ``settings_snapshot['model']``, which
+    the worker sets to the one that ran, and why the smoke map had to do without its
+    own detector, if it did (``mlcore.pipeline``, ``result["vehicle_detector"]``).
+    """
+    snapshot = analysis.settings_snapshot or {}
+    runtime = snapshot.get(_RUNTIME_SNAPSHOT_KEY)
+    detector = runtime.get('vehicle_detector') if isinstance(runtime, dict) else None
+    reason = detector.get('reason') if isinstance(detector, dict) else ''
+    name = re.sub(r'^yolo', 'YOLO', str(snapshot.get('model') or 'YOLO'))
+    return f'{name} (Ultralytics)' + (f'; {reason}' if reason else '')
+
+
 _SMOKE_MAP_NAME = 'Smoke map (DINOv3)'
 
 
@@ -1473,8 +1487,8 @@ def _methodology_section(analysis):
             # The smoke map has thresholds of its own (mlcore.config.MLConfig).
             unused = key == 'smoke_mask_threshold' and smoke_detector == _SMOKE_MAP_NAME
             rows.append([label, _esc(snapshot[key]) + (' (not used by the smoke map)' if unused else '')])
-    rows.append(['Vehicle detector', 'YOLO (Ultralytics)'])
-    # A Paragraph, because a fallback reason can need more than one line.
+    # Paragraphs, because a reason can need more than one line.
+    rows.append(['Vehicle detector', Paragraph(_esc(_vehicle_detector_name(analysis)), styles['cell_left'])])
     rows.append(['Smoke detector', Paragraph(_esc(smoke_detector), styles['cell_left'])])
     rows.append(['Segmenter mode', _esc(segmenter_mode)])
     rows.append(['Compute device', _esc(device)])

@@ -75,8 +75,8 @@ ml_assets/smoke_unet.*.pt
 # under ml_assets/, so future retrains don't accidentally get committed.
 # The rule above (ml_assets/smoke_unet.*.pt) already matches every
 # candidate-checkpoint filename found in this tree (they are all named
-# smoke_unet.<suffix>.pt) and does NOT match the three shipped product
-# files below, because none of those three has a second '.' before '.pt'.
+# smoke_unet.<suffix>.pt) and does NOT match the shipped product
+# files below, because none of those has a second '.' before '.pt'.
 # This block restates that intent as its own explicit, self-documenting
 # rule (harmless overlap with the rule above) and is written broadly
 # enough to also catch differently-prefixed candidate names
@@ -85,6 +85,7 @@ ml_assets/smoke_unet.*.pt
 ml_assets/*candidate*.pt
 !ml_assets/smoke_unet.pt
 !ml_assets/yolo11n.pt
+!ml_assets/yolo11s.pt
 !ml_assets/yolov8n.pt
 
 # Number-plate reading models (MIT; provenance in ml_assets/anpr/SOURCE.md)

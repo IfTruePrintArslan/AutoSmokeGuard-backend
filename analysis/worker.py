@@ -127,7 +127,6 @@ from .services import (
     RUNTIME_KEY,
     STAGE_CANCELLED,
     build_ml_config,
-    default_model_name,
     is_lock_error,
     retry_on_lock,
     set_report_status,
@@ -948,11 +947,12 @@ def _execute(analysis, cancel_event=None):
 
     # A run that asked for a non-default detector must not silently fall back
     # to "no detections" when those weights will not load: fail it instead.
-    if snapshot.get('model') and snapshot['model'] != default_model_name():
+    # (The one that goes with the smoke map has the default to fall back to.)
+    if config.yolo_weights != str(settings.ASG['YOLO_WEIGHTS']):
         detector_cls = getattr(mlcore, 'VehicleDetector', None)
         if detector_cls is not None and not detector_cls(config).available:
             raise DetectorUnavailableError(
-                f"detector model {snapshot['model']!r} failed to load")
+                f'detector model {Path(config.yolo_weights).stem!r} failed to load')
 
     media = analysis.media
     media_path = Path(settings.MEDIA_ROOT) / (media.file_path or media.file.name)
@@ -1164,6 +1164,10 @@ def _persist(analysis, result, output_dir):
         plate_run_status = ''
     plate_run_reason = str(plate_run.get('reason') or '')[:200]
 
+    vehicle_detector = result.get('vehicle_detector')
+    if not isinstance(vehicle_detector, dict):
+        vehicle_detector = {}
+
     annotated_frames = [
         rebase(frame) for frame in (result.get('annotated_frames') or [])
     ]
@@ -1175,6 +1179,8 @@ def _persist(analysis, result, output_dir):
         # confirmed for videos and the shipped exhaust-ROI path otherwise.
         'smoke_source': (result.get('smoke_source')
                          if isinstance(result.get('smoke_source'), dict) else {}),
+        # Which vehicle detector ran, and why not the one that goes with the smoke map.
+        'vehicle_detector': vehicle_detector,
         # Whether low-confidence helper boxes took part (mlcore.smoke_helpers).
         'smoke_helper_boxes': (result.get('smoke_helper_boxes')
                                if isinstance(result.get('smoke_helper_boxes'), dict) else {}),
@@ -1195,6 +1201,9 @@ def _persist(analysis, result, output_dir):
     # (host, pid) behind would only invite a future sweep to reason about a
     # process that has nothing to do with it.
     snapshot[RUNTIME_KEY] = runtime
+    if vehicle_detector.get('model'):
+        # Not the one that was planned if the smoke map could not run after all.
+        snapshot['model'] = str(vehicle_detector['model'])
 
     analysis.total_vehicles = sum(v.vehicle_type != VEHICLE_UNIDENTIFIED for v in vehicles)
     analysis.total_smoke = len(smoke_regions)

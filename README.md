@@ -309,7 +309,8 @@ report or a UI.
 ## The ML pipeline
 
 `mlcore.analyze_media` (called from `worker._execute`) runs, per frame:
-detect vehicles with YOLO → find smoke regions and give each to one vehicle →
+detect vehicles with YOLO (`yolo11s` with the smoke map, `yolo11n` without) →
+find smoke regions and give each to one vehicle →
 score severity (with the smoke map how dense and how large the smoke is, without it
 detector confidence × plume size and darkness; bands from
 `SystemSetting.severity_low_max` / `severity_moderate_max`, edges inclusive) →
@@ -522,6 +523,14 @@ CPU, where a vehicle on the skipped frame keeps the previous frame's region if i
 overlaps a vehicle that had one with IoU ≥ 0.3 (`MLConfig.smoke_map_stride`,
 `ASG_SMOKE_MAP_STRIDE=1|2|auto`).
 
+**The vehicles** are found by `ml_assets/yolo11s.pt` instead of the default `yolo11n.pt`
+(`smoke_map_yolo_weights`): smoke needs a vehicle box to belong to, and the larger model
+finds more of them — 23.2 against 18.9 tracked vehicles a clip on 141 clean clips. Its
+confidences are higher as well (0.75 against 0.67 on boxes both found). Both files are
+committed. The other two smoke detectors keep `yolo11n`, which they were measured with,
+and so does the map if `yolo11s.pt` is missing or does not load. A detector named in the
+request (`settings.model`) is used as it is.
+
 *What to know about it.*
 - **Severity** has a formula of its own (`map_severity_score` in `mlcore/intensity.py`):
   the mean of the map inside the region, and the region's size in the picture or beside
@@ -538,7 +547,8 @@ overlaps a vehicle that had one with IoU ≥ 0.3 (`MLConfig.smoke_map_stride`,
   region threshold above, and are measured and drawn from there.
 - If it fails during a run (for example a GPU out-of-memory error), that frame
   keeps its vehicles, it and the rest of the run use the exhaust-ROI path, and
-  `smoke_source` becomes a `fallback` naming the error and the frame.
+  `smoke_source` becomes a `fallback` naming the error and the frame. The vehicle
+  detector stays the same until the end of the run.
 
 **Weights.** The backbone (86 MB) is not in the repository: the launcher (phase "ML
 assets — smoke map backbone"), the Docker build (`--build-arg FETCH_SMOKE_MAP=0` to
@@ -553,12 +563,14 @@ licence: its text is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main points
 "smoke_map" | "dbnet_confirmed" | "still_image" | "fallback" | "off", "detector",
 "reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"`; the worker
 stores it in the run's `_runtime` stash and the PDF report prints it. When a file is
-missing or refused, the reason ends in `smoke map not used: <why>`. `python -m
+missing or refused, the reason ends in `smoke map not used: <why>`. In the same way
+`["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id into
+`settings_snapshot.model`, which the report prints. `python -m
 mlcore.smoke_cver` prints the decision; the launcher relays it (`smoke detector: smoke
-map (photos and videos)`, then the device, the stride and whether helper boxes are on),
-its closing summary says when a weaker detector is in use and how to fix that, and the
-self-test prints it above its table. `ASG_SMOKE_SOURCE=cver` starts at the second
-detector, `unet` at the third.
+map (photos and videos)`, then the device, the stride, the vehicle detector and whether
+helper boxes are on), its closing summary says when a weaker detector is in use and how
+to fix that, and the self-test prints it above its table. `ASG_SMOKE_SOURCE=cver` starts
+at the second detector, `unet` at the third.
 
 ### Helper boxes: smoke of vehicles the detector is unsure about
 
@@ -763,7 +775,8 @@ The maximum upload size is not an environment variable: administrators set it in
 See the data-model table above for the full field list; `PATCH` requires
 `role=admin` (else `403 admin_required`) and stamps `updated_at`/`updated_by`.
 The response also includes a read-only `runtime` block: `device`
-(`mps`/`cpu`/`cuda`), `segmenter_mode` (`unet`/`classical`),
+(`mps`/`cpu`/`cuda`), `detector_model` (the vehicle detector a new analysis uses),
+`segmenter_mode` (`unet`/`classical`),
 `yolo_weights_present`, `segmenter_weights_present`, `worker_threads`, and
 `model_metrics` (the `dice`/`iou`/`pixel_accuracy` from `ml_assets/metrics.json`,
 or `null` if it has not been generated).

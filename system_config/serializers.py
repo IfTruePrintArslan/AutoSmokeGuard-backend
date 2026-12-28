@@ -187,6 +187,8 @@ def _runtime_snapshot():
     limits. On any failure ``device`` and ``segmenter_mode`` fall back to
     ``"unknown"`` rather than propagating the exception.
     """
+    from analysis.services import default_model_name
+
     asg = settings.ASG
     yolo_present = Path(asg['YOLO_WEIGHTS']).exists()
     segmenter_present = Path(asg['SEGMENTER_WEIGHTS']).exists()
@@ -205,7 +207,7 @@ def _runtime_snapshot():
 
     return {
         'device': device,
-        'detector_model': Path(str(asg['YOLO_WEIGHTS'])).stem,
+        'detector_model': default_model_name(),
         'segmenter_mode': segmenter_mode,
         'yolo_weights_present': yolo_present,
         'segmenter_weights_present': segmenter_present,
@@ -223,7 +225,8 @@ class SystemRuntimeSerializer(serializers.Serializer):
     """
     device = serializers.CharField()
     detector_model = serializers.CharField(
-        help_text='Model id (file stem, never a path) of the default detector.')
+        help_text='Model id (file stem, never a path) of the vehicle detector '
+                  'a new analysis uses unless the client names another.')
     segmenter_mode = serializers.CharField()
     yolo_weights_present = serializers.BooleanField()
     segmenter_weights_present = serializers.BooleanField()

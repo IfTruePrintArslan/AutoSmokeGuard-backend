@@ -15,6 +15,7 @@ from .test_launcher_plate_check import _Step
 
 MAP_READY = ('smoke detector: smoke map (photos and videos)\n'
              'smoke map on mps: photos; in videos every sampled frame\n'
+             'vehicle detector: yolo11s\n'
              'helper boxes: on (low-confidence vehicle boxes, smoke step only)\n')
 NO_MAP = ('smoke map not used: smoke map backbone not found (dinov3_vits16.safetensors); '
           'fetch it with: python tools/fetch_smoke_map.py')
@@ -76,6 +77,7 @@ def test_both_files_are_fetched_and_the_map_is_reported(launcher, capsys):
     assert made.fetches == [dev_runner.SMOKE_MAP_BACKBONE, dev_runner.DBNET_WEIGHTS]
     assert 'downloading dinov3_vits16.safetensors from Hugging Face' in out and fetch_smoke_map.BACKBONE_URL in out
     assert 'smoke detector: smoke map (photos and videos)' in out and 'helper boxes: on' in out
+    assert 'vehicle detector: yolo11s' in out
     assert made.warnings == [] and 'WEAKER' not in ready_banner(made, capsys)
 
 

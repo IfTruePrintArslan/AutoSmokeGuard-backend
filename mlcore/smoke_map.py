@@ -49,7 +49,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import weights
-from .config import SMOKE_MAP_BACKBONE_SHA256, SMOKE_MAP_HEAD_SHA256
+from .config import SMOKE_MAP_BACKBONE_SHA256, SMOKE_MAP_HEAD_SHA256, SMOKE_SOURCE_MAP, MLConfig
 from .weights import PinnedFile, read_safetensors
 
 logger = logging.getLogger("asg.ml")
@@ -319,6 +319,12 @@ def smoke_map_status(backbone_path: str | Path | None, head_path: str | Path | N
         if not usable:
             return False, reason
     return True, ""
+
+
+def smoke_map_in_use(config: MLConfig | None = None) -> bool:
+    """Whether runs are going to use the smoke map, from the setting and the files alone: nothing is loaded."""
+    cfg = (config or MLConfig()).validate()
+    return cfg.smoke_source == SMOKE_SOURCE_MAP and smoke_map_status(cfg.smoke_map_backbone, cfg.smoke_map_head)[0]
 
 
 def load_smoke_map(

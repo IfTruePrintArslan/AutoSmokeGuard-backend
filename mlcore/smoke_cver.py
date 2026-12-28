@@ -418,9 +418,10 @@ def status_lines(config: Any | None = None) -> list[str]:
     detector that only stands in for a better one adds ``" (fallback: <reason>)"``.
     """
     from .config import MLConfig  # noqa: PLC0415
-    from .pipeline import SMOKE_STATUS_MAP, _smoke_gate  # noqa: PLC0415
+    from .pipeline import SMOKE_STATUS_MAP, _smoke_gate, _vehicle_detector_result  # noqa: PLC0415
 
-    gate = _smoke_gate((config or MLConfig()).validate(), "video")
+    config = (config or MLConfig()).validate()
+    gate = _smoke_gate(config, "video")
     instead = f" (fallback: {gate.reason})" if gate.reason else ""
     if not gate.ready:
         return [f"{STATUS_PREFIX} SmokeUNet exhaust ROI{instead}"]
@@ -428,7 +429,9 @@ def status_lines(config: Any | None = None) -> list[str]:
              "every other sampled frame, regions carried over in between")
     helpers = "helper boxes: " + ("on (low-confidence vehicle boxes, smoke step only)" if gate.helper_boxes else "off")
     if gate.status == SMOKE_STATUS_MAP:
-        return [STATUS_MAP, f"smoke map on {gate.device}: photos; in videos {every}", helpers]
+        detector = _vehicle_detector_result(config, gate)
+        vehicles = "vehicle detector: " + detector["model"] + (f" ({detector['reason']})" if detector["reason"] else "")
+        return [STATUS_MAP, f"smoke map on {gate.device}: photos; in videos {every}", vehicles, helpers]
     return [STATUS_READY + instead, f"DB-Net on {gate.device}: {every}", helpers, STILLS_NOTE]
 
 

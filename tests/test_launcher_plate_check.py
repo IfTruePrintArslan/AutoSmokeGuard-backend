@@ -32,13 +32,15 @@ def ml_launcher(monkeypatch, tmp_path):
     """A Launcher whose ML assets are already present and whose children are faked."""
     assets = tmp_path / 'ml_assets'
     assets.mkdir()
-    yolo = assets / 'yolo11n.pt'
-    with open(yolo, 'wb') as handle:
-        handle.truncate(2_000_000)
+    yolo, yolo_map = assets / 'yolo11n.pt', assets / 'yolo11s.pt'
+    for path in (yolo, yolo_map):
+        with open(path, 'wb') as handle:
+            handle.truncate(2_000_000)
     unet = assets / 'smoke_unet.pt'
     unet.write_bytes(b'weights')
     monkeypatch.setattr(dev_runner, 'ML_ASSETS_DIR', assets)
     monkeypatch.setattr(dev_runner, 'YOLO_WEIGHTS', yolo)
+    monkeypatch.setattr(dev_runner, 'YOLO_MAP_WEIGHTS', yolo_map)
     monkeypatch.setattr(dev_runner, 'UNET_WEIGHTS', unet)
 
     def make(*argv, output='', code=0, raises=None):

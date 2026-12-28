@@ -133,10 +133,14 @@ HEALTH_PATH = '/api/health/'
 READY_TIMEOUT = 60.0
 READY_INTERVAL = 0.5
 
+YOLO_RELEASE = 'https://github.com/ultralytics/assets/releases/download/v8.3.0/'
 YOLO_WEIGHTS = ML_ASSETS_DIR / 'yolo11n.pt'
-YOLO_URL = (
-    'https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt'
-)
+YOLO_URL = YOLO_RELEASE + 'yolo11n.pt'
+# The larger vehicle detector that goes with the smoke map; without it the map
+# runs with the one above.  Both are committed, so a download is the exception.
+YOLO_MAP_WEIGHTS = ML_ASSETS_DIR / 'yolo11s.pt'
+YOLO_MAP_URL = YOLO_RELEASE + 'yolo11s.pt'
+YOLO_MAP_SHA256 = '85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5'
 UNET_WEIGHTS = ML_ASSETS_DIR / 'smoke_unet.pt'
 SYNTH_MODULE = 'mlcore.training.synth_dataset'
 TRAIN_MODULE = 'mlcore.training.train_unet'
@@ -1604,6 +1608,7 @@ class Launcher:
                          % (YOLO_URL, rel(YOLO_WEIGHTS)),
                 )
             info('detector: saved %s (%s)' % (rel(YOLO_WEIGHTS), human_bytes(size)))
+        self._ensure_smoke_map_detector()
 
         if UNET_WEIGHTS.is_file() and UNET_WEIGHTS.stat().st_size > 0:
             info('segmenter: %s already present (%s)' % (
@@ -1683,6 +1688,27 @@ class Launcher:
         else:
             self.warn(line)
         return line
+
+    def _ensure_smoke_map_detector(self):
+        """Download the smoke map's vehicle detector if it is missing; never fails the launch."""
+        if YOLO_MAP_WEIGHTS.is_file() and YOLO_MAP_WEIGHTS.stat().st_size > 1_000_000:
+            info('detector for the smoke map: %s already present (%s)' % (
+                YOLO_MAP_WEIGHTS.name, human_bytes(YOLO_MAP_WEIGHTS.stat().st_size)))
+            return
+        info('detector for the smoke map: downloading %s' % YOLO_MAP_WEIGHTS.name)
+        note('  from %s' % YOLO_MAP_URL)
+        try:
+            size = download_file(YOLO_MAP_URL, YOLO_MAP_WEIGHTS)
+            if sha256_file(YOLO_MAP_WEIGHTS) != YOLO_MAP_SHA256:
+                YOLO_MAP_WEIGHTS.unlink(missing_ok=True)
+                raise LauncherError('the downloaded %s is not the published file (sha256 differs)'
+                                    % YOLO_MAP_WEIGHTS.name)
+        except (LauncherError, OSError) as exc:
+            self.warn('%s; %s finds the vehicles instead, so some smoke may be missed'
+                      % (exc, YOLO_WEIGHTS.name))
+            return
+        info('detector for the smoke map: saved %s (%s, sha256 verified)' % (
+            rel(YOLO_MAP_WEIGHTS), human_bytes(size)))
 
     # ------------------------------------------------------------------
     # Phases 4b and 4c — the smoke detectors' weights
@@ -2797,6 +2823,7 @@ class Launcher:
         info('%-22s %s' % ('api log:', prof.display(API_LOG)))
         info('%-22s %s' % ('web log:', prof.display(WEB_LOG)))
         info('%-22s %s' % ('yolo weights:', prof.display(YOLO_WEIGHTS)))
+        info('%-22s %s' % ('  with the smoke map:', prof.display(YOLO_MAP_WEIGHTS)))
         info('%-22s %s' % ('smoke model:', prof.display(UNET_WEIGHTS)))
 
         head('ports (probed on this host)')
@@ -2841,6 +2868,7 @@ class Launcher:
             ('3 npm', self._sim([prof.npm_display(), 'ci'])
                 + '   (cwd: %s)' % prof.display(FRONTEND_DIR)),
             ('4 yolo', 'GET ' + YOLO_URL),
+            ('4 yolo', 'GET %s   (sha256-pinned; both only if missing)' % YOLO_MAP_URL),
             ('4 synth', self._sim([vpy, '-m', SYNTH_MODULE])),
             ('4 train', self._sim([vpy, '-m', TRAIN_MODULE])),
             ('4 plates', self._sim([vpy, '-m', PLATE_STATUS_MODULE])

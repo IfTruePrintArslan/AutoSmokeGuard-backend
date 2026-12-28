@@ -98,7 +98,7 @@ COPY --from=builder /opt/venv /opt/venv
 # small: it excludes .venv/ (1.2GB), ml_assets/datasets/ (263MB training
 # data), media/, logs/, .env, any leftover db.sqlite3 and other
 # dev-only/runtime-generated state, so none of that can leak into the image
-# even though this is a broad `COPY . .`. ml_assets/*.pt (the YOLO + U-Net weights, ~13MB total)
+# even though this is a broad `COPY . .`. ml_assets/*.pt (the YOLO + U-Net weights, ~40MB total)
 # and ml_assets/metrics.json are NOT excluded — the analysis pipeline cannot
 # run without them and this image has no volume-mount/init-container story
 # for model weights today.

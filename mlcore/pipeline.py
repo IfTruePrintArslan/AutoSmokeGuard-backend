@@ -1036,6 +1036,8 @@ def _analyze_media(
         "plate_run": plate_run,
         # Which smoke detector produced the evidence, and why (see _smoke_gate).
         "smoke_source": _smoke_source_result(smoke_gate, cver_failure),
+        # Which vehicle detector ran, and why not the one that goes with the smoke map.
+        "vehicle_detector": _vehicle_detector_result(cfg, smoke_gate),
         # Whether low-confidence helper boxes took part in it (mlcore.smoke_helpers).
         "smoke_helper_boxes": _helper_boxes_result(smoke_gate, cver_failure, getattr(analyzer, "helper_failure", None)),
     }
@@ -1323,6 +1325,10 @@ def _plate_gate(cfg: MLConfig) -> _PlateGate:
 # Helper boxes (mlcore.smoke_helpers) go with the smoke map on every device and with
 # DB-Net on an Apple GPU (the evaluation is cited on MLConfig.smoke_helper_boxes).
 # ``result["smoke_helper_boxes"]`` says whether a run used them.
+#
+# The smoke map also brings its own vehicle detector (MLConfig.smoke_map_yolo_weights).
+# It stays for the whole run, even if the map fails part-way: the vehicles are followed
+# across the frames.  ``result["vehicle_detector"]`` names the one that ran.
 # --------------------------------------------------------------------------- #
 SMOKE_STATUS_MAP = "smoke_map"
 SMOKE_STATUS_DBNET = "dbnet_confirmed"
@@ -1358,6 +1364,10 @@ class _SmokeGate:
     #: The smoke map's analyser for this media.  Made with the gate, so that an error in
     #: it picks the next source instead of ending the analysis.
     source: Any = None
+    #: The smoke map's vehicle detector; ``None``: the run's own (``MLConfig.yolo_weights``).
+    vehicle_detector: VehicleDetector | None = None
+    #: Why the smoke map runs with the run's own detector although it has another one.
+    vehicle_detector_reason: str = ""
 
     @property
     def ready(self) -> bool:
@@ -1447,13 +1457,33 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
 
         stride = resolve_stride(cfg.smoke_map_stride, device)
         same = cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
+        vehicle_detector, vehicle_detector_reason = _smoke_map_vehicle_detector(cfg)
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
                           one_frame=None if same else one_frame,
-                          source=MapSource(cfg, grid_fn, stride, one_frame))
+                          source=MapSource(cfg, grid_fn, stride, one_frame),
+                          vehicle_detector=vehicle_detector,
+                          vehicle_detector_reason=vehicle_detector_reason)
     except Exception as exc:  # noqa: BLE001 - the next source must still run
         logger.warning("Smoke map check failed; using the next smoke source.", exc_info=True)
         return _SmokeGate(SMOKE_STATUS_FALLBACK, f"smoke map check failed ({type(exc).__name__})")
+
+
+def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, str]:
+    """The vehicle detector that goes with the smoke map, or ``(None, why not)``; ``""``: none is wanted."""
+    if not cfg.smoke_map_yolo_weights:
+        return None, ""
+    weights = Path(cfg.smoke_map_yolo_weights)
+    if not weights.is_file():
+        reason = f"{weights.name} not found"
+    else:
+        detector = VehicleDetector(replace(cfg, yolo_weights=str(weights)))
+        if detector.available:
+            return detector, ""
+        reason = f"{weights.name} does not load"
+    logger.warning("Vehicle detector of the smoke map not used: %s; %s finds the vehicles.",
+                   reason, Path(cfg.yolo_weights).name)
+    return None, reason
 
 
 def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
@@ -1505,6 +1535,13 @@ def _smoke_source_result(gate: _SmokeGate, failure: tuple[str, int, int] | None)
     }
 
 
+def _vehicle_detector_result(cfg: MLConfig, gate: _SmokeGate) -> dict[str, Any]:
+    """``result["vehicle_detector"]``: ``model`` (the weights' file stem), and in ``reason`` why the smoke
+    map ran without its own detector (``""``: it had it, or there was no map)."""
+    weights = gate.vehicle_detector.weights if gate.vehicle_detector is not None else cfg.yolo_weights
+    return {"model": Path(weights).stem, "reason": gate.vehicle_detector_reason}
+
+
 def _helper_boxes_result(gate: _SmokeGate, source_failure: tuple[str, int, int] | None,
                          helper_failure: str | None) -> dict[str, Any]:
     """``result["smoke_helper_boxes"]``: ``used``, and the error (class name) that stopped them part-way, if any."""
@@ -1524,7 +1561,9 @@ def _remove_written_artifacts(records: Sequence[Mapping[str, Any]], out_root: Pa
 
 
 def _use_smoke_map(analyzer: Any, gate: _SmokeGate) -> None:
-    """Switch one run's frame analyzer to the regions of the smoke map."""
+    """Switch one run's frame analyzer to the regions of the smoke map, and to its vehicle detector."""
+    if gate.vehicle_detector is not None:
+        analyzer.detector = gate.vehicle_detector
     analyzer.helper_boxes = gate.helper_boxes
     analyzer.cver = gate.source
 
@@ -1944,21 +1983,21 @@ def warmup(config: MLConfig | None = None) -> dict[str, Any]:
         config: Pipeline configuration; defaults are used when omitted.
 
     Returns:
-        ``{'device', 'detector_ready', 'segmenter_ready', 'segmenter_mode',
-        'elapsed_seconds'}``.
+        ``{'device', 'detector_ready', 'vehicle_detector', 'segmenter_ready',
+        'segmenter_mode', 'smoke_source', 'elapsed_seconds'}``.
     """
     started = time.time()
     cfg = (config or MLConfig()).validate()
 
-    detector = VehicleDetector(cfg)
     segmenter = SmokeSegmenter(cfg)
-    detector_ready = detector.warmup()
     segmenter_ready = segmenter.warmup()
     smoke_gate = _smoke_gate(cfg, "video")  # loads and warms the smoke map, or DB-Net in its place
+    detector_ready = (smoke_gate.vehicle_detector or VehicleDetector(cfg)).warmup()
 
     info = {
         "device": device_string(cfg.torch_device()),
         "detector_ready": bool(detector_ready),
+        "vehicle_detector": _vehicle_detector_result(cfg, smoke_gate),
         "segmenter_ready": bool(segmenter_ready),
         "segmenter_mode": segmenter.mode,
         "smoke_source": smoke_gate.as_result(),

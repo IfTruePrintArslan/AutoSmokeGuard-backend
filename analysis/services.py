@@ -311,13 +311,32 @@ def worst_severity(counts):
 #: Detector checkpoints a client may select via ``settings.model``.  Anything
 #: else in ``ml_assets`` (the segmenter, training checkpoints) is not a YOLO
 #: detector and must never be loaded as one.
-SELECTABLE_DETECTOR_MODELS = frozenset({'yolo11n', 'yolov8n'})
+SELECTABLE_DETECTOR_MODELS = frozenset({'yolo11n', 'yolo11s', 'yolov8n'})
+
+#: The one that goes with the smoke map, and only with it: a run that turns out
+#: not to use the map takes the configured default instead (``build_ml_config``).
+SMOKE_MAP_DETECTOR_MODEL = 'yolo11s'
 
 
 def default_model_name():
-    """Model id (file stem, never a path) of the configured default detector."""
+    """
+    Model id (file stem, never a path) of the detector a run uses when the
+    client names none: :data:`SMOKE_MAP_DETECTOR_MODEL` if the smoke map is
+    going to run and that file is there, else the configured default.
+
+    ``mlcore`` is imported lazily and may be missing or broken; that must not
+    take the settings page down, so any error means the configured default.
+    """
     from pathlib import Path
 
+    if _resolve_model_weights(SMOKE_MAP_DETECTOR_MODEL):
+        try:
+            from mlcore.smoke_map import smoke_map_in_use
+
+            if smoke_map_in_use():
+                return SMOKE_MAP_DETECTOR_MODEL
+        except Exception:  # noqa: BLE001 - see above
+            logger.debug('Could not ask mlcore for the smoke map.', exc_info=True)
     return Path(str(settings.ASG['YOLO_WEIGHTS'])).stem
 
 
@@ -435,8 +454,9 @@ def build_settings_snapshot(setting=None, overrides=None):
     if 'auto_generate_pdf' in overrides:
         snapshot['auto_generate_pdf'] = bool(overrides['auto_generate_pdf'])
 
-    # The snapshot records the model id actually used -- never a path, never
-    # the raw request value.  ``build_ml_config`` re-resolves id -> file.
+    # The snapshot records the model id the run is going to use -- never a path,
+    # never the raw request value.  ``build_ml_config`` re-resolves id -> file,
+    # and the worker writes down the one that ran (``analysis.worker._persist``).
     weights = _resolve_model_weights(overrides.get('model'))
     from pathlib import Path
     snapshot['model'] = Path(weights).stem if weights else default_model_name()
@@ -478,10 +498,14 @@ def build_ml_config(snapshot):
     from mlcore import MLConfig
 
     snapshot = snapshot or {}
-    yolo_weights = (_resolve_model_weights(snapshot.get('model'))
-                    or str(settings.ASG['YOLO_WEIGHTS']))
+    default_weights = str(settings.ASG['YOLO_WEIGHTS'])
+    model = snapshot.get('model') or default_model_name()
+    weights = _resolve_model_weights(model) or default_weights
+    with_smoke_map = model == SMOKE_MAP_DETECTOR_MODEL and weights != default_weights
     kwargs = {
-        'yolo_weights': yolo_weights,
+        'yolo_weights': default_weights if with_smoke_map else weights,
+        # '': the detector above, also when the smoke map runs.
+        'smoke_map_yolo_weights': weights if with_smoke_map else '',
         'segmenter_weights': str(settings.ASG['SEGMENTER_WEIGHTS']),
         'dbnet_weights': (str(settings.ASG['DBNET_WEIGHTS'])
                           if settings.ASG.get('DBNET_WEIGHTS') else None),
