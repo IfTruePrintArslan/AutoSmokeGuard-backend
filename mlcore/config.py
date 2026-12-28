@@ -303,15 +303,16 @@ class MLConfig:
     smoke_map_min_hits: int = 4
     smoke_map_min_run: int = 3
     smoke_map_min_fraction: float = 0.30
-    smoke_map_window_rows: int = 60
+    smoke_map_window_rows: int = 30
     #: ... and this mean strength over its strongest frames, averaged as logits (over all its
-    #: frames with smoke if there are fewer).  0: not asked.  ``smoke_map_strength_frames`` is
-    #: their number at three sampled frames a second; at more it grows with them
-    #: (:func:`mlcore.tracking.frames_per_third`).
+    #: frames with smoke if there are fewer).  0: not asked.  A vehicle's is taken over
+    #: ``smoke_map_strength_frames`` frames at every frame rate.
     smoke_map_min_strength: float = 0.85
     smoke_map_strength_frames: int = 6
     #: Smoke without a vehicle (:mod:`mlcore.smoke_unowned`): the same for the regions on frames
-    #: without a vehicle, joined over time.  0: never.
+    #: without a vehicle, joined over time.  0: never.  There is no window, and
+    #: ``smoke_map_strength_frames`` is the number at three sampled frames a second: at more it
+    #: grows with them (:func:`mlcore.tracking.frames_per_third`).
     smoke_map_unowned_min_strength: float = 0.77
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
     #: this P(smoke) connect are one plume, and only the vehicle it belongs to is listed with

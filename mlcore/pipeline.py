@@ -1026,7 +1026,7 @@ def _analyze_media(
     # that yielded exactly one decodable frame.
     single_frame = frames_processed <= 1
     tracks = tracker.tracks
-    persistence = _persistence_rule(cfg, smoke_gate, media_meta["fps"])
+    persistence = _persistence_rule(cfg, smoke_gate)
     confirmed = persistent_tracks(tracks, *persistence)
     transient = bool(smoke_regions) and not single_frame and not confirmed
     # The smoke map's rule judges every vehicle by itself, the others' the clip.
@@ -1845,22 +1845,23 @@ def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, 
     return None, reason
 
 
-def _persistence_rule(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> PersistenceRule:
-    """What a vehicle in a video of *fps* frames a second needs to count as smoking; the smoke map has its own values."""
+def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
+    """What a vehicle in a video needs to count as smoking; the smoke map has its own values."""
     if gate.status == SMOKE_STATUS_MAP:
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
                                cfg.moved_by_sensitivity(cfg.smoke_map_min_strength),
-                               cfg.smoke_map_strength_frames * frames_per_third(fps, cfg.frame_sample_rate),
-                               cfg.smoke_map_window_rows)
+                               cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
 
 
 def _unowned_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> UnownedSmoke | None:
-    """The collector of smoke without a vehicle for this media; ``None``: it is not looked for."""
+    """The collector of smoke without a vehicle for a video of *fps* frames a second; ``None``: it is not looked for."""
     if gate.status != SMOKE_STATUS_MAP or cfg.smoke_map_unowned_min_strength <= 0:
         return None
-    rule = _persistence_rule(cfg, gate, fps)._replace(
-        min_strength=cfg.moved_by_sensitivity(cfg.smoke_map_unowned_min_strength))
+    # Its strength is taken over more frames where they lie closer; UnownedSmoke asks no window.
+    rule = _persistence_rule(cfg, gate)._replace(
+        min_strength=cfg.moved_by_sensitivity(cfg.smoke_map_unowned_min_strength),
+        strength_frames=cfg.smoke_map_strength_frames * frames_per_third(fps, cfg.frame_sample_rate))
     return UnownedSmoke(rule, MAX_ANNOTATED_FRAMES)
 
 

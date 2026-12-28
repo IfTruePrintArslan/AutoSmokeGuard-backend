@@ -62,7 +62,7 @@ def test_in_the_middle_every_bit_stays_and_never_stays_never():
 def asked_of(cfg):
     """The thresholds a run with *cfg* works with: ``(those that move, those that do not)``."""
     gate = P._SmokeGate(P.SMOKE_STATUS_MAP, '')
-    rule, photo, video = P._persistence_rule(cfg, gate, 15.0), cfg.smoke_map_regions(True), cfg.smoke_map_regions(False)
+    rule, photo, video = P._persistence_rule(cfg, gate), cfg.smoke_map_regions(True), cfg.smoke_map_regions(False)
     lone = P._unowned_smoke(cfg, gate, 15.0).rule
     return ((rule.min_strength, lone.min_strength, photo.confirm_threshold, photo.unowned_threshold),
             (rule._replace(min_strength=0), lone._replace(min_strength=0),
