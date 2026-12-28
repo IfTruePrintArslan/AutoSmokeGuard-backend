@@ -158,11 +158,6 @@ class VehicleDetector:
             self._loaded = True
         return self._model
 
-    @property
-    def worked(self) -> bool:
-        """``False`` when it was asked and the model failed on every frame: "no vehicles" then means nothing."""
-        return self.asked == 0 or self.failed < self.asked
-
     def warmup(self, size: int = 640) -> bool:
         """Run one throwaway inference so the first real call is not slow.
 

@@ -197,7 +197,9 @@ def whole(record, shape=FRAME_IMG.shape):
 def test_the_record_has_the_fields_of_the_other_paths():
     other = analyze(CVerSource(MLConfig(enhance=False).validate(), ScriptedSegmenter([0.9]), lambda raw: PLUME, 1))[0]
     record = analyze(source(PLUME)[0])[0]
-    assert set(record) == {*other, 'mask_threshold', 'strength'}
+    assert set(record) == {*other, 'mask_threshold', 'strength', 'regions', 'mask_of'}
+    photo = analyze(source(PLUME, one_frame=True)[0])[0]
+    assert set(photo) == {*other, 'mask_threshold', 'strength'}, 'no plumes to follow'
     assert record['source'] == 'smoke_map'
     assert record['severity'] in {'low', 'moderate', 'high'} and 0 <= record['intensity'] <= 1
     assert record['mask'].dtype == np.float32

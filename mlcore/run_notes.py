@@ -22,7 +22,13 @@ DETECTOR_NAMES = {
 
 NO_FRAMES = "No frame of this file could be processed, so nothing was checked for smoke."
 NO_VEHICLES = "The vehicle detector did not work, so no vehicle could be found in this file."
+FEWER_VEHICLES = ("The vehicle detector did not work on {failed} of the {asked} frames, so vehicles may be missing "
+                  "from this result.")
 SMALLER_VEHICLE_DETECTOR = "The larger vehicle detector was not available, so the smaller one looked for the vehicles."
+
+#: Share of the frames without an answer of the vehicle detector from which on the reader is told.  One lost
+#: frame of many changes nothing, the tracker bridges it.
+MISSED_SHARE = 0.1
 
 
 def _listed(names: Sequence[str]) -> str:
@@ -49,20 +55,26 @@ def _stand_in(source: str, better: Mapping[str, bool]) -> str:
 
 
 def smoke_detector(source: str, better: Mapping[str, bool] | None = None, *, frames: int = 1,
-                   vehicles_searched: bool = True, smaller_vehicle_detector: bool = False) -> dict[str, Any]:
+                   vehicle_failures: tuple[int, int] = (0, 0),
+                   smaller_vehicle_detector: bool = False) -> dict[str, Any]:
     """``result["smoke_detector"]``: ``{"source", "backup", "note"}``.
 
     *source* is a key of :data:`DETECTOR_NAMES`.  *better* are the detectors that should have run in its
     place, best first, each with whether it failed during the analysis (else it was not available); a
-    detector that a setting switched off is not among them.  *vehicles_searched*: the vehicle detector
-    worked on at least one frame.  *smaller_vehicle_detector*: it stood in for the one of the smoke map.
+    detector that a setting switched off is not among them.  *vehicle_failures*: on how many frames the
+    vehicle detector gave no answer, and how many it was asked about.  *smaller_vehicle_detector*: it stood
+    in for the one of the smoke map.
     """
+    failed, asked = vehicle_failures
     if frames <= 0:
         notes = [NO_FRAMES]
     else:
         notes = [_stand_in(source, better)] if better else []
-        if not vehicles_searched:
+        if 0 < asked == failed:
             notes.append(NO_VEHICLES)
-        elif smaller_vehicle_detector:
-            notes.append(SMALLER_VEHICLE_DETECTOR)
+        else:
+            if smaller_vehicle_detector:
+                notes.append(SMALLER_VEHICLE_DETECTOR)
+            if failed and failed >= MISSED_SHARE * asked:
+                notes.append(FEWER_VEHICLES.format(failed=failed, asked=asked))
     return {"source": source, "backup": bool(notes), "note": " ".join(notes)}

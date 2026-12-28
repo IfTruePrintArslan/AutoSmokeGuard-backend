@@ -36,13 +36,16 @@ has smoke, :meth:`MapSource.unidentified` reports the strong regions that belong
 one finding of a vehicle type of its own.  In a video :meth:`MapSource.free_regions` hands over
 the regions of every frame without a vehicle, and :mod:`mlcore.smoke_unowned` decides after the
 scan.  So does :mod:`mlcore.plumes` with what :meth:`MapSource.plume_regions` says of every map: which
-of several vehicles with smoke is the one that makes it.
+of several vehicles with smoke is the one that makes it.  That one also gets what the others had of it, so
+in a video the record keeps its ``regions`` apart (:class:`SmokeRegion`, added up again by
+:meth:`MapSource.together`), and ``mask_of`` draws some of them without the others.
 """
 
 from __future__ import annotations
 
-from functools import cache
-from typing import Any, Mapping, Sequence
+from functools import cache, partial
+from itertools import count
+from typing import Any, Collection, Mapping, NamedTuple, Sequence
 
 import cv2
 import numpy as np
@@ -50,7 +53,7 @@ import numpy as np
 from .config import UNIDENTIFIED_VEHICLE_TYPE
 from .intensity import cut_score, map_severity_score
 from .plumes import PlumeRegion
-from .smoke_cver import Box, GridFn, RegionSource, _box, _region_crop
+from .smoke_cver import Box, GridFn, RegionSource, _box, _crop_box, _region_crop
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD
 from .smoke_unowned import FreeFrame, FreeRegion, box_around
 
@@ -107,6 +110,28 @@ def _outline(region: Mapping[str, np.ndarray]) -> Box:
             float(region["x1"].max()), float(region["y1"].max()))
 
 
+def _mask_of(regions: Sequence[Mapping[str, Any]], grid: np.ndarray, shape: Sequence[int],
+             numbers: Collection[int]) -> tuple[int, int, np.ndarray]:
+    """``(right, down, mask)``: the mask of those *regions* of a vehicle's smoke that have one of the *numbers*, and
+    how far it lies from the top left corner of the mask of all."""
+    pixels = _at_pixels(grid, shape)
+    whole = _drawn_mask(_together(regions), pixels, grid.shape)[0]
+    box, mask = _drawn_mask(_together([r for r in regions if r["number"] in numbers]), pixels, grid.shape)
+    return box[0] - whole[0], box[1] - whole[1], mask
+
+
+class SmokeRegion(NamedTuple):
+    """One region of a vehicle's smoke, as far as it matters for the numbers of the whole."""
+
+    #: That of its :class:`mlcore.plumes.PlumeRegion`.
+    number: int
+    box: Box
+    strength: float
+    #: Its pixels that are smoke, and P(smoke) summed over them.
+    pixels: int
+    total: float
+
+
 class MapSource(RegionSource):
     """Per-media smoke analyser on the smoke map."""
 
@@ -123,10 +148,18 @@ class MapSource(RegionSource):
         self._free: tuple[int, FreeFrame | None] = (-1, None)
         #: From which P(smoke) on touching patches are one plume (:meth:`plume_regions`); 0: nobody asks.
         self._part_threshold = 0.0 if one_frame else config.smoke_map_part_threshold
+        #: Numbers for the regions of the run.
+        self._numbers = count()
         #: Set when the vehicle threshold is above the default: a box from this confidence on is not listed
         #: then, but there is a vehicle in the picture all the same, and loose smoke is as a rule that vehicle's.
         self.in_view_conf = (MAX_VEHICLE_THRESHOLD
                              if self._collects_free and config.conf_threshold > MAX_VEHICLE_THRESHOLD else None)
+
+    def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
+        regions = super()._regions(raw, working)
+        for region in regions:
+            region["number"] = next(self._numbers)
+        return regions
 
     def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
         owned: dict[int, list[Mapping[str, np.ndarray]]] = {}
@@ -141,9 +174,37 @@ class MapSource(RegionSource):
         if not strongest:
             return {}
         pixels = _at_pixels(self._grid, working.shape)
-        return {owner: self._map_record(_together(owned[owner]), strength, pixels, self._grid.shape,
-                                        detections[owner], working)
-                for owner, strength in strongest.items()}
+        out = {}
+        for owner, strength in strongest.items():
+            out[owner] = self._map_record(_together(owned[owner]), strength, pixels, self._grid.shape,
+                                          detections[owner], working)
+            if self._part_threshold > 0:        # after the scan they can turn out to be another vehicle's
+                out[owner]["regions"] = tuple(self._measured(region, pixels) for region in owned[owner])
+                out[owner]["mask_of"] = partial(_mask_of, owned[owner], self._grid, working.shape[:2])
+        return out
+
+    def _measured(self, region: Mapping[str, Any], pixels: np.ndarray) -> SmokeRegion:
+        values = _region_mask(region, pixels)[1]
+        smoke = values[values >= self.block_threshold]
+        return SmokeRegion(region["number"], _outline(region), region_strength(region["values"], self.rule.score),
+                           smoke.size, float(smoke.sum(dtype=np.float64)))
+
+    def together(self, regions: Sequence[SmokeRegion], detection: Mapping[str, Any],
+                 shape: Sequence[int]) -> dict[str, Any]:
+        """What a result says of the smoke of *detection* if it is these *regions* of one frame.
+
+        The same numbers as if the map had given them to it: they have no pixel in common, so they add up.
+        """
+        pixels = sum(region.pixels for region in regions)
+        mean = round(sum(region.total for region in regions) / pixels, 6) if pixels else 0.0
+        x0, y0, x1, y1 = zip(*(region.box for region in regions))
+        left, top, right, bottom = _crop_box((min(x0), min(y0), max(x1), max(y1)), *shape[:2])
+        return {
+            **self._severity({"mask_pixels": pixels, "mean_opacity": mean}, detection, shape),
+            "confidence": round(max(region.strength for region in regions), 6),
+            "area_ratio": round(pixels / ((right - left) * (bottom - top)), 6),
+            "opacity": mean,
+        }
 
     def unidentified(self, raw: np.ndarray, working: np.ndarray) -> dict[str, Any] | None:
         """The smoke of a photo that belongs to no box, as one record like a detection's, or ``None``.
@@ -200,8 +261,8 @@ class MapSource(RegionSource):
         for region in self.regions:
             left, top, right, bottom = (region[side][:, None] for side in ("x0", "y0", "x1", "y1"))
             touches = ((np.minimum(right, x1) > np.maximum(left, x0)) & (np.minimum(bottom, y1) > np.maximum(top, y0)))
-            found.append(PlumeRegion(_outline(region), int(parts[region["block"]]), region.get("owner"),
-                                     tuple(np.flatnonzero(touches.any(axis=0)).tolist())))
+            found.append(PlumeRegion(region["number"], _outline(region), int(parts[region["block"]]),
+                                     region.get("owner"), tuple(np.flatnonzero(touches.any(axis=0)).tolist())))
         return found
 
     def _free_frame(self, regions: Sequence[Mapping[str, np.ndarray]], shape: tuple[int, int]) -> FreeFrame:

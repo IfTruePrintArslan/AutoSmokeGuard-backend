@@ -45,10 +45,16 @@ def frames(entries):
 
 
 def test_the_strongest_smoke_comes_first_then_the_larger():
-    entries = [entry(0), entry(1, on(0, 0.5), on(0, 0.5)), entry(2, on(0, 0.7, pixels=10)),
-               entry(3, on(0, 0.7, pixels=90)), entry(4, on(0)), entry(5, on(0, 0.7, pixels=90))]
-    assert frames(chosen(entries, 9)) == [3, 5, 2, 1, 4, 0], 'and of two alike the earlier'
+    entries = [entry(1, on(0, 0.5), on(0, 0.5)), entry(2, on(0, 0.7, pixels=10)),
+               entry(3, on(0, 0.7, pixels=90)), entry(5, on(0, 0.7, pixels=90))]
+    assert frames(chosen(entries, 9)) == [3, 5, 2, 1], 'and of two alike the earlier'
     assert chosen([], 9) == []
+
+
+def test_a_frame_without_smoke_is_shown_only_when_there_is_none_with_it():
+    empty, clean, busy = entry(0), entry(4, on(0)), entry(6, on(0), on(1))
+    assert frames(chosen([empty, clean, busy], 9)) == [6, 4, 0]
+    assert frames(chosen(iter([empty, clean, entry(1, on(0, 0.1)), busy, entry(2, on(0), on(None, 0.2))]), 9)) == [2, 1]
 
 
 def test_after_the_main_picture_every_smoking_vehicle_has_its_best_one():
@@ -62,7 +68,7 @@ def test_the_choice_uses_the_smoke_that_is_left():
     """A vehicle that did not pass has lost its smoke since the frame was kept."""
     first, second = entry(0, on(0, 0.9)), entry(1, on(1, 0.5))
     first[4][0]['smoke'] = None
-    assert frames(chosen([first, second], 9)) == [1, 0]
+    assert frames(chosen([first, second], 9)) == [1]
 
 
 def keep(stream, size=6, evidence=lambda track: 0):

@@ -382,7 +382,8 @@ def test_only_when_no_vehicle_of_the_video_smokes(run, tmp_path, beside, kinds):
     assert [v['frame_number'] for v in result['vehicles']] == sorted(v['frame_number'] for v in result['vehicles'])
     assert files(tmp_path / 'out') == written(result)
     if kinds == {'car', 'unidentified'}:
-        assert result['annotated_frames'][0] == 'frames/frame_000002.jpg' and len(result['annotated_frames']) == 10
+        assert [Path(name).stem for name in result['annotated_frames']] == [
+            f'frame_{frame:06d}' for frame in (2, 3, 4, 1, 0)], 'only those with the smoke'
         assert [e['vehicle_type'] for e in result['identified_vehicles']] == ['car']
 
 

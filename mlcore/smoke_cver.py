@@ -173,6 +173,13 @@ def _follow(roi: Mapping[str, int], before: Box, after: Box, shape: Sequence[int
             "w": roi["w"], "h": roi["h"]}
 
 
+def _crop_box(outline: Sequence[float], h: int, w: int) -> tuple[int, int, int, int]:
+    """The *outline* ``(x0, y0, x1, y1)`` in whole pixels and 10 % larger on each side, inside the frame."""
+    x0, y0, x1, y1 = int(outline[0]), int(outline[1]), math.ceil(outline[2]), math.ceil(outline[3])
+    px, py = int(0.1 * (x1 - x0)), int(0.1 * (y1 - y0))
+    return max(0, x0 - px), max(0, y0 - py), min(w, x1 + px), min(h, y1 + py)
+
+
 def _region_crop(region: Mapping[str, Any], h: int, w: int) -> tuple[tuple[int, int, int, int], np.ndarray]:
     """The region's crop box (bbox + 10 % each side, inside the frame) and its pixel mask in that box.
 
@@ -184,9 +191,7 @@ def _region_crop(region: Mapping[str, Any], h: int, w: int) -> tuple[tuple[int, 
     y0 = region["y0"].astype(np.int64)
     x1 = np.ceil(region["x1"]).astype(np.int64)
     y1 = np.ceil(region["y1"]).astype(np.int64)
-    bx0, by0, bx1, by1 = int(x0.min()), int(y0.min()), int(x1.max()), int(y1.max())
-    px, py = int(0.1 * (bx1 - bx0)), int(0.1 * (by1 - by0))
-    box = (max(0, bx0 - px), max(0, by0 - py), min(w, bx1 + px), min(h, by1 + py))
+    box = _crop_box((x0.min(), y0.min(), x1.max(), y1.max()), h, w)
     inside = np.zeros((box[3] - box[1], box[2] - box[0]), bool)
     for a, b, c, d in zip(y0 - box[1], y1 - box[1], x0 - box[0], x1 - box[0]):
         inside[a:b, c:d] = True

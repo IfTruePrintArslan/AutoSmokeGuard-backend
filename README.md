@@ -522,12 +522,19 @@ it, whoever its regions were given to:
 - a plume belongs to the vehicle whose boxes its regions overlap on the most frames. A
   vehicle needs 4 frames (`smoke_map_min_hits`) in plumes of its own to keep its smoke.
 
-The others are clean vehicles from then on. Their rows stay, but without smoke, their plates
-are not read, and `total_smoke`, the severity and the pictures come from the vehicles that are
-left. Whether there is an alarm does not change, nor does `smoke_persistence`. On 212
-development videos with a vehicle on the list, every entry judged by hand, an innocent one
-stood beside the right one in 19 and does in 3 with this rule; the right one is there in 205
-either way. If two vehicles smoke into one cloud, only one of them is listed.
+The others are clean vehicles from then on: their rows stay, but without smoke, and their
+plates are not read. Their helper boxes (below) are not reported, so a vehicle known only from
+those is not in the result. What they had of a plume **goes to its owner**, on every sampled
+frame on which that has a box, as if the map had given it these regions in the first place:
+strength, area, severity and `total_smoke` follow, and the pictures draw them as the owner's.
+Two things are missing: smoke on a frame without the owner is not reported, and where no mask
+file written during the scan shows just the smoke the row has now, it has none (`mask_path` is
+`null`).
+
+Whether there is an alarm does not change, nor does `smoke_persistence`. On 212 development
+videos with a vehicle on the list, every entry judged by hand, an innocent one stood beside the
+right one in 19 and does in 3 with this rule; the right one is there in 205 either way. If two
+vehicles smoke into one cloud, only one of them is listed, and it gets the smoke of both.
 
 **Photos**, and videos with a single sampled frame, have settings of their own
 (`smoke_map_photo_*`), because one look has to decide: a region from P ≥ 0.3 on is smoke
@@ -579,7 +586,8 @@ request (`settings.model`) is used as it is.
 - *The first picture*, which is the preview as well, is the frame with the highest severity
   score; between equal ones the frame with more smoke. After it comes the best frame of
   every other smoking vehicle (`mlcore/pictures.py`). Smoke without a vehicle also has a
-  picture of the frame with its strongest region.
+  picture of the frame with its strongest region. If any picture shows smoke, those without
+  are left out, so a video with an alarm can have fewer than the usual twelve.
 - *On the pictures* (`draw_findings` in `mlcore/annotate.py`) a vehicle has the name it has
   on the result page and its severity on that frame, "Truck 1: HIGH 0.82". Specks of a few
   patches beside a plume are left out of the drawing; they are in the mask and in the score.
@@ -642,11 +650,11 @@ as well (`null` for analyses from before): `{"source": "smoke_map" | "dbnet" |
 true, something stood in for a better part or did not work, and `note` says what in a plain
 sentence, without file names and errors: a smoke detector that was not available or
 failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("0 vehicles"
-says nothing then), a file of which no frame could be processed. A detector chosen by a
-setting is no backup. Before a run, `GET /api/health/` says whether both files of the map
-are there and match (`ml_assets.smoke_map`; without them the app still works, so `status`
-stays `ok`), and `GET /api/settings` whether the next analysis will use it
-(`runtime.smoke_map`).
+says nothing then) or on a tenth of them or more (some vehicles may be missing), a file of
+which no frame could be processed. A detector chosen by a setting is no backup. Before a run,
+`GET /api/health/` says whether both files of the map are there and match
+(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), and
+`GET /api/settings` whether the next analysis will use it (`runtime.smoke_map`).
 
 ### Helper boxes: smoke of vehicles the detector is unsure about
 
@@ -663,7 +671,9 @@ part in the smoke step, and nowhere else (`mlcore/smoke_helpers.py`):
   threshold is; a vehicle with boxes above it on half of its frames keeps their type);
 - a vehicle confirmed this way is listed once, also when its normal boxes had formed
   several tracks; boxes in view at the same time stay different vehicles;
-- all other helper boxes are dropped, with their files.
+- all other helper boxes are dropped, with their files, and in a video on the smoke map also
+  those of a confirmed vehicle whose smoke turns out to be another one's ("One owner for one
+  plume", above).
 
 With the smoke map they are on for photos and videos on every device. On the DB-Net
 path they are on for videos on Apple GPUs (mps) only, and there the SmokeUNet must

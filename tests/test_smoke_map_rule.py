@@ -224,7 +224,7 @@ def test_the_pictures_are_ranked_by_the_smoke_that_is_left(run):
     both = run(frames, 'both', smoke_map_min_hits=1, smoke_map_min_run=1, smoke_map_min_fraction=0)
     assert pictures(both)[0] == 'frame_000005', 'the premise'
     result = run(frames)
-    assert result['total_smoke'] == 7 and pictures(result)[-1] == 'frame_000005'
+    assert result['total_smoke'] == len(pictures(result)) == 7 and 'frame_000005' not in pictures(result)
 
 
 def test_two_smoking_vehicles_both_keep_theirs(run):

@@ -179,7 +179,7 @@ def joined_tracks(
     single_frame: bool,
     frame_step: int,
     frame_width: int,
-    smoked: Collection[int] = (),
+    smoking: Collection[int] | None = None,
 ) -> dict[int, int]:
     """``{joined track: track it is listed under}`` for media on the smoke map (see the module docstring).
 
@@ -189,8 +189,7 @@ def joined_tracks(
         single_frame: The media yielded one frame only (a photo).
         frame_step: Frames of the video from one sampled frame to the next.
         frame_width: Width of a frame in pixels.
-        smoked: Tracks that count as smoking although their rows have no smoke any more
-            (:mod:`mlcore.plumes`), so that the answer is the one from before they lost it.
+        smoking: The tracks that count as smoking; ``None``: those with smoke on a row.
 
     As in :func:`duplicate_tracks` the survivor is the track seen first, and every group has
     at least one smoking track.
@@ -203,7 +202,7 @@ def joined_tracks(
         seen = tracks.setdefault(int(track), _Seen())
         seen.boxes.setdefault(int(record["frame_number"]) // max(1, int(frame_step)), []).append(box)
         seen.kinds[str(record.get("vehicle_type"))] += 1
-        seen.smokes |= isinstance(record.get("smoke"), Mapping) or int(track) in smoked
+        seen.smokes |= isinstance(record.get("smoke"), Mapping) if smoking is None else int(track) in smoking
 
     order = sorted(tracks)
     links: list[tuple[bool, float, int, int]] = []

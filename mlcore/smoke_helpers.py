@@ -57,6 +57,8 @@ Rule
   Helper boxes linked to a normal vehicle that is reported without them add nothing.
 * Every other helper box is dropped, with its files.  What is left is the result of
   the normal boxes alone, at the same confirmation threshold.
+* In a video on the smoke map a confirmed vehicle can still turn out to have the smoke of
+  another one (:mod:`mlcore.plumes`).  Its helper boxes are dropped then as well.
 
 Severity is the score of the run's smoke source.  On the DB-Net path that is multiplied
 by the box confidence, so a helper row can never leave the "low" band at the default

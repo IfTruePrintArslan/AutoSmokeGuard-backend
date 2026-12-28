@@ -74,11 +74,21 @@ def test_the_vehicle_detector_and_unreadable_files_are_worth_a_note_too():
         assert found['source'] == source and found['backup'] is True
         return found['note']
 
+    never, partly = (40, 40), (4, 40)
+    fewer = 'The vehicle detector did not work on 4 of the 40 frames, so vehicles may be missing from this result.'
     assert note(smaller_vehicle_detector=True) == run_notes.SMALLER_VEHICLE_DETECTOR
-    assert note(vehicles_searched=False) == run_notes.NO_VEHICLES
-    assert note(vehicles_searched=False, smaller_vehicle_detector=True) == run_notes.NO_VEHICLES, 'neither found any'
-    assert note('dbnet', {'smoke_map': False}, vehicles_searched=False) == f'{MAP_MISSING} {run_notes.NO_VEHICLES}'
-    assert note('dbnet', {'smoke_map': True}, frames=0, vehicles_searched=False) == run_notes.NO_FRAMES
+    assert note(vehicle_failures=never) == run_notes.NO_VEHICLES
+    assert note(vehicle_failures=never, smaller_vehicle_detector=True) == run_notes.NO_VEHICLES, 'neither found any'
+    assert note(vehicle_failures=partly) == fewer
+    assert note(vehicle_failures=partly, smaller_vehicle_detector=True) == (
+        f'{run_notes.SMALLER_VEHICLE_DETECTOR} {fewer}')
+    assert note('dbnet', {'smoke_map': False}, vehicle_failures=never) == f'{MAP_MISSING} {run_notes.NO_VEHICLES}'
+    assert note('dbnet', {'smoke_map': True}, frames=0, vehicle_failures=never) == run_notes.NO_FRAMES
+
+
+@pytest.mark.parametrize('failures', [(0, 0), (0, 40), (3, 40)])
+def test_a_frame_the_vehicle_detector_lost_now_and_then_is_not_worth_one(failures):
+    assert run_notes.smoke_detector('smoke_map', vehicle_failures=failures)['note'] == ''
 
 
 # --------------------------------------------------------------------------- #
@@ -150,17 +160,19 @@ def test_networks_that_fail_on_the_way(note, first_bad):
     assert note('photo', grid=broken_from(0))[1].endswith('so the whole file was analysed again with the SmokeUNet.')
 
 
-@pytest.mark.parametrize('bad_frames, note_expected', [(8, run_notes.NO_VEHICLES), (7, '')],
-                         ids=['on every frame', 'on all but one'])
+@pytest.mark.parametrize('answers, note_expected', [
+    (0, run_notes.NO_VEHICLES),
+    (1, 'The vehicle detector did not work on 7 of the 8 frames, so vehicles may be missing from this result.'),
+    (8, '')], ids=['on every frame', 'after its first answer', 'never'])
 @pytest.mark.parametrize('failure', ['raises', 'does not load'])
-def test_a_vehicle_detector_that_fails(note, monkeypatch, failure, bad_frames, note_expected):
+def test_a_vehicle_detector_that_fails(note, monkeypatch, failure, answers, note_expected):
     """Without the note "0 vehicles" reads as an empty road."""
     asked = []
 
     class Net(ScriptedNetworks):
         def predict(self, *args, **kwargs):
             asked.append(1)
-            if len(asked) <= bad_frames:
+            if len(asked) > answers:
                 raise RuntimeError('MPS backend out of memory')
             return super().predict(*args, **kwargs)
 
@@ -168,7 +180,7 @@ def test_a_vehicle_detector_that_fails(note, monkeypatch, failure, bad_frames, n
         if failure == 'raises':
             return Net()
         asked.append(1)
-        return None if len(asked) <= bad_frames else ScriptedNetworks()
+        return None if len(asked) > answers else ScriptedNetworks()
 
     assert note(prepare=lambda: monkeypatch.setattr(P.VehicleDetector, '_ensure_model', load)) == (
         'smoke_map', note_expected)

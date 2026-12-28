@@ -4,7 +4,8 @@ Nothing here has a part in the verdict.  :func:`mlcore.annotate.draw_findings` d
 
 The first picture is the main one of the result: the frame with the highest severity value
 of the media, and between equal ones the frame with more smoke.  After it comes the best
-frame of every other smoking vehicle, then the rest by the same order.
+frame of every other smoking vehicle, then the rest by the same order.  Where there is smoke, no
+frame without it is shown, even if that means fewer pictures.
 
 Which vehicles smoke is known only after the scan, when the frames are gone.  So
 :func:`shortlist` keeps candidates during the scan, among them the best frame of each vehicle
@@ -77,8 +78,10 @@ def shortlist(entries: Sequence[Entry], new: Entry, size: int, evidence: Callabl
 
 
 def chosen(entries: Iterable[Entry], size: int) -> list[Entry]:
-    """The *size* entries to draw, in the order of the module docstring, once the verdict and the list are known."""
-    ranked = sorted(((smoke_interest(entry[4]), *entry[1:]) for entry in entries), key=_order, reverse=True)
+    """At most *size* entries to draw, in the order of the module docstring, once verdict and list are known."""
+    entries = list(entries)
+    smoky = [entry for entry in entries if any(vehicle.get("smoke") for vehicle in entry[4])]
+    ranked = sorted(((smoke_interest(entry[4]), *entry[1:]) for entry in smoky or entries), key=_order, reverse=True)
     if not ranked:
         return []
     order = dict.fromkeys([0, *sorted(_best_entries(ranked).values()), *range(len(ranked))])
