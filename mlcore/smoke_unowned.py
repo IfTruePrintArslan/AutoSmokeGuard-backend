@@ -39,7 +39,7 @@ import numpy as np
 from .pictures import smoke_interest
 from .tracking import PersistenceRule, Track, mean_strength, track_is_persistent
 
-__all__ = ["FreeFrame", "FreeRegion", "UnownedSmoke", "box_around"]
+__all__ = ["FreeFrame", "FreeRegion", "RegionChains", "UnownedSmoke", "box_around"]
 
 #: Sampled frames without a region a chain may bridge.
 MAX_GAP = 2
@@ -59,6 +59,35 @@ def box_around(boxes: Iterable[Box]) -> dict[str, int]:
     x0, y0, x1, y1 = zip(*boxes)
     x, y = int(min(x0)), int(min(y0))
     return {"x": x, "y": y, "w": math.ceil(max(x1)) - x, "h": math.ceil(max(y1)) - y}
+
+
+class RegionChains:
+    """Joins the regions of a video into chains, frame by frame; the rule is in the module docstring."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        #: Step and box of the newest region of every chain that can still go on.
+        self._newest: dict[int, tuple[int, Box]] = {}
+
+    def join(self, step: int, boxes: Sequence[Box]) -> list[int]:
+        """The chain of each region of a frame, by number; new ones where none fits.  Frames in time order."""
+        self._newest = {k: seen for k, seen in self._newest.items() if step - seen[0] - 1 <= MAX_GAP}
+        pairs = []
+        for k, (_step, last_box) in self._newest.items():
+            for i, box in enumerate(boxes):
+                overlap, distance = _compare(box, last_box)
+                if overlap > MIN_IOU + _TIE or distance < MAX_DISTANCE - _TIE:
+                    pairs.append((-round(overlap, 6), round(distance, 6), i, k))
+        taken: dict[int, int] = {}
+        for _overlap, _distance, i, k in sorted(pairs):
+            if i not in taken and k not in taken.values():
+                taken[i] = k
+        for i, box in enumerate(boxes):
+            if i not in taken:
+                taken[i] = self.count
+                self.count += 1
+            self._newest[taken[i]] = (step, box)
+        return [taken[i] for i in range(len(boxes))]
 
 
 class FreeRegion(NamedTuple):
@@ -121,10 +150,6 @@ class _Chain:
     def last(self) -> Sighting:
         return self.sightings[-1]
 
-    @property
-    def last_box(self) -> Box:
-        return self.last.regions[0].box
-
     def add(self, seen: Sighting) -> None:
         (region,) = seen.regions
         self.track.add(seen.step, seen.frame_index, (0.0, region.strength))     # 0: the rule asks for no severity
@@ -149,38 +174,21 @@ class UnownedSmoke:
         self.rule = rule._replace(min_fraction=0.0, window_rows=0)
         self.max_pictures = max_pictures
         self.chains: list[_Chain] = []
+        self._joiner = RegionChains()
         #: The frames to draw it on, by step.
         self._pictures: dict[int, _Picture] = {}
 
     def add(self, step: int, frame_index: int, timestamp: float, frame: FreeFrame, working: np.ndarray) -> None:
         """One free frame with regions, and its picture *working*; frames in time order."""
-        joined = self._join(step, [region.box for region in frame.regions])
+        joined = self._joiner.join(step, [region.box for region in frame.regions])
         for place, k in enumerate(joined):
+            if k == len(self.chains):
+                self.chains.append(_Chain(Track(track_id=k)))
             self.chains[k].add(Sighting(step, frame_index, timestamp, frame, (place,)))
         self._pictures[step] = _Picture(working, frame, joined)
         self._drop_pictures(step)
         if step in self._pictures:      # a copy: the decoder may use the picture's memory again
             self._pictures[step].image = working.copy()
-
-    def _join(self, step: int, boxes: Sequence[Box]) -> list[int]:
-        """The chain of each region of a frame, new ones made where none fits."""
-        pairs = []
-        for k, chain in enumerate(self.chains):
-            if step - chain.last.step - 1 > MAX_GAP:
-                continue
-            for i, box in enumerate(boxes):
-                overlap, distance = _compare(box, chain.last_box)
-                if overlap > MIN_IOU + _TIE or distance < MAX_DISTANCE - _TIE:
-                    pairs.append((-round(overlap, 6), round(distance, 6), i, k))
-        taken: dict[int, int] = {}
-        for _overlap, _distance, i, k in sorted(pairs):
-            if i not in taken and k not in taken.values():
-                taken[i] = k
-        for i in range(len(boxes)):
-            if i not in taken:
-                taken[i] = len(self.chains)
-                self.chains.append(_Chain(Track(track_id=taken[i])))
-        return [taken[i] for i in range(len(boxes))]
 
     def _drop_pictures(self, step: int) -> None:
         """Keep the *max_pictures* pictures most worth showing.

@@ -313,6 +313,10 @@ class MLConfig:
     #: Smoke without a vehicle (:mod:`mlcore.smoke_unowned`): the same for the regions on frames
     #: without a vehicle, joined over time.  Higher, because no vehicle supports them.  0: never.
     smoke_map_unowned_min_strength: float = 0.90
+    #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
+    #: this P(smoke) connect are one plume, and only the vehicle it belongs to is listed with
+    #: smoke.  0: every vehicle that some of the smoke was given to is.
+    smoke_map_part_threshold: float = 0.1
     # Photos, and videos with a single sampled frame: one look decides, so a region needs
     # the confirm threshold by itself and no persistence rule follows.  Values of their own.
     smoke_map_photo_region_threshold: float = 0.3
@@ -475,8 +479,10 @@ class MLConfig:
         for name, least in (("smoke_map_region_threshold", 0.01), ("smoke_map_photo_region_threshold", 0.01),
                             ("smoke_map_confirm_threshold", 0.0), ("smoke_map_photo_confirm_threshold", 0.0),
                             ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0),
-                            ("smoke_map_unowned_min_strength", 0.0)):
+                            ("smoke_map_unowned_min_strength", 0.0), ("smoke_map_part_threshold", 0.0)):
             setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
+        # Above the region threshold a region would be in no part.
+        self.smoke_map_part_threshold = min(self.smoke_map_part_threshold, self.smoke_map_region_threshold)
         if self.smoke_map_yolo_weights is None:
             default = self.yolo_weights == str(DEFAULT_YOLO_WEIGHTS)
             self.smoke_map_yolo_weights = str(SMOKE_MAP_YOLO_WEIGHTS) if default else ""

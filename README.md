@@ -511,6 +511,24 @@ such vehicle also keeps the single responses of the others.)
 `analyze_media(...)["smoke_persistence"]` lists the vehicles that passed, with their
 strength.
 
+**One owner for one plume.** A region goes to one vehicle a frame, so a truck that drives
+through the smoke of another, or a car parked beside it, can pass as well. If a video has
+more than one vehicle with smoke, `mlcore/plumes.py` therefore follows every plume through
+it, whoever its regions were given to:
+
+- regions are joined over time as those without a vehicle are (below), and regions that
+  faint smoke connects on a frame are pieces of one plume (patches with P ≥ 0.1 that
+  touch; `smoke_map_part_threshold`, 0 switches the rule off);
+- a plume belongs to the vehicle whose boxes its regions overlap on the most frames. A
+  vehicle needs 4 frames (`smoke_map_min_hits`) in plumes of its own to keep its smoke.
+
+The others are clean vehicles from then on. Their rows stay, but without smoke, their plates
+are not read, and `total_smoke`, the severity and the pictures come from the vehicles that are
+left. Whether there is an alarm does not change, nor does `smoke_persistence`. On 212
+development videos with a vehicle on the list, every entry judged by hand, an innocent one
+stood beside the right one in 19 and does in 3 with this rule; the right one is there in 205
+either way. If two vehicles smoke into one cloud, only one of them is listed.
+
 **Photos**, and videos with a single sampled frame, have settings of their own
 (`smoke_map_photo_*`), because one look has to decide: a region from P ≥ 0.3 on is smoke
 when the mean of its five highest patches is at least 0.44.

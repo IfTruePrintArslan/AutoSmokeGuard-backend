@@ -106,6 +106,7 @@ def block_regions(grid: np.ndarray, threshold: float, min_blocks: int, h: int, w
         for x, y in zip(xs, ys):
             tops[int(x)] = min(tops.get(int(x), 1 << 30), int(y))
         out.append({
+            "block": (int(ys[0]), int(xs[0])),      # one of its blocks, by its place in the grid
             "x0": x0, "x1": x1, "y0": y0, "y1": y1, "cy": float(((y0 + y1) / 2.0).mean()),
             "values": np.asarray(grid)[ys, xs],
             "tops": np.array([(cx * sx, min((cx + 1) * sx, w), cy * sy) for cx, cy in tops.items()], np.float32),
@@ -221,8 +222,11 @@ class RegionSource:
         self.stride = max(1, int(stride))
         self.block_threshold = block_threshold
         self.min_blocks = min_blocks
-        #: P(smoke) grid of the frame in hand.
+        #: P(smoke) grid of the frame in hand, and all its regions (``None``: it has no grid, see ``unowned``).
+        #: The ``"owner"`` of a region is the box it was given to: the vehicles are counted first, then
+        #: the helper boxes; a region without an owner has no such key.
         self._grid: np.ndarray | None = None
+        self.regions: list[dict[str, Any]] | None = None
         self._seen = 0
         self._previous: list[tuple[Box, dict[str, Any]]] = []
         #: Regions of the frame in hand that no box owns: after :meth:`analyze` no
@@ -245,7 +249,8 @@ class RegionSource:
         if index is None:
             index = self._seen
         self._seen = index + 1
-        self.unowned, self._carried_from = None, []
+        self.regions = self.unowned = None
+        self._carried_from = []
         boxes = [_box(d) for d in detections]
         if self.stride > 1 and index % self.stride:
             carried: dict[int, dict[str, Any]] = {}
@@ -303,8 +308,7 @@ class RegionSource:
         if not self.unowned:
             return {}
         regions = self.unowned
-        owners = self._owners(regions, boxes, working)
-        self.unowned = [region for region, owner in zip(regions, owners) if owner < 0]
+        owners = self._share_out(regions, boxes, working, first=len(detections))
         out = self._confirm_owned(regions, owners, working, helpers)
         self._previous_helpers = [(boxes[k], rec) for k, rec in out.items()]
         return out
@@ -317,10 +321,24 @@ class RegionSource:
         """Regions of a video frame without a vehicle (:mod:`mlcore.smoke_unowned`); ``None``: not collected."""
         return None
 
+    def plume_regions(self, boxes: Sequence[Mapping[str, Any]]) -> Any:
+        """All regions of a video frame with the *boxes* they touch (:mod:`mlcore.plumes`); ``None``: not collected."""
+        return None
+
     def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
         h, w = working.shape[:2]
         self._grid = self.grid_fn(raw)
-        return block_regions(self._grid, self.block_threshold, self.min_blocks, h, w)
+        self.regions = block_regions(self._grid, self.block_threshold, self.min_blocks, h, w)
+        return self.regions
+
+    def _share_out(self, regions, boxes: Sequence[Box], working: np.ndarray, first: int = 0) -> list[int]:
+        """The owner of each region, noted on it as well; what gets none stays in :attr:`unowned`."""
+        owners = self._owners(regions, boxes, working)
+        for region, owner in zip(regions, owners):
+            if owner >= 0:
+                region["owner"] = first + owner
+        self.unowned = [region for region, owner in zip(regions, owners) if owner < 0]
+        return owners
 
     def _owners(self, regions, boxes: Sequence[Box], working: np.ndarray) -> list[int]:
         cfg = self.config
@@ -336,9 +354,7 @@ class RegionSource:
         regions = self.unowned = self._regions(raw, working)
         if not regions:
             return {}
-        owners = self._owners(regions, boxes, working)
-        self.unowned = [region for region, owner in zip(regions, owners) if owner < 0]
-        return self._confirm_owned(regions, owners, working, detections)
+        return self._confirm_owned(regions, self._share_out(regions, boxes, working), working, detections)
 
     def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
         """A smoke record per detection that owns a region which is smoke."""

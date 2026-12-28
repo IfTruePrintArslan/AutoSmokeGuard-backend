@@ -35,7 +35,8 @@ The detector can miss a vehicle that smokes.  When no vehicle and no helper box 
 has smoke, :meth:`MapSource.unidentified` reports the strong regions that belong to no box, as
 one finding of a vehicle type of its own.  In a video :meth:`MapSource.free_regions` hands over
 the regions of every frame without a vehicle, and :mod:`mlcore.smoke_unowned` decides after the
-scan.
+scan.  So does :mod:`mlcore.plumes` with what :meth:`MapSource.plume_regions` says of every map: which
+of several vehicles with smoke is the one that makes it.
 """
 
 from __future__ import annotations
@@ -48,7 +49,8 @@ import numpy as np
 
 from .config import UNIDENTIFIED_VEHICLE_TYPE
 from .intensity import cut_score, map_severity_score
-from .smoke_cver import Box, GridFn, RegionSource, _region_crop
+from .plumes import PlumeRegion
+from .smoke_cver import Box, GridFn, RegionSource, _box, _region_crop
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD
 from .smoke_unowned import FreeFrame, FreeRegion, box_around
 
@@ -119,6 +121,8 @@ class MapSource(RegionSource):
         #: (index of the frame, its regions).
         self._collects_free = not one_frame and config.smoke_map_unowned_min_strength > 0
         self._free: tuple[int, FreeFrame | None] = (-1, None)
+        #: From which P(smoke) on touching patches are one plume (:meth:`plume_regions`); 0: nobody asks.
+        self._part_threshold = 0.0 if one_frame else config.smoke_map_part_threshold
         #: Set when the vehicle threshold is above the default: a box from this confidence on is not listed
         #: then, but there is a vehicle in the picture all the same, and loose smoke is as a rule that vehicle's.
         self.in_view_conf = (MAX_VEHICLE_THRESHOLD
@@ -181,6 +185,24 @@ class MapSource(RegionSource):
             self.unowned = self._regions(raw, working)
         self._free = (index, self._free_frame(self.unowned, working.shape[:2]) if self.unowned else None)
         return self._free[1]
+
+    def plume_regions(self, boxes: Sequence[Mapping[str, Any]]) -> list[PlumeRegion] | None:
+        """All regions of a video frame, for :mod:`mlcore.plumes`; ``None``: it has none, or the map did not run.
+
+        *boxes*: the frame's vehicles, then its helper boxes.  Call it after everything else.
+        """
+        if not self.regions or self._part_threshold <= 0:
+            return None
+        whole = (np.asarray(self._grid, np.float32) >= self._part_threshold).astype(np.uint8)
+        parts = cv2.connectedComponents(whole, connectivity=8)[1]
+        x0, y0, x1, y1 = np.array([_box(box) for box in boxes], np.float64).reshape(-1, 4).T
+        found = []
+        for region in self.regions:
+            left, top, right, bottom = (region[side][:, None] for side in ("x0", "y0", "x1", "y1"))
+            touches = ((np.minimum(right, x1) > np.maximum(left, x0)) & (np.minimum(bottom, y1) > np.maximum(top, y0)))
+            found.append(PlumeRegion(_outline(region), int(parts[region["block"]]), region.get("owner"),
+                                     tuple(np.flatnonzero(touches.any(axis=0)).tolist())))
+        return found
 
     def _free_frame(self, regions: Sequence[Mapping[str, np.ndarray]], shape: tuple[int, int]) -> FreeFrame:
         """*regions* of the map in hand, with what it takes to measure them later: the map, not the picture."""

@@ -52,6 +52,7 @@ from .pictures import chosen, findings, show_strongest, shortlist, smoke_interes
 # so importing this module -- and with it ``mlcore`` -- never loads
 # ``mlcore.plates.runtime``.
 from .plates.crops import CropBank, crop_quality, touches_image_edge, whole_plate_area
+from .plumes import BoxTrack, PlumeRegion, Plumes
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperVehicles, resolve_helper_boxes
@@ -465,6 +466,9 @@ class _FrameAnalyzer:
         #: The last frame's smoke for mlcore.smoke_unowned: videos on the smoke map only, and
         #: only on a frame without a vehicle.
         self.free_regions: FreeFrame | None = None
+        #: All regions of the last frame for mlcore.plumes: videos on the smoke map only.  ``None``: no region,
+        #: or the map did not run on it.
+        self.plume_regions: list[PlumeRegion] | None = None
 
     def process(self, frame_bgr: np.ndarray) -> tuple[list[dict[str, Any]], np.ndarray]:
         """Detect vehicles in *frame_bgr* and segment smoke under each one.
@@ -570,6 +574,7 @@ class _FrameAnalyzer:
         self.helper_vehicles = []
         self.unidentified = None
         self.free_regions = None
+        self.plume_regions = None
 
     def _source_smoke(self, cver: Any, raw: np.ndarray, working: np.ndarray, detections: list[dict[str, Any]],
                       weaker: list[dict[str, Any]], seq: int) -> dict[int, dict[str, Any]] | None:
@@ -603,13 +608,16 @@ class _FrameAnalyzer:
                     weaker: list[dict[str, Any]], seq: int) -> dict[int, dict[str, Any]]:
         """Everything the region source does on one frame; can be repeated."""
         smoke = cver.analyze(raw, working, detections, smoke_blob_floor(working.shape), index=seq)
+        helpers: list[dict[str, Any]] = []
         if getattr(self, "helper_boxes", False) and getattr(self, "helper_failure", None) is None:
-            self._analyze_helpers(cver, raw, working, detections, weaker, seq)
+            helpers = weaker
+            self._analyze_helpers(cver, raw, working, detections, helpers, seq)
         if not smoke and not any(map(_has_smoke, self.helper_vehicles)):
             self.unidentified = cver.unidentified(raw, working)
         in_view = getattr(cver, "in_view_conf", None)
         vehicle_in_view = bool(detections) or in_view is not None and any(b["confidence"] >= in_view for b in weaker)
         self.free_regions = None if vehicle_in_view else cver.free_regions(raw, working, seq)
+        self.plume_regions = cver.plume_regions([*detections, *helpers])
         return smoke
 
     def stop_helpers(self, exc: Exception) -> None:
@@ -847,6 +855,9 @@ def _analyze_media(
                        if smoke_gate.helper_boxes else None)
     # Smoke on the frames without a vehicle, kept apart in the same way.
     unowned = _unowned_smoke(cfg, smoke_gate, media_meta["fps"])
+    # Whose the smoke is that several vehicles got a part of; see mlcore.plumes.
+    plumes = (Plumes(cfg.smoke_map_min_hits, smoke_gate.stride or 1)
+              if on_map and cfg.smoke_map_part_threshold > 0 else None)
 
     def discard_pass() -> None:
         """Delete the files written so far, before the media is done again from the start."""
@@ -940,10 +951,12 @@ def _analyze_media(
                 best_frames.sort(key=lambda item: (item[0], -item[1]), reverse=True)
                 del best_frames[MAX_ANNOTATED_FRAMES:]
 
+        boxes: list[BoxTrack] = [(False, int(track)) for track in track_ids]
         if helper_vehicles is not None:
             try:
-                _collect_helpers(helper_vehicles, analyzer, vehicles, track_ids, int(frame_index), float(timestamp),
-                                 raw_frame, working, out_root, {entry[1] for entry in best_frames}, rank_frame)
+                boxes += [(True, joint) for joint in _collect_helpers(
+                    helper_vehicles, analyzer, vehicles, track_ids, int(frame_index), float(timestamp),
+                    raw_frame, working, out_root, {entry[1] for entry in best_frames}, rank_frame)]
             except Exception as exc:  # noqa: BLE001 - the vehicles of the run are not affected
                 analyzer.stop_helpers(exc)
                 _remove_written_artifacts(helper_vehicles.records(), out_root)
@@ -955,6 +968,13 @@ def _analyze_media(
             except Exception:  # noqa: BLE001 - the vehicles of the run are not affected
                 logger.warning("Smoke without a vehicle is not looked for any more in this video.", exc_info=True)
                 unowned = None
+
+        if plumes is not None and getattr(analyzer, "plume_regions", None):
+            try:
+                plumes.add(step // plumes.frames_per_map, analyzer.plume_regions, boxes)
+            except Exception:  # noqa: BLE001 - see _smoke_of_others
+                logger.warning("Plumes are not followed any more in this video.", exc_info=True)
+                plumes = None
 
         # The frame (and every mask taken from it) is no longer needed.
         del raw_frame, working, vehicles, shown, lone
@@ -1053,6 +1073,24 @@ def _analyze_media(
             except Exception as exc:  # noqa: BLE001 - costs the reader some crops, never the smoke result
                 analyzer.stop_helpers(exc)
 
+    if on_map:
+        width = best_frames[0][3].shape[1] if best_frames else 0
+        same = partial(joined_tracks, single_frame=single_frame, frame_step=cfg.frame_sample_rate, frame_width=width)
+        row_track = partial(_row_track, {joint: t.index for t in helper_tracks for joint in t.joints}, one_id)
+        if plumes is not None and not single_frame:
+            # From here on a vehicle with the smoke of another one is a clean one.  The verdict stays.
+            evidence = ([((False, t.track_id), t) for t in confirmed]
+                        + [((False, t.index), t.track) for t in helper_tracks])
+            clean = _smoke_of_others(plumes, all_vehicles, evidence, persistence, same, row_track)
+            if clean:
+                _strip_smoke(all_vehicles, out_root, clean.__contains__)
+                for entry in best_frames:
+                    for vehicle in entry[4]:
+                        if row_track(_box_track(vehicle)) in clean:
+                            vehicle["smoke"] = None
+                smoke_regions = [r["smoke"] for r in all_vehicles if _has_smoke(r)]
+                same = partial(same, smoked=clean)      # they are still the vehicles they were
+
     # Smoke without a vehicle joins after everything that judges and counts vehicles: it is
     # a finding, not a detected vehicle, so "0 vehicles, 1 smoke region" is a result.
     total_vehicles = len(all_vehicles)
@@ -1074,13 +1112,14 @@ def _analyze_media(
     identified_vehicles, plate_run = _read_plates(all_vehicles, plate_bank, plate_gate, cfg, out_root, progress_cb)
     del plate_bank  # release the crops before the artifact pass
     if on_map:
-        width = best_frames[0][3].shape[1] if best_frames else 0
-        same = partial(joined_tracks, single_frame=single_frame, frame_step=cfg.frame_sample_rate, frame_width=width)
         tracked_as = [record.get("track_index") for record in all_vehicles]
         identified_vehicles = _list_duplicates_once(all_vehicles, identified_vehicles, single_frame, out_root, same)
         show_strongest(identified_vehicles, all_vehicles)
         listed_as = dict(zip(tracked_as, (record.get("track_index") for record in all_vehicles)))
-        _use_listed_tracks(best_frames, helper_tracks, one_id, listed_as)
+        for entry in best_frames:
+            for vehicle in entry[4]:
+                track = row_track(_box_track(vehicle))
+                vehicle["track_index"] = listed_as.get(track, track)
     else:
         identified_vehicles = _list_duplicates_once(all_vehicles, identified_vehicles, single_frame, out_root)
 
@@ -1266,15 +1305,48 @@ def _evidence(tracks: Sequence[Track], track: int) -> tuple[int, float]:
     return min(seen.hits, MIN_SMOKE_TRACK_HITS), mean_strength(seen.strengths, MIN_SMOKE_TRACK_HITS)
 
 
-def _use_listed_tracks(shortlist: Sequence[tuple[Any, ...]], helper_tracks: Sequence[Any], one_id: Mapping[int, int],
-                       listed_as: Mapping[int | None, int | None]) -> None:
-    """Give the shortlisted frames' boxes, normal and helper ones, the ``track_index`` their vehicle is listed under."""
-    helper_index = {joint: t.index for t in helper_tracks for joint in t.joints}
-    for entry in shortlist:
-        for vehicle in entry[4]:
-            track = helper_index.get(vehicle["joint"]) if vehicle.get("helper") else vehicle.get("track_index")
-            track = one_id.get(track, track)
-            vehicle["track_index"] = listed_as.get(track, track)
+def _box_track(vehicle: Mapping[str, Any]) -> BoxTrack:
+    """The track of a box of the shortlist, a normal or a helper one."""
+    return (True, vehicle["joint"]) if vehicle.get("helper") else (False, vehicle.get("track_index"))
+
+
+def _row_track(helper_index: Mapping[int, int], one_id: Mapping[int, int], box: BoxTrack) -> int | None:
+    """The ``track_index`` that the rows of a *box*'s vehicle have before the list is made; ``None``: it has no rows.
+
+    *helper_index*: that of each reported joint track.  *one_id*: that of the normal tracks which helper boxes
+    showed to be one vehicle.
+    """
+    helper, track = box
+    track = helper_index.get(track) if helper else track
+    return one_id.get(track, track)
+
+
+def _smoke_of_others(plumes: Plumes, records: Sequence[Mapping[str, Any]], evidence: Sequence[tuple[BoxTrack, Track]],
+                     rule: PersistenceRule, same_vehicle: Callable[..., dict[int, int]],
+                     row_track: Callable[[BoxTrack], int | None]) -> frozenset[int]:
+    """The tracks (``track_index``) with smoke whose vehicle has that of another one (:mod:`mlcore.plumes`).
+
+    *evidence*: every track that was confirmed.  Never raises: after an error all vehicles stay as they are.
+    """
+    try:
+        smoking = {record["track_index"] for record in records if _has_smoke(record)}
+        if len(smoking) < 2:
+            return frozenset()
+        listed_as = same_vehicle(records, {})
+        listed = {track: listed_as.get(track, track) for track in _rows_by_track(records)}
+        strengths = {listed[track]: 0.0 for track in smoking}
+        if len(strengths) < 2:
+            return frozenset()
+        for box, track in evidence:         # of several tracks of a vehicle the strongest counts
+            vehicle = listed[row_track(box)]
+            strengths[vehicle] = max(strengths[vehicle], mean_strength(track.strengths, rule.strength_frames))
+        others = strengths.keys() - plumes.smoking(strengths, lambda box: listed.get(row_track(box)))
+        if others:
+            logger.info("%d vehicle(s) with smoke of another one: listed as clean.", len(others))
+        return frozenset(track for track in smoking if listed[track] in others)
+    except Exception:  # noqa: BLE001 - the list must never fail the analysis
+        logger.warning("Could not find out whose the smoke is; every vehicle keeps its own.", exc_info=True)
+        return frozenset()
 
 
 def _with_duplicates(records: Sequence[Mapping[str, Any]], tracks: frozenset[int]) -> frozenset[int]:
@@ -1323,13 +1395,23 @@ def _discard_transient_smoke(
     Returns:
         How many regions were discarded.
     """
+    discarded = _strip_smoke(records, out_root, lambda track: track not in keep)
+    for entry in shortlist:
+        for vehicle in entry[4]:
+            if vehicle.get("track_index") not in keep and not vehicle.get("helper"):
+                vehicle["smoke"] = None
+    return discarded
+
+
+def _strip_smoke(records: Sequence[dict[str, Any]], out_root: Path, loses: Callable[[Any], bool]) -> int:
+    """Take the smoke, and its mask file, from the rows whose ``track_index`` *loses* it; how many had any."""
     discarded = 0
     # A stride-2 carried record shares its source frame's PNG (mlcore.smoke_cver): a file is
     # deleted once, and not at all if a vehicle that keeps its smoke uses it too.
-    settled = {str(r["smoke"]["mask_path"]) for r in records if _has_smoke(r) and r.get("track_index") in keep}
+    settled = {str(r["smoke"]["mask_path"]) for r in records if _has_smoke(r) and not loses(r.get("track_index"))}
     for record in records:
         smoke = record.get("smoke")
-        if not isinstance(smoke, Mapping) or record.get("track_index") in keep:
+        if not isinstance(smoke, Mapping) or not loses(record.get("track_index")):
             continue
         discarded += 1
         record["smoke"] = None
@@ -1341,11 +1423,6 @@ def _discard_transient_smoke(
             (out_root / str(mask_path)).unlink()
         except OSError as exc:
             logger.warning("Could not remove discarded smoke mask %s: %s", mask_path, exc)
-
-    for entry in shortlist:
-        for vehicle in entry[4]:
-            if vehicle.get("track_index") not in keep and not vehicle.get("helper"):
-                vehicle["smoke"] = None
     return discarded
 
 
@@ -1355,8 +1432,11 @@ def _discard_transient_smoke(
 def _collect_helpers(collector: HelperVehicles, analyzer: Any, vehicles: Sequence[Mapping[str, Any]],
                      track_ids: Sequence[int], frame_index: int, timestamp: float, raw_frame: np.ndarray,
                      working: np.ndarray, out_root: Path, shortlisted: set[int],
-                     interest: Callable[..., Any] = _frame_interest) -> None:
-    """Hand one frame's vehicles and helper boxes to *collector*; writes the firing helpers' files."""
+                     interest: Callable[..., Any] = _frame_interest) -> list[int]:
+    """Hand one frame's vehicles and helper boxes to *collector*; writes the firing helpers' files.
+
+    Returns the joint track of each helper box.
+    """
     rows = []
     for helper in getattr(analyzer, "helper_vehicles", None) or []:
         smoke = helper.get("smoke")
@@ -1382,6 +1462,7 @@ def _collect_helpers(collector: HelperVehicles, analyzer: Any, vehicles: Sequenc
         _write_vehicle_artifacts(record, helper, working, out_root, number, collector.budgets[track], prefix="h")
         if collector.plates is not None:
             _offer_plate_crop(collector.plates, track, raw_frame, helper["bbox"])
+    return ids
 
 
 def _remove_unconfirmed_helpers(collector: HelperVehicles, tracks: Sequence[Any], out_root: Path) -> None:

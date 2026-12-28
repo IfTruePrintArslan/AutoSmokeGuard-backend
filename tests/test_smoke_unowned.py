@@ -151,7 +151,7 @@ def test_the_better_match_is_served_first_and_nothing_is_used_twice():
 def test_which_match_is_the_better_one(last, better, other):
     for regions in ([better, other], [other, better]):
         joined, unowned = chains([region(*last)], [region(*box) for box in regions])
-        assert joined == [[0, 1], [1]] and unowned.chains[0].last_box == better
+        assert joined == [[0, 1], [1]] and unowned.chains[0].last.regions[0].box == better
 
 
 def test_a_frame_has_one_row_with_all_regions_of_the_finding():
