@@ -603,8 +603,30 @@ request (`settings.model`) is used as it is.
   rounded (`cut_score`), so the number and the band agree in the picture, on the page and
   in the PDF.
 
-**How often it is right.** These are development numbers: the thresholds were chosen on the
-same clips and photos, so expect less on new footage.
+**How often it is right: one test on new footage.** On 29 December 2026 the smoke map and the
+version before it (DB-Net with helper boxes) ran once over 127 clips and 610 photos that no
+model had learned from and no setting had been chosen on. Every alarm on a clip was judged
+from pictures by two graders who did not know which version had raised it (AI graders; a third
+one where they differed).
+
+| | Smoke map | Before |
+|---|---|---|
+| Clips with a smoking vehicle: alarm, and in the right place | 28 of 40 (70 %) | 20 of 40 (50 %) |
+| Clean clips with a false alarm | 0 of 87 | 25 of 87 (29 %) |
+| Alarms on the smoky clips that are right | 29 of 30 | 39 of 86 |
+| Photos with exhaust smoke: smoke reported | 338 of 359 (94 %) | 99 of 359 (28 %) |
+| Ordinary clean photos with a false alarm | 1 of 110 | 21 of 110 |
+| Photos with dust, spray, snow, fog or glare with a false alarm | 2 of 105 | 17 of 105 |
+| Photos with steam or smoke that no vehicle made with an alarm | 23 of 36 | 4 of 36 |
+
+So an alarm can be trusted far more than before, but **about three in ten smoking vehicles in
+new videos are still missed**: of the 12 missed ones 7 show only faint smoke, and in 5 the
+vehicle is only partly in view. The 95 % interval of the 28 of 40 is 55 to 82 %, that of the
+0 of 87 is 0 to 4 %. The clips are 5 to 10 seconds long and ran on mps, with a map on every
+sampled frame.
+
+**Development numbers.** The thresholds were chosen on these clips and photos, so the numbers
+are better than what new footage gives.
 
 | | Smoke found | Clean ones with a false alarm |
 |---|---|---|
@@ -636,7 +658,11 @@ was judged by the others.
   six files (no measure of accuracy: none was trained on, but the thresholds were chosen on
   clips that include most of them). `python -m mlcore.selftest` uses that folder with the
   map and `sample_media/` with the other detectors.
-- **Speed** has not been timed on an idle machine yet.
+- **Speed** on an Apple M4 with a browser open: on the GPU 6.5 sampled frames a second over five
+  clips (5.4 to 7.4 a clip; DB-Net 9.4), on the CPU 5.0 with 8 threads and 5.5 with 4 (three
+  clips, 4.4 to 6.6). The requirement is 5. 4:3 videos are the slowest because the map covers
+  more patches there: 4.8 to 5.5 on the GPU, so the speed check of `mlcore.selftest` can fail
+  on them when the machine is busy.
 - **Sensitivity.** The admin's `smoke_mask_threshold` (0.5 by default) and the slider of
   the upload page, which sets it for one run (0.25 to 0.75), move the strength that smoke
   must have: with and without a vehicle, in videos and in photos. The logits are added
