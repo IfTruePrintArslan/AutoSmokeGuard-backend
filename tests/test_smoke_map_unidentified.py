@@ -18,7 +18,8 @@ from django.urls import reverse
 from mlcore import annotate, selftest, smoke_map_source
 from mlcore import pipeline as P
 from mlcore.config import UNIDENTIFIED_VEHICLE_TYPE, MLConfig
-from mlcore.intensity import extract_features, map_severity_score
+from mlcore.intensity import cut_score, extract_features, map_severity_score
+from mlcore.pictures import findings
 
 from .test_analysis import (  # noqa: F401  (fixtures)
     FakePipeline,
@@ -49,7 +50,7 @@ from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     run_video,
     written,
 )
-from .test_smoke_map_source import analyze, plume, source
+from .test_smoke_map_source import analyze, own_patches, plume, source, whole
 
 #: At the top of the 320x240 pictures, between the car and the truck and near neither.
 FAR_SMOKE = (144, 0, 176, 32)
@@ -73,12 +74,11 @@ def test_all_strong_regions_no_box_owns_are_one_finding():
 
     smoke = found['smoke']
     assert smoke['strength'] == pytest.approx(0.8) and smoke['confidence'] == pytest.approx(0.8), 'of the stronger'
-    whole = np.zeros(FRAME_IMG.shape[:2], np.float32)
-    roi = smoke['roi']
-    whole[roi['y']:roi['y'] + roi['h'], roi['x']:roi['x'] + roi['w']] = smoke['mask']
-    assert whole[24, 40] > 0.6 and whole[120, 104] > 0.6 and not whole[64:80].any()
-    features = extract_features(smoke['mask'], np.zeros((*smoke['mask'].shape, 3), np.uint8), binarise_at=0.3)
-    assert smoke['intensity'] == map_severity_score(features, None, FRAME_IMG.shape) > 0
+    mask = whole(smoke)
+    assert mask[24, 40] > 0.6 and mask[120, 104] > 0.6 and not mask[64:80].any()
+    measured = own_patches(smoke, np.s_[16:32, 16:64], np.s_[112:128, 96:128])
+    features = extract_features(measured, np.zeros((*measured.shape, 3), np.uint8), binarise_at=0.3)
+    assert smoke['intensity'] == cut_score(map_severity_score(features, None, FRAME_IMG.shape), 0.5, 0.65) > 0
     assert smoke['mask_threshold'] == 0.3 and smoke['source'] == 'smoke_map'
 
 
@@ -121,8 +121,8 @@ def rows(result):
 @pytest.mark.parametrize('kind', ['photo', 'one-frame video'])
 def test_a_picture_without_any_vehicle(photo_networks, monkeypatch, tmp_path, kind):
     drawn = []
-    monkeypatch.setattr(P, 'draw', lambda frame, vehicles, **k: drawn.append(vehicles) or annotate.draw(
-        frame, vehicles, **k))
+    monkeypatch.setattr(P, 'draw_findings', lambda frame, vehicles, **k: (
+        drawn.append(vehicles) or annotate.draw_findings(frame, vehicles, **k)))
     frame = ([], [CAR_SMOKE, FAR_SMOKE])
     result = run_photo(tmp_path, frame) if kind == 'photo' else run_video(monkeypatch, tmp_path, [frame])
 
@@ -139,7 +139,7 @@ def test_a_picture_without_any_vehicle(photo_networks, monkeypatch, tmp_path, ki
     assert mask.shape == (smoke['mask_box']['height'], smoke['mask_box']['width'])
 
     assert len(result['annotated_frames']) == 1 and result['preview_path'] == 'preview.jpg'
-    assert [[v['vehicle_type'] for v in vehicles] for vehicles in drawn] == [['unidentified']]
+    assert [[(v['name'], v['bbox'], len(v['smoke'])) for v in vehicles] for vehicles in drawn] == [[(None, None, 1)]]
     row['smoke'] = smoke
     assert files(tmp_path / 'out') == written(result)
     json.dumps(result)
@@ -236,23 +236,23 @@ def test_an_error_never_ends_the_analysis_and_is_named(photo_networks, networks,
 # --------------------------------------------------------------------------- #
 # the picture
 # --------------------------------------------------------------------------- #
-def test_the_picture_shows_the_smoke_and_no_vehicle_box(monkeypatch):
+def test_the_picture_names_the_smoke_and_shows_no_vehicle_box(monkeypatch):
     texts, frame = [], np.full((480, 640, 3), 90, np.uint8)
-    write = annotate.draw_text_with_backing
-    monkeypatch.setattr(annotate, 'draw_text_with_backing', lambda canvas, text, *a, **k: (
+    write = annotate._draw_label
+    monkeypatch.setattr(annotate, '_draw_label', lambda canvas, text, *a, **k: (
         texts.append(text) or write(canvas, text, *a, **k)))
     smoke = {'mask': np.full((60, 80), 0.9, np.float32), 'roi': {'x': 300, 'y': 200, 'w': 80, 'h': 60},
              'severity': 'high', 'intensity': 0.93, 'mask_threshold': 0.3}
     finding = {'vehicle_type': 'unidentified', 'bbox': {'x': 200, 'y': 150, 'w': 280, 'h': 160}, 'confidence': None,
-               'smoke': smoke}
+               'track_index': None, 'smoke': smoke}
     corner = np.s_[305:315, 474:484]                                       # of the box, away from smoke and label
-    picture = annotate.draw(frame, [finding], legend=False)
-    assert texts == ['HIGH 0.93, vehicle not identified']
+    picture = annotate.draw_findings(frame, findings([finding], {}))
+    assert texts == ['Vehicle not identified: HIGH 0.93']
     assert np.array_equal(picture[corner], frame[corner]) and (picture[230, 340] != frame[230, 340]).any()
 
-    vehicle = annotate.draw(frame, [{**finding, 'vehicle_type': 'truck'}], legend=False)
-    assert texts[1:] == ['HIGH 0.93'] and not np.array_equal(vehicle[corner], frame[corner])
-    assert np.array_equal(annotate.draw(frame, [{**finding, 'smoke': None}], legend=False), frame)
+    truck = findings([{**finding, 'vehicle_type': 'truck', 'confidence': 0.9, 'track_index': 3}], {3: 'Truck 1'})
+    vehicle = annotate.draw_findings(frame, truck)
+    assert texts[1:] == ['Truck 1: HIGH 0.93'] and not np.array_equal(vehicle[corner], frame[corner])
 
 
 # --------------------------------------------------------------------------- #

@@ -311,9 +311,9 @@ class RegionSource:
         return None
 
     def free_regions(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
-                     index: int) -> list[Any]:
-        """Regions of a video frame without a vehicle (:mod:`mlcore.smoke_unowned`); empty: not collected."""
-        return []
+                     index: int) -> Any:
+        """Regions of a video frame without a vehicle (:mod:`mlcore.smoke_unowned`); ``None``: not collected."""
+        return None
 
     def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
         h, w = working.shape[:2]

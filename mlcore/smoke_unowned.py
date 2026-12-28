@@ -23,21 +23,22 @@ Rule
   nearly always the same smoke, before or after the detector had its vehicle.
 
 However many chains pass, they are **one finding** of the type ``UNIDENTIFIED_VEHICLE_TYPE``, as
-in a photo, with one row for every sampled frame on which one of them has a region (the strongest
-if several have).
+in a photo, with one row for every sampled frame on which one of them has a region.  If several
+have one there, they are measured and drawn together, and the row has the strength of the strongest.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
+from .pictures import smoke_interest
 from .tracking import PersistenceRule, Track, mean_strength, track_is_persistent
 
-__all__ = ["FreeRegion", "UnownedSmoke"]
+__all__ = ["FreeFrame", "FreeRegion", "UnownedSmoke", "box_around"]
 
 #: Sampled frames without a region a chain may bridge.
 MAX_GAP = 2
@@ -52,81 +53,113 @@ _TIE = 1e-6
 Box = tuple[float, float, float, float]
 
 
-@dataclass(frozen=True, eq=False)
-class FreeRegion:
-    """One region of the smoke map on a free frame."""
+def box_around(boxes: Iterable[Box]) -> dict[str, int]:
+    """The ``bbox`` around all *boxes*, in whole pixels."""
+    x0, y0, x1, y1 = zip(*boxes)
+    x, y = int(min(x0)), int(min(y0))
+    return {"x": x, "y": y, "w": math.ceil(max(x1)) - x, "h": math.ceil(max(y1)) - y}
+
+
+class FreeRegion(NamedTuple):
+    """One region of the smoke map."""
 
     box: Box
     strength: float
-    #: Its smoke record without the mask.
-    smoke: Mapping[str, Any]
+
+
+@dataclass(frozen=True, eq=False)
+class FreeFrame:
+    """The regions of the smoke map on one free frame."""
+
+    regions: tuple[FreeRegion, ...]
     #: Height and width of the frame.
     shape: tuple[int, int]
-    #: Makes the mask.
-    mask: Callable[[], np.ndarray]
-
-    @property
-    def bbox(self) -> dict[str, int]:
-        x, y = int(self.box[0]), int(self.box[1])
-        return {"x": x, "y": y, "w": math.ceil(self.box[2]) - x, "h": math.ceil(self.box[3]) - y}
+    #: The smoke record of the regions at the given places in *regions*, all together, without its mask;
+    #: and that mask.  Neither is made ahead: which regions belong to the finding is known after the scan,
+    #: and a mask can be as large as the picture.
+    measure: Callable[[tuple[int, ...]], Mapping[str, Any]]
+    mask: Callable[[tuple[int, ...]], np.ndarray]
 
 
 @dataclass(frozen=True, eq=False)
 class Sighting:
-    """A region at its place in the video; *step* counts the sampled frames."""
+    """What a chain has on a frame, or the whole finding: the regions at *places* of *frame*.
+
+    *step* counts the sampled frames.
+    """
 
     step: int
     frame_index: int
     timestamp: float
-    region: FreeRegion
-    #: Its place among the regions of the frame; of two equally strong ones the first is taken.
-    order: int = 0
+    frame: FreeFrame
+    places: tuple[int, ...]
 
     @property
-    def rank(self) -> tuple[float, int]:
-        return self.region.strength, -self.order
+    def regions(self) -> list[FreeRegion]:
+        return [self.frame.regions[place] for place in self.places]
+
+    @property
+    def bbox(self) -> dict[str, int]:
+        return box_around(region.box for region in self.regions)
+
+    @property
+    def smoke(self) -> Mapping[str, Any]:
+        return self.frame.measure(self.places)
+
+    def mask(self) -> np.ndarray:
+        return self.frame.mask(self.places)
 
 
 @dataclass(eq=False)
 class _Chain:
     track: Track
+    #: One region each.
     sightings: list[Sighting] = field(default_factory=list)
-    peak: float = 0.0
 
     @property
     def last(self) -> Sighting:
         return self.sightings[-1]
 
+    @property
+    def last_box(self) -> Box:
+        return self.last.regions[0].box
+
     def add(self, seen: Sighting) -> None:
-        strength = seen.region.strength
-        self.track.add(seen.step, seen.frame_index, (float(seen.region.smoke["intensity"]), strength))
+        (region,) = seen.regions
+        self.track.add(seen.step, seen.frame_index, (0.0, region.strength))     # 0: the rule asks for no severity
         self.sightings.append(seen)
-        self.peak = max(self.peak, strength)
+
+
+@dataclass(eq=False)
+class _Picture:
+    """A frame that may be drawn."""
+
+    image: np.ndarray
+    frame: FreeFrame
+    #: The chain of each region of the frame.
+    chains: list[int]
 
 
 class UnownedSmoke:
     """Collects the free frames of one video and decides, after the scan, whether they show smoke."""
 
-    def __init__(self, rule: PersistenceRule, max_frames: int) -> None:
+    def __init__(self, rule: PersistenceRule, max_pictures: int) -> None:
         #: What a chain needs.  No share: with gaps of two frames it is always above 30 %.
         self.rule = rule._replace(min_fraction=0.0, window_rows=0)
-        self.max_frames = max_frames
+        self.max_pictures = max_pictures
         self.chains: list[_Chain] = []
-        #: The frames to draw it on: step -> (frame, {chain: strength of its region there}).
-        self._frames: dict[int, tuple[np.ndarray, dict[int, float]]] = {}
+        #: The frames to draw it on, by step.
+        self._pictures: dict[int, _Picture] = {}
 
-    def add(self, step: int, frame_index: int, timestamp: float, regions: Sequence[FreeRegion],
-            working: np.ndarray) -> None:
-        """The regions of one free frame; frames in time order."""
-        if not regions:
-            return
-        joined = self._join(step, [region.box for region in regions])
-        for order, (region, k) in enumerate(zip(regions, joined)):
-            self.chains[k].add(Sighting(step, frame_index, timestamp, region, order))
-        self._frames[step] = (working, {k: r.strength for r, k in zip(regions, joined)})
-        self._drop_frames(step)
-        if step in self._frames:        # a copy: the decoder may use the picture's memory again
-            self._frames[step] = (working.copy(), self._frames[step][1])
+    def add(self, step: int, frame_index: int, timestamp: float, frame: FreeFrame, working: np.ndarray) -> None:
+        """One free frame with regions, and its picture *working*; frames in time order."""
+        joined = self._join(step, [region.box for region in frame.regions])
+        for place, k in enumerate(joined):
+            self.chains[k].add(Sighting(step, frame_index, timestamp, frame, (place,)))
+        self._pictures[step] = _Picture(working, frame, joined)
+        self._drop_pictures(step)
+        if step in self._pictures:      # a copy: the decoder may use the picture's memory again
+            self._pictures[step].image = working.copy()
 
     def _join(self, step: int, boxes: Sequence[Box]) -> list[int]:
         """The chain of each region of a frame, new ones made where none fits."""
@@ -135,7 +168,7 @@ class UnownedSmoke:
             if step - chain.last.step - 1 > MAX_GAP:
                 continue
             for i, box in enumerate(boxes):
-                overlap, distance = _compare(box, chain.last.region.box)
+                overlap, distance = _compare(box, chain.last_box)
                 if overlap > MIN_IOU + _TIE or distance < MAX_DISTANCE - _TIE:
                     pairs.append((-round(overlap, 6), round(distance, 6), i, k))
         taken: dict[int, int] = {}
@@ -148,21 +181,64 @@ class UnownedSmoke:
                 self.chains.append(_Chain(Track(track_id=taken[i])))
         return [taken[i] for i in range(len(boxes))]
 
-    def _drop_frames(self, step: int) -> None:
-        """Keep the *max_frames* frames most worth drawing: the strongest of each chain, then the strongest of all.
+    def _drop_pictures(self, step: int) -> None:
+        """Keep the *max_pictures* pictures most worth showing.
 
-        A region below the strength the rule asks for is never its chain's strongest if the
-        chain passes, and a chain that has ended without passing never will.
+        Two must stay for the result: that with the highest severity, its main picture, and that
+        with the strongest region.  Which chains pass is known only after the scan; one that has
+        ended without passing is out already.  So the two are taken from the chains that are sure
+        to pass, and every other chain keeps a picture that would take their place if it passed
+        too.  The rest go by severity, first those with a chain that passes so far.
         """
-        worth = {}
-        for at, (_frame, strengths) in self._frames.items():
-            here = [(value == self.chains[k].peak, value) for k, value in strengths.items()
-                    if value >= self.rule.min_strength
-                    and (step - self.chains[k].last.step <= MAX_GAP or self._passes(self.chains[k]))]
-            if here:
-                worth[at] = (*max(here), -at)
-        best = sorted(worth, key=worth.__getitem__, reverse=True)[:self.max_frames]
-        self._frames = {at: self._frames[at] for at in best}
+        there = {at: {k: place for place, k in enumerate(picture.chains) if self._can_pass(self.chains[k], step)}
+                 for at, picture in self._pictures.items()}
+        stay = [at for at in there if there[at]]
+        if len(stay) > self.max_pictures:
+            chains = {k for at in stay for k in there[at]}
+            passing = {k for k in chains if self._passes(self.chains[k])}
+            sure = {k for k in passing if self._is_sure(self.chains[k], step)}
+
+            def places(at: int, among: set[int]) -> tuple[int, ...]:
+                """The regions of the chains *among* on a picture."""
+                return tuple(place for k, place in there[at].items() if k in among)
+
+            def severity(at: int, among: set[int]) -> tuple[Any, int]:
+                smoke = self._pictures[at].frame.measure(places(at, among))
+                return smoke_interest([{"smoke": smoke}]), -at              # of equal ones the earlier
+
+            def strength(at: int, among: set[int]) -> tuple[float, int]:
+                regions = self._pictures[at].frame.regions
+                return max(regions[place].strength for place in places(at, among)), -at
+
+            needed, hoped = set(), set()
+            for value in (severity, strength):
+                best = max(((value(at, sure), at) for at in stay if not sure.isdisjoint(there[at])), default=None)
+                if best is not None:
+                    needed.add(best[1])
+                for k in chains - sure:
+                    own = max((value(at, sure | {k}), at) for at in stay if k in there[at])
+                    if best is None or own > best:
+                        hoped.add(own[1])
+
+            def rank(at: int) -> tuple[Any, ...]:
+                so_far = passing.intersection(there[at])
+                return at in needed, at in hoped, bool(so_far), severity(at, so_far or chains)
+
+            stay.sort(key=rank, reverse=True)
+            del stay[self.max_pictures:]
+        self._pictures = {at: self._pictures[at] for at in stay}
+
+    def _can_pass(self, chain: _Chain, step: int) -> bool:
+        """Whether *chain* passes or can still go on after *step*."""
+        return step - chain.last.step <= MAX_GAP or self._passes(chain)
+
+    def _is_sure(self, chain: _Chain, step: int) -> bool:
+        """Whether *chain* passes whatever comes after *step*.
+
+        Until it has all the regions its strength is taken over, a weak one can still lower it.
+        """
+        ended = step - chain.last.step > MAX_GAP
+        return self._passes(chain) and (ended or len(chain.track.strengths) >= self.rule.strength_frames)
 
     # -- after the scan ----------------------------------------------------- #
     def _passes(self, chain: _Chain) -> bool:
@@ -182,16 +258,17 @@ class UnownedSmoke:
 
     def rows(self) -> list[Sighting]:
         """The finding, one row a frame in time order; empty: no chain passes."""
-        out: dict[int, Sighting] = {}
+        found: dict[int, list[Sighting]] = {}
         for chain in filter(self._passes, self.chains):
             for seen in chain.sightings:
-                if seen.step not in out or seen.rank > out[seen.step].rank:
-                    out[seen.step] = seen
-        return [out[step] for step in sorted(out)]
+                found.setdefault(seen.step, []).append(seen)
+        return [replace(seen[0], places=tuple(sorted(place for one in seen for place in one.places)))
+                for _step, seen in sorted(found.items())]
 
-    def frame(self, seen: Sighting) -> np.ndarray | None:
-        """The picture of *seen*, if it was kept."""
-        return self._frames.get(seen.step, (None,))[0]
+    def picture(self, row: Sighting) -> np.ndarray | None:
+        """The picture of *row*, if it was kept."""
+        kept = self._pictures.get(row.step)
+        return None if kept is None else kept.image
 
 
 def _compare(a: Box, b: Box) -> tuple[float, float]:

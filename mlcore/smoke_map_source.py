@@ -18,12 +18,15 @@ rule asks for a minimum strength of the vehicle over its strongest frames
 a single sampled frame, one look decides, by the confirm threshold.  The settings of the
 two are separate (:meth:`mlcore.config.MLConfig.smoke_map_regions`).
 
-Record: with several regions the largest is drawn and measured.  ``mask`` is the map
-itself, interpolated to the frame's pixels inside the region's crop box and zero outside
-the region, so the overlay and the mask PNG show what fired.  Patches count from the
-region threshold on, not from the segmenter's ``mask_threshold``, for the measurements and
-for the overlay (``mask_threshold`` in the record).  ``strength``, and rounded
-``confidence``, is that of the vehicle's strongest region on the frame.
+Record: all regions of a vehicle on the frame are one record, drawn and measured
+together; ``strength``, and rounded ``confidence``, is that of the strongest.  The numbers
+are measured on the map, interpolated to the frame's pixels, on the regions' own patches.
+``mask`` is the same map as far out as it falls through the region threshold, which is up
+to half a patch further (:func:`_drawn_mask`), so the overlay and the mask PNG have its
+smooth outline and not the steps of the patches.  Patches count from the region threshold
+on, not from the segmenter's ``mask_threshold``, for the measurements and for the overlay
+(``mask_threshold`` in the record).  ``intensity`` has the two decimals people see
+(:func:`mlcore.intensity.cut_score`), so every place that prints it or bands it agrees.
 
 Stride, carry-over on skipped frames and helper boxes are those of
 :class:`mlcore.smoke_cver.RegionSource`.
@@ -37,22 +40,50 @@ scan.
 
 from __future__ import annotations
 
-import math
+from functools import cache
 from typing import Any, Mapping, Sequence
 
 import cv2
 import numpy as np
 
 from .config import UNIDENTIFIED_VEHICLE_TYPE
-from .intensity import map_severity_score
+from .intensity import cut_score, map_severity_score
 from .smoke_cver import Box, GridFn, RegionSource, _region_crop
-from .smoke_unowned import FreeRegion
+from .smoke_unowned import FreeFrame, FreeRegion, box_around
 
 
 def region_strength(values: np.ndarray, how: str) -> float:
     """Strength of a region from its patches: the highest (``"max"``) or the mean of the five highest."""
     highest = np.sort(values)[::-1]
     return float(highest[0] if how == "max" else highest[:5].mean())
+
+
+def _together(regions: Sequence[Mapping[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    """The patches of all *regions* as those of one."""
+    return {side: np.concatenate([region[side] for region in regions]) for side in ("x0", "y0", "x1", "y1")}
+
+
+def _drawn_mask(region: Mapping[str, np.ndarray], pixels: np.ndarray,
+                grid_shape: Sequence[int]) -> tuple[tuple[int, int, int, int], np.ndarray]:
+    """``(box, mask)``: the map (*pixels*) around *region* until it is below the region threshold.
+
+    Between the centres of four patches the map is interpolated from those four, so it can
+    reach the threshold only where one of them does: on the squares that have a patch of the
+    region at a corner, half a patch further out than the region's own patches.  *box* is
+    their outline.  Other regions have no part in these squares: patches that touch are one
+    region.
+    """
+    (rows, cols), (h, w) = grid_shape, pixels.shape
+    own = np.zeros((rows + 2, cols + 2), bool)          # with a rim: the map goes on flat to the picture's edge
+    own[np.rint(region["y0"] * rows / h).astype(int) + 1, np.rint(region["x0"] * cols / w).astype(int) + 1] = True
+    squares = own[1:, 1:] | own[1:, :-1] | own[:-1, 1:] | own[:-1, :-1]
+    # The square of each pixel, by the coordinates cv2.resize gives its centre.
+    y = np.floor((np.arange(h) + 0.5) * rows / h + 0.5).astype(int)
+    x = np.floor((np.arange(w) + 0.5) * cols / w + 0.5).astype(int)
+    down, across = np.flatnonzero(squares.any(axis=1)[y]), np.flatnonzero(squares.any(axis=0)[x])
+    box = (int(across[0]), int(down[0]), int(across[-1]) + 1, int(down[-1]) + 1)
+    inside = squares[np.ix_(y[box[1]:box[3]], x[box[0]:box[2]])]
+    return box, np.where(inside, pixels[box[1]:box[3], box[0]:box[2]], 0.0).astype(np.float32)
 
 
 def _at_pixels(grid: np.ndarray, shape: Sequence[int]) -> np.ndarray:
@@ -80,26 +111,27 @@ class MapSource(RegionSource):
     def __init__(self, config: Any, grid_fn: GridFn, stride: int, one_frame: bool = False) -> None:
         self.rule = config.smoke_map_regions(one_frame)
         super().__init__(config, grid_fn, stride, self.rule.threshold, self.rule.min_blocks)
-        #: Whether this media has a use for :meth:`free_regions`, and what they last were:
-        #: (index of the frame, regions).
+        #: Whether this media has a use for :meth:`free_regions`, and what that last gave:
+        #: (index of the frame, its regions).
         self._collects_free = not one_frame and config.smoke_map_unowned_min_strength > 0
-        self._free: tuple[int, list[FreeRegion]] = (-1, [])
+        self._free: tuple[int, FreeFrame | None] = (-1, None)
 
     def _confirm_owned(self, regions, owners, working, detections) -> dict[int, dict[str, Any]]:
-        largest: dict[int, dict[str, Any]] = {}
-        strongest: dict[int, float] = {}
+        owned: dict[int, list[Mapping[str, np.ndarray]]] = {}
+        strongest: dict[int, float] = {}        # of the vehicles with a region that is smoke
         for region, owner in zip(regions, owners):
-            strength = region_strength(region["values"], self.rule.score)
-            if owner < 0 or strength < self.rule.confirm_threshold:
+            if owner < 0:
                 continue
-            strongest[owner] = max(strength, strongest.get(owner, 0.0))
-            if owner not in largest or len(region["values"]) > len(largest[owner]["values"]):
-                largest[owner] = region
-        if not largest:
+            owned.setdefault(owner, []).append(region)
+            strength = region_strength(region["values"], self.rule.score)
+            if strength >= self.rule.confirm_threshold:
+                strongest[owner] = max(strength, strongest.get(owner, 0.0))
+        if not strongest:
             return {}
         pixels = _at_pixels(self._grid, working.shape)
-        return {owner: self._map_record(region, strongest[owner], pixels, detections[owner], working)
-                for owner, region in largest.items()}
+        return {owner: self._map_record(_together(owned[owner]), strength, pixels, self._grid.shape,
+                                        detections[owner], working)
+                for owner, strength in strongest.items()}
 
     def unidentified(self, raw: np.ndarray, working: np.ndarray) -> dict[str, Any] | None:
         """The smoke of a photo that belongs to no box, as one record like a detection's, or ``None``.
@@ -117,49 +149,70 @@ class MapSource(RegionSource):
                    if strength >= self.rule.unowned_threshold]
         if not regions:
             return None
-        whole = {side: np.concatenate([region[side] for region in regions]) for side in ("x0", "y0", "x1", "y1")}
-        x0, y0, x1, y1 = _outline(whole)
-        x, y = int(x0), int(y0)
         return {
-            "bbox": {"x": x, "y": y, "w": math.ceil(x1) - x, "h": math.ceil(y1) - y},
+            "bbox": box_around(map(_outline, regions)),
             "vehicle_type": UNIDENTIFIED_VEHICLE_TYPE,
             "confidence": None,
-            "smoke": self._map_record(whole, max(strengths), _at_pixels(self._grid, working.shape), None, working),
+            "smoke": self._map_record(_together(regions), max(strengths), _at_pixels(self._grid, working.shape),
+                                      self._grid.shape, None, working),
         }
 
     def free_regions(self, raw: np.ndarray, working: np.ndarray, detections: Sequence[Mapping[str, Any]],
-                     index: int) -> list[FreeRegion]:
-        """The regions no helper box owns on a video frame without a vehicle; none on any other frame.
+                     index: int) -> FreeFrame | None:
+        """The regions no helper box owns on a video frame without a vehicle; ``None``: none, or another frame.
 
         Call it after :meth:`analyze` and :meth:`analyze_helpers`.  They have no use for the map
         on a frame without any box, so there it runs here.  A skipped frame (stride 2) takes over
         the regions of the frame before, unchanged, if that had no vehicle either.
         """
         if detections or not self._collects_free:
-            return []
+            return None
         if self.stride > 1 and index % self.stride:
-            at, regions = self._free
-            return regions if at == index - 1 else []
+            at, free = self._free
+            return free if at == index - 1 else None
         if self.unowned is None:
             self.unowned = self._regions(raw, working)
-        grid, shape = self._grid, working.shape[:2]
-        pixels = _at_pixels(grid, shape) if self.unowned else None
-        regions = []
-        for region in self.unowned:
-            strength = region_strength(region["values"], self.rule.score)
-            smoke = self._map_record(region, strength, pixels, None, working)
-            del smoke["mask"]           # up to the size of the picture: made again for the few that are reported
-            regions.append(FreeRegion(_outline(region), strength, smoke, shape,
-                                      lambda region=region: _region_mask(region, _at_pixels(grid, shape))[1]))
-        self._free = (index, regions)
-        return regions
+        self._free = (index, self._free_frame(self.unowned, working.shape[:2]) if self.unowned else None)
+        return self._free[1]
+
+    def _free_frame(self, regions: Sequence[Mapping[str, np.ndarray]], shape: tuple[int, int]) -> FreeFrame:
+        """*regions* of the map in hand, with what it takes to measure them later: the map, not the picture."""
+        grid = self._grid
+        strengths = [region_strength(region["values"], self.rule.score) for region in regions]
+        # The numbers that come from the picture (edges, darkness) are not reported.
+        blank = np.broadcast_to(np.uint8(0), shape)
+
+        def whole(places: tuple[int, ...]) -> dict[str, np.ndarray]:
+            return _together([regions[place] for place in places])
+
+        @cache
+        def measure(places: tuple[int, ...]) -> dict[str, Any]:
+            record = self._map_record(whole(places), max(strengths[place] for place in places),
+                                      _at_pixels(grid, shape), grid.shape, None, blank)
+            del record["mask"]
+            return record
+
+        def mask(places: tuple[int, ...]) -> np.ndarray:
+            return _drawn_mask(whole(places), _at_pixels(grid, shape), grid.shape)[1]
+
+        return FreeFrame(tuple(map(FreeRegion, map(_outline, regions), strengths)), shape, measure, mask)
+
+    def _severity(self, features: Mapping[str, float], detection: Mapping[str, Any] | None, shape) -> dict[str, Any]:
+        found = super()._severity(features, detection, shape)
+        return {**found, "intensity": cut_score(found["intensity"], self.config.severity_low_max,
+                                                self.config.severity_moderate_max)}
 
     def _map_record(self, region: Mapping[str, np.ndarray], strength: float, pixels: np.ndarray,
-                    detection: Mapping[str, Any] | None, working: np.ndarray) -> dict[str, Any]:
+                    grid_shape: Sequence[int], detection: Mapping[str, Any] | None,
+                    working: np.ndarray) -> dict[str, Any]:
         """The smoke record of *region* on *detection*, with the map itself (*pixels*) as its mask."""
-        box, mask = _region_mask(region, pixels)
+        box, measured = _region_mask(region, pixels)
+        record = self._record(box, measured, self.block_threshold, strength, "smoke_map", detection, working)
+        box, mask = _drawn_mask(region, pixels, grid_shape)
         return {
-            **self._record(box, mask, self.block_threshold, strength, "smoke_map", detection, working),
+            **record,
+            "mask": mask,
+            "roi": {"x": box[0], "y": box[1], "w": box[2] - box[0], "h": box[3] - box[1]},
             "mask_threshold": self.block_threshold,
             "strength": strength,
         }

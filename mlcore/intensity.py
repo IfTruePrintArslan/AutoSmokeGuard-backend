@@ -357,37 +357,45 @@ def severity_score(
 
 
 # --------------------------------------------------------------------------- #
-# Severity score of a smoke map region
+# Severity score of the smoke of one vehicle on the smoke map
 #
-#     raw = strength ** MAP_STRENGTH_POWER * size ** (1 - MAP_STRENGTH_POWER)
+#     raw = size + MAP_RATIO_POWER * ln(ratio) + MAP_ODDS_POWER * ln(P / (1 - P))
 #
-#   strength    The map's mean P inside the region: it is less sure of thin smoke
-#               than of thick smoke.
-#   size        How large the cloud is, on a log scale, the larger of two readings:
-#               against the picture, and against its vehicle's box.  The second one
-#               rates a truck far away, whose cloud is small in the picture but large
-#               beside the truck.  Smoke without a vehicle has the first one only.
+#   size        ln(share), share being the smoke's part of the picture.  Above
+#               MAP_SHARE_KNEE it grows with MAP_SHARE_POWER only: such a cloud is big
+#               already, and how much more it covers says more about how near the
+#               camera is.
+#   ratio       Its size beside the vehicle's box, counted up to MAP_RATIO_MAX boxes:
+#               where it is larger still, the box is mostly that of another vehicle.
+#   P           The map's mean P inside the smoke: it is less sure of thin smoke than
+#               of thick smoke.
 #
-# The raw score is then moved so that the points where the grades part (MAP_CUTS) fall
-# on the default band edges; the admin's bands keep their meaning.
+# The raw score is then moved to the admin's scale (MAP_SCALE): straight lines between
+# points, with the raw scores that part the grades on the default band edges, so the
+# admin's bands keep their meaning.  The score grows with every bit of size and strength,
+# smoke that is there never scores 0, and only thick smoke that fills the picture comes
+# near 1.
 #
-# How it was chosen: on 942 photo regions and 229 video regions whose smoke was graded
-# faint, clear or thick by eye, all from training material.  The constants are round
-# numbers from a flat optimum, only the two cuts are fitted.  Share of regions in the
-# right band (mean over the grades): photos 0.59, videos 0.55; severity_score() above
-# reaches 0.30 and 0.31, two people who grade the same photos agree on 0.72.  Darkness,
-# edges and the vehicle's confidence do not order the grades and are left out.
+# How it was chosen: on 1058 photo regions and 229 video regions whose smoke was graded
+# faint, clear or thick by eye, all from training material.  The powers are round numbers
+# from a flat optimum, only the points of MAP_SCALE are read from the grades.  Share of
+# regions in the right band (mean over the grades): photos 0.55, videos 0.58;
+# severity_score() above reaches 0.30 and 0.31, two people who grade the same photos agree
+# on 0.72.  Darkness, edges and the vehicle's confidence do not order the grades and are
+# left out.
 # --------------------------------------------------------------------------- #
-MAP_STRENGTH_POWER = 0.3
-#: Mean P at which the strength is 0 and 1.
-MAP_STRENGTH_RANGE = (0.35, 0.90)
-#: Region pixels / picture pixels at which the size is 0 and 1.
-MAP_PICTURE_SHARE_RANGE = (0.003, 0.25)
-#: Region pixels / pixels of the vehicle's box at which the size is 0 and 1.
-MAP_VEHICLE_SHARE_RANGE = (0.05, 2.0)
-#: Raw scores that part faint from clear and clear from thick smoke.  They become
-#: DEFAULT_SEVERITY_LOW_MAX and DEFAULT_SEVERITY_MODERATE_MAX.
-MAP_CUTS = (0.64, 0.94)
+MAP_SHARE_KNEE = 0.2
+MAP_SHARE_POWER = 0.3
+MAP_RATIO_POWER = 0.3
+#: Times the vehicle's box beyond which more smoke beside it counts no more.
+MAP_RATIO_MAX = 4.0
+MAP_ODDS_POWER = 1.5
+#: Smoke without a vehicle, or without a picture size, is measured as if the vehicle's box
+#: took this part of the picture.
+MAP_USUAL_VEHICLE_SHARE = 0.3
+#: (raw score, score).  The raw scores at DEFAULT_SEVERITY_LOW_MAX and
+#: DEFAULT_SEVERITY_MODERATE_MAX part faint from clear and clear from thick smoke.
+MAP_SCALE = ((-11.0, 0.02), (-6.0, 0.10), (-2.1, 0.50), (0.6, 0.65), (2.4, 0.95), (3.6, 1.00))
 
 
 def map_severity_score(
@@ -395,32 +403,31 @@ def map_severity_score(
     vehicle: Mapping[str, Any] | None,
     frame_shape: Sequence[int] | None,
 ) -> float:
-    """How bad one region of the smoke map is, in ``[0, 1]`` (see the block comment above).
+    """How bad the smoke of one vehicle on the smoke map is, in ``[0, 1]`` (see the block comment above).
 
     Args:
-        features: :func:`extract_features` of the region, binarised at the region
-            threshold of the run.
-        vehicle: The detection that owns the region (``bbox`` in pixels of the same
+        features: :func:`extract_features` of the smoke, all regions of the vehicle
+            together, binarised at the region threshold of the run.
+        vehicle: The detection that owns the smoke (``bbox`` in pixels of the same
             frame); ``None`` for smoke without a vehicle.
         frame_shape: ``.shape`` of that frame.
 
     Returns:
-        The score, rounded to 6 decimals; ``0.0`` when there is no smoke.
+        The score, rounded to 6 decimals; ``0.0`` only when there is no smoke.
     """
     pixels = float(features.get("mask_pixels", 0.0)) if features else 0.0
-    if pixels < 1.0:
-        return 0.0
     box = (vehicle or {}).get("bbox") or {}
     picture_pixels = float(frame_shape[0]) * float(frame_shape[1]) if frame_shape else 0.0
     vehicle_pixels = float(box.get("w", 0.0)) * float(box.get("h", 0.0))
-    size = max(
-        float(np.interp(np.log(pixels / area), np.log(ends), (0.0, 1.0))) if area > 0.0 else 0.0
-        for area, ends in ((picture_pixels, MAP_PICTURE_SHARE_RANGE), (vehicle_pixels, MAP_VEHICLE_SHARE_RANGE))
-    )
-    strength = float(np.interp(float(features.get("mean_opacity", 0.0)), MAP_STRENGTH_RANGE, (0.0, 1.0)))
-    raw = strength ** MAP_STRENGTH_POWER * size ** (1.0 - MAP_STRENGTH_POWER)
-    return round(float(np.interp(raw, (0.0, *MAP_CUTS, 1.0),
-                                 (0.0, DEFAULT_SEVERITY_LOW_MAX, DEFAULT_SEVERITY_MODERATE_MAX, 1.0))), 6)
+    if pixels < 1.0 or max(picture_pixels, vehicle_pixels) <= 0.0:
+        return 0.0
+    share = pixels / (picture_pixels or vehicle_pixels / MAP_USUAL_VEHICLE_SHARE)
+    ratio = pixels / (vehicle_pixels or picture_pixels * MAP_USUAL_VEHICLE_SHARE)
+    strength = float(np.clip(float(features.get("mean_opacity", 0.0)), 0.01, 0.99))
+    size = np.log(min(share, MAP_SHARE_KNEE)) + MAP_SHARE_POWER * np.log(max(share / MAP_SHARE_KNEE, 1.0))
+    raw = (size + MAP_RATIO_POWER * np.log(min(ratio, MAP_RATIO_MAX))
+           + MAP_ODDS_POWER * np.log(strength / (1.0 - strength)))
+    return round(float(np.interp(raw, *zip(*MAP_SCALE))), 6)
 
 
 def classify_severity(
@@ -451,6 +458,27 @@ def classify_severity(
     if value <= float(moderate_max):
         return "moderate"
     return "high"
+
+
+def cut_score(
+    score: float,
+    low_max: float = DEFAULT_SEVERITY_LOW_MAX,
+    moderate_max: float = DEFAULT_SEVERITY_MODERATE_MAX,
+) -> float:
+    """*score* with the two decimals people see, in the band *score* has.
+
+    Cut, not rounded: 0.649 is 0.64, not a 0.65 that looks like the edge of the next
+    band.  A cut number that falls out of its band goes up by one instead: 0.6531 is
+    "high", 0.65 still "moderate", so it becomes 0.66.  Bands less than 0.01 wide can
+    leave no such number; then *score* stays as it is.
+    """
+    band = classify_severity(score, low_max, moderate_max)
+    value = float(np.clip(score, 0.0, 1.0))
+    hundredths = int(round(value * 100.0, 6))           # rounded first: 0.29 * 100 is 28.999999999999996
+    for candidate in (hundredths / 100.0, (hundredths + 1) / 100.0):
+        if classify_severity(candidate, low_max, moderate_max) == band:
+            return candidate
+    return value
 
 
 # --------------------------------------------------------------------------- #

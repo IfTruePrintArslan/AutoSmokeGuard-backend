@@ -17,13 +17,14 @@ import time
 import traceback
 from collections import Counter
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import cv2
 import numpy as np
 
-from .annotate import draw, save_frame
+from .annotate import draw, draw_findings, save_frame
 from .config import (
     DBNET_SHA256,
     SMOKE_SOURCE_CVER,
@@ -42,7 +43,8 @@ from .intensity import (
     severity_score,
     smoke_density,
 )
-from .listing import best_plate, duplicate_tracks
+from .listing import best_plate, duplicate_tracks, joined_tracks
+from .pictures import chosen, findings, show_strongest, shortlist, smoke_interest, vehicle_names
 # Only the crop bank here: the plate runtime and the ONNX wrappers are
 # imported inside the functions that use them (_plate_gate, _run_plate_reader),
 # so importing this module -- and with it ``mlcore`` -- never loads
@@ -51,7 +53,7 @@ from .plates.crops import CropBank, crop_quality, touches_image_edge, whole_plat
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperVehicles, resolve_helper_boxes
-from .smoke_unowned import UnownedSmoke
+from .smoke_unowned import FreeFrame, UnownedSmoke
 from .tracking import PersistenceRule, Track, VehicleTracker, frames_per_third, mean_strength, persistent_tracks
 
 logger = logging.getLogger("asg.ml")
@@ -460,7 +462,7 @@ class _FrameAnalyzer:
         self.unidentified: dict[str, Any] | None = None
         #: The last frame's smoke for mlcore.smoke_unowned: videos on the smoke map only, and
         #: only on a frame without a vehicle.
-        self.free_regions: list[Any] = []
+        self.free_regions: FreeFrame | None = None
 
     def process(self, frame_bgr: np.ndarray) -> tuple[list[dict[str, Any]], np.ndarray]:
         """Detect vehicles in *frame_bgr* and segment smoke under each one.
@@ -480,7 +482,7 @@ class _FrameAnalyzer:
                        and getattr(self, "helper_failure", None) is None)
         self.helper_vehicles = []
         self.unidentified = None
-        self.free_regions = []
+        self.free_regions = None
         if use_helpers:
             try:
                 detections, helpers = self.detector.detect_with_helpers(working, self.config.smoke_helper_min_conf)
@@ -747,6 +749,10 @@ def _analyze_media(
     elif smoke_gate.ready:
         _use_dbnet(analyzer, cfg, smoke_gate)
     cver_failure: tuple[str, int, int] | None = None
+    # The list and the pictures have rules of their own with the smoke map (mlcore.listing,
+    # mlcore.pictures, annotate.draw_findings); with the other sources they are as before.
+    on_map = smoke_gate.status == SMOKE_STATUS_MAP
+    rank_frame = smoke_interest if on_map else _frame_interest
 
     _emit(progress_cb, 15, "detecting")
 
@@ -848,20 +854,25 @@ def _analyze_media(
         # already been chosen.  This is the same allocation draw() used to make
         # here every time, minus the drawing, so it is strictly cheaper than
         # what it replaces.
-        interest = _frame_interest(shown)
-        if shown and (len(best_frames) < MAX_ANNOTATED_FRAMES or interest > best_frames[-1][0]):
+        interest = rank_frame(shown)
+        if shown and (len(best_frames) < MAX_ANNOTATED_FRAMES or interest > best_frames[-1][0]
+                      or on_map and any(map(_has_smoke, shown))):
             slim = _drawable(shown)
             for entry, track_index in zip(slim, track_ids):  # which vehicle each is, for _discard_transient_smoke
                 entry["track_index"] = int(track_index)
-            best_frames.append((interest, int(frame_index), float(timestamp), working.copy(), slim))
-            # Sort worst-severity-first; ties break toward the earlier frame.
-            best_frames.sort(key=lambda item: (item[0], -item[1]), reverse=True)
-            del best_frames[MAX_ANNOTATED_FRAMES:]
+            if on_map:
+                best_frames = shortlist(best_frames, (interest, int(frame_index), float(timestamp), working, slim),
+                                        MAX_ANNOTATED_FRAMES, partial(_evidence, tracker.tracks))
+            else:
+                best_frames.append((interest, int(frame_index), float(timestamp), working.copy(), slim))
+                # Sort worst-severity-first; ties break toward the earlier frame.
+                best_frames.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+                del best_frames[MAX_ANNOTATED_FRAMES:]
 
         if helper_vehicles is not None:
             try:
                 _collect_helpers(helper_vehicles, analyzer, vehicles, track_ids, int(frame_index), float(timestamp),
-                                 raw_frame, working, out_root, {entry[1] for entry in best_frames})
+                                 raw_frame, working, out_root, {entry[1] for entry in best_frames}, rank_frame)
             except Exception as exc:  # noqa: BLE001 - the vehicles of the run are not affected
                 analyzer.stop_helpers(exc)
                 _remove_written_artifacts(helper_vehicles.records(), out_root)
@@ -962,9 +973,10 @@ def _analyze_media(
         detection_confidences += [float(r["confidence"]) for r in added]
         # Stable: a frame's normal vehicles stay in detector order, ahead of its helpers.
         all_vehicles = sorted(all_vehicles + added, key=lambda r: r["frame_number"])
-        best_frames = [(_frame_interest(entry[4]), *entry[1:]) for entry in best_frames]
-        best_frames.sort(key=lambda item: (item[0], -item[1]), reverse=True)
-        del best_frames[MAX_ANNOTATED_FRAMES:]
+        if not on_map:              # there the choice waits for the list
+            best_frames = [(_frame_interest(entry[4]), *entry[1:]) for entry in best_frames]
+            best_frames.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+            del best_frames[MAX_ANNOTATED_FRAMES:]
         if plate_bank is not None:
             try:
                 helper_vehicles.hand_over_plate_crops(plate_bank, helper_tracks)
@@ -991,7 +1003,16 @@ def _analyze_media(
     # After the verdict, so only vehicles that keep a smoke region are read.
     identified_vehicles, plate_run = _read_plates(all_vehicles, plate_bank, plate_gate, cfg, out_root, progress_cb)
     del plate_bank  # release the crops before the artifact pass
-    identified_vehicles = _list_duplicates_once(all_vehicles, identified_vehicles, single_frame, out_root)
+    if on_map:
+        width = best_frames[0][3].shape[1] if best_frames else 0
+        same = partial(joined_tracks, single_frame=single_frame, frame_step=cfg.frame_sample_rate, frame_width=width)
+        tracked_as = [record.get("track_index") for record in all_vehicles]
+        identified_vehicles = _list_duplicates_once(all_vehicles, identified_vehicles, single_frame, out_root, same)
+        show_strongest(identified_vehicles, all_vehicles)
+        listed_as = dict(zip(tracked_as, (record.get("track_index") for record in all_vehicles)))
+        _use_listed_tracks(best_frames, helper_tracks, one_id, listed_as)
+    else:
+        identified_vehicles = _list_duplicates_once(all_vehicles, identified_vehicles, single_frame, out_root)
 
     # -- artifacts --------------------------------------------------------- #
     _emit(progress_cb, 90, "writing artifacts")
@@ -1000,21 +1021,31 @@ def _analyze_media(
     # discarded every frame's severity key has collapsed, so the sort degrades
     # to "most vehicles" and the preview shows the busiest frame rather than
     # the one that happened to hold the loudest rejected response.
-    if transient or discarded_regions:
+    if on_map:
+        best_frames = chosen(unowned_frames + best_frames, MAX_ANNOTATED_FRAMES)
+        names = vehicle_names(identified_vehicles, all_vehicles)
+    elif transient or discarded_regions:
         best_frames.sort(key=lambda item: (_frame_interest(item[4]), -item[1]), reverse=True)
-    best_frames = (unowned_frames + best_frames)[:MAX_ANNOTATED_FRAMES]
 
     annotated_paths: list[str] = []
     preview_path: str | None = None
     for _interest, frame_index, frame_timestamp, frame_bgr, drawable in best_frames:
         try:
-            annotated = draw(
-                frame_bgr,
-                drawable,
-                frame_number=frame_index,
-                timestamp=frame_timestamp if kind == "video" else None,
-                mask_threshold=cfg.mask_threshold,
-            )
+            if on_map:
+                annotated = draw_findings(
+                    frame_bgr,
+                    findings(drawable, names),
+                    stamp=f"frame {frame_index}  |  t={frame_timestamp:.2f}s" if kind == "video" else None,
+                    mask_threshold=cfg.mask_threshold,
+                )
+            else:
+                annotated = draw(
+                    frame_bgr,
+                    drawable,
+                    frame_number=frame_index,
+                    timestamp=frame_timestamp if kind == "video" else None,
+                    mask_threshold=cfg.mask_threshold,
+                )
         except Exception as exc:  # noqa: BLE001 - a failed overlay must not lose the run
             logger.warning("Annotation failed for frame %s: %s", frame_index, exc)
             continue
@@ -1151,8 +1182,27 @@ def _drawable(vehicles: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             }
             if smoke.get("mask_threshold"):   # a smoke map region has its own cut-off
                 entry["smoke"]["mask_threshold"] = smoke["mask_threshold"]
+                entry["smoke"]["pixels"] = int((smoke.get("features") or {}).get("mask_pixels") or 0)
         slim.append(entry)
     return slim
+
+
+def _evidence(tracks: Sequence[Track], track: int) -> tuple[int, float]:
+    """How much has spoken for a vehicle so far in the scan: its frames with smoke, up to the number the persistence
+    rule asks for, then how strong the best ones are.  *tracks* in the order of their ids."""
+    seen = tracks[track]
+    return min(seen.hits, MIN_SMOKE_TRACK_HITS), mean_strength(seen.strengths, MIN_SMOKE_TRACK_HITS)
+
+
+def _use_listed_tracks(shortlist: Sequence[tuple[Any, ...]], helper_tracks: Sequence[Any], one_id: Mapping[int, int],
+                       listed_as: Mapping[int | None, int | None]) -> None:
+    """Give the shortlisted frames' boxes, normal and helper ones, the ``track_index`` their vehicle is listed under."""
+    helper_index = {joint: t.index for t in helper_tracks for joint in t.joints}
+    for entry in shortlist:
+        for vehicle in entry[4]:
+            track = helper_index.get(vehicle["joint"]) if vehicle.get("helper") else vehicle.get("track_index")
+            track = one_id.get(track, track)
+            vehicle["track_index"] = listed_as.get(track, track)
 
 
 def _with_duplicates(records: Sequence[Mapping[str, Any]], tracks: frozenset[int]) -> frozenset[int]:
@@ -1232,7 +1282,8 @@ def _discard_transient_smoke(
 # --------------------------------------------------------------------------- #
 def _collect_helpers(collector: HelperVehicles, analyzer: Any, vehicles: Sequence[Mapping[str, Any]],
                      track_ids: Sequence[int], frame_index: int, timestamp: float, raw_frame: np.ndarray,
-                     working: np.ndarray, out_root: Path, shortlisted: set[int]) -> None:
+                     working: np.ndarray, out_root: Path, shortlisted: set[int],
+                     interest: Callable[..., Any] = _frame_interest) -> None:
     """Hand one frame's vehicles and helper boxes to *collector*; writes the firing helpers' files."""
     rows = []
     for helper in getattr(analyzer, "helper_vehicles", None) or []:
@@ -1251,7 +1302,7 @@ def _collect_helpers(collector: HelperVehicles, analyzer: Any, vehicles: Sequenc
         rows.append((helper, record))
     first = collector.row_count
     ids = collector.add(frame_index, timestamp, vehicles, track_ids, rows, working, _drawable,
-                        _frame_interest, shortlisted, MAX_ANNOTATED_FRAMES)
+                        interest, shortlisted, MAX_ANNOTATED_FRAMES)
     # The files come last: from here on the collector knows every record that has one.
     for number, ((helper, record), track) in enumerate(zip(rows, ids), start=first):
         if not _has_smoke(helper):
@@ -1562,31 +1613,32 @@ def _unowned_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> Unowne
 def _report_unowned(unowned: UnownedSmoke, out_root: Path) -> tuple[list[dict[str, Any]], list[tuple[Any, ...]]]:
     """``(result rows, frames to draw)`` of a video's smoke without a vehicle, with its mask files; never raises.
 
-    The frames have the form of the pipeline's shortlist, the strongest smoke first.
+    The frames have the form of the pipeline's shortlist.
     """
     records: list[dict[str, Any]] = []
     try:
         budget = _ArtifactBudget()
         files: dict[Any, tuple[str | None, dict[str, int] | None]] = {}
         frames: list[tuple[Any, ...]] = []
-        for number, seen in enumerate(unowned.rows()):
-            region, frame = seen.region, unowned.frame(seen)
-            found = {"vehicle_type": UNIDENTIFIED_VEHICLE_TYPE, "bbox": region.bbox, "confidence": None,
-                     "smoke": dict(region.smoke)}
-            record = {"vehicle_type": UNIDENTIFIED_VEHICLE_TYPE, "bounding_box": region.bbox, "confidence": None,
-                      "frame_number": seen.frame_index, "timestamp_seconds": seen.timestamp,
-                      "track_index": None, "crop_path": None, "smoke": _reported_smoke(region.smoke)}
+        for number, row in enumerate(unowned.rows()):
+            regions, picture = (row.frame, row.places), unowned.picture(row)
+            found = {"vehicle_type": UNIDENTIFIED_VEHICLE_TYPE, "bbox": row.bbox, "confidence": None,
+                     "smoke": dict(row.smoke)}
+            record = {"vehicle_type": UNIDENTIFIED_VEHICLE_TYPE, "bounding_box": row.bbox, "confidence": None,
+                      "frame_number": row.frame_index, "timestamp_seconds": row.timestamp,
+                      "track_index": None, "crop_path": None, "smoke": _reported_smoke(row.smoke)}
             records.append(record)
-            if frame is not None or (region not in files and budget.masks < MAX_MASK_ARTIFACTS):
-                found["smoke"]["mask"] = region.mask()
-            if region not in files:     # else taken over from the frame before (stride 2): one file for both
-                blank = np.broadcast_to(np.uint8(0), region.shape)      # only its size is asked for
+            if picture is not None or (regions not in files and budget.masks < MAX_MASK_ARTIFACTS):
+                found["smoke"]["mask"] = row.mask()
+            if regions not in files:    # else taken over from the frame before (stride 2): one file for both
+                blank = np.broadcast_to(np.uint8(0), row.frame.shape)       # only its size is asked for
                 _write_vehicle_artifacts(record, found, blank, out_root, number, budget, prefix="u")
-                files[region] = (record["smoke"]["mask_path"], record["smoke"]["mask_box"])
-            record["smoke"]["mask_path"], record["smoke"]["mask_box"] = files[region]
-            if frame is not None:
-                frames.append((-region.strength, seen.frame_index, seen.timestamp, frame, _drawable([found])))
-        return records, sorted(frames, key=lambda entry: entry[:2])
+                files[regions] = (record["smoke"]["mask_path"], record["smoke"]["mask_box"])
+            record["smoke"]["mask_path"], record["smoke"]["mask_box"] = files[regions]
+            if picture is not None:
+                drawable = _drawable([found])
+                frames.append((smoke_interest(drawable), row.frame_index, row.timestamp, picture, drawable))
+        return records, frames
     except Exception:  # noqa: BLE001 - as if none had been found
         logger.warning("Smoke without a vehicle could not be reported.", exc_info=True)
         _remove_written_artifacts(records, out_root)
@@ -1885,8 +1937,12 @@ def _list_duplicates_once(
     identified: list[dict[str, Any]],
     single_frame: bool,
     out_root: Path,
+    same_vehicle: Callable[..., dict[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
     """Merge the ``identified_vehicles`` entries that are one vehicle (:mod:`mlcore.listing`).
+
+    *same_vehicle* says which ones are, from the rows and each track's plate; without it the
+    rule for vehicles boxed twice does.
 
     The merged entry is built from the rows of all its tracks exactly like any
     other entry, with the best plate reading among them.  The rows of a merged
@@ -1899,7 +1955,7 @@ def _list_duplicates_once(
     as it was.
     """
     try:
-        merged, unused_images = _merge_duplicates(records, identified, single_frame)
+        merged, unused_images = _merge_duplicates(records, identified, single_frame, same_vehicle)
     except Exception as exc:  # noqa: BLE001 - the listing must never fail the analysis
         # The stack without the exception's message, which could carry plate text.
         logger.error("Could not merge duplicate vehicles (%s); they are listed unmerged.\nTraceback:\n%s",
@@ -1919,6 +1975,7 @@ def _merge_duplicates(
     records: Sequence[dict[str, Any]],
     identified: Sequence[dict[str, Any]],
     single_frame: bool,
+    same_vehicle: Callable[..., dict[int, int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str | None]]:
     """``(merged entries, plate images no longer used)``; relabels *records* last.
 
@@ -1926,7 +1983,7 @@ def _merge_duplicates(
     relabelling restores the rows, so a failure leaves *records* untouched.
     """
     plates = {entry["track_index"]: entry["plate"] for entry in identified}
-    listed_as = duplicate_tracks(records, plates, single_frame=single_frame)
+    listed_as = (same_vehicle or partial(duplicate_tracks, single_frame=single_frame))(records, plates)
     if not listed_as:
         return list(identified), []
 

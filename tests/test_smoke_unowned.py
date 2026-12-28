@@ -18,7 +18,8 @@ import pytest
 from mlcore import pipeline as P
 from mlcore import smoke_map_source, smoke_unowned
 from mlcore.config import MLConfig
-from mlcore.smoke_unowned import FreeRegion, UnownedSmoke
+from mlcore.intensity import cut_score, map_severity_score
+from mlcore.smoke_unowned import FreeFrame, FreeRegion, UnownedSmoke
 from mlcore.tracking import PersistenceRule, frames_per_third, mean_strength
 
 from .test_cver_rules import ScriptedSegmenter
@@ -58,7 +59,8 @@ def test_the_worked_cases(case):
         k: pytest.approx(v, abs=1e-4) for k, v in want['vehicles'].items()}
     assert got['chains'] == [pytest.approx(v, abs=1e-4) for v in want['chains']]
     if want['entry']:
-        assert got['rows'] == [{**row, 'strength': pytest.approx(row['strength'])} for row in want['entry']['rows']]
+        assert [{k: row[k] for k in ('q', 'box', 'strength')} for row in got['rows']] == [
+            {**row, 'strength': pytest.approx(row['strength'])} for row in want['entry']['rows']]
         assert got['strength'] == pytest.approx(want['entry']['value'], abs=1e-4)
         assert want['entry']['shown'] in got['pictures']
     else:                                                      # beside a vehicle that smokes it is not reported
@@ -88,14 +90,23 @@ RULE = PersistenceRule(4, 3, 0.3, 0.9, 6)
 
 
 def region(x0, y0, x1, y1, strength=0.95):
-    return FreeRegion((x0, y0, x1, y1), strength, {'intensity': 0.5}, PICTURE.shape[:2], lambda: None)
+    return FreeRegion((x0, y0, x1, y1), strength)
 
 
-def chains(*frames, max_frames=12):
-    """The steps of each chain of these frames, and the collector; a frame is its regions."""
-    unowned = UnownedSmoke(RULE, max_frames)
-    for step, regions in enumerate(frames):
-        unowned.add(step, 5 * step, step / 3, regions, PICTURE)
+def free(regions, severities=None):
+    """A frame with these regions; together they are as severe as the worst of them."""
+    severities = severities or [0.5] * len(regions)
+    return FreeFrame(tuple(regions), PICTURE.shape[:2], lambda places: {
+        'intensity': max(severities[place] for place in places), 'features': {'mask_pixels': 100 * len(places)}},
+        lambda places: None)
+
+
+def chains(*frames, max_pictures=12):
+    """The steps of each chain of these frames, and the collector; a frame is its regions, or :func:`free`."""
+    unowned = UnownedSmoke(RULE, max_pictures)
+    for step, frame in enumerate(frames):
+        if frame:
+            unowned.add(step, 5 * step, step / 3, frame if isinstance(frame, FreeFrame) else free(frame), PICTURE)
     return [[seen.step for seen in chain.sightings] for chain in unowned.chains], unowned
 
 
@@ -140,16 +151,21 @@ def test_the_better_match_is_served_first_and_nothing_is_used_twice():
 def test_which_match_is_the_better_one(last, better, other):
     for regions in ([better, other], [other, better]):
         joined, unowned = chains([region(*last)], [region(*box) for box in regions])
-        assert joined == [[0, 1], [1]] and unowned.chains[0].last.region.box == better
+        assert joined == [[0, 1], [1]] and unowned.chains[0].last_box == better
 
 
-def test_a_frame_has_one_row_the_strongest_region_or_the_first_of_equals():
-    left, right = (0, 0, 50, 50), (500, 300, 550, 350)
-    strengths = [(0.93, 0.99), (0.99, 0.93), (0.95, 0.95), (0, 0.95), (0, 0.95), (0.95, 0)]
-    joined, unowned = chains(*[[region(*box, p) for box, p in ((left, a), (right, b)) if p] for a, b in strengths])
-    assert joined == [[0, 1, 2, 5], [0, 1, 2, 3, 4]]
-    assert [(seen.step, seen.region.box) for seen in unowned.rows()] == [
-        (0, right), (1, left), (2, left), (3, right), (4, right), (5, left)]
+def test_a_frame_has_one_row_with_all_regions_of_the_finding():
+    left, right, stray = (0, 0, 50, 50), (500, 300, 550, 350), (250, 100, 300, 150)
+    frames = [(right, left), (left, stray, right), (left, right), (stray, right), (right,), (left,)]
+    joined, unowned = chains(*[[region(*box) for box in frame] for frame in frames])
+    assert joined == [[0, 1, 2, 3, 4], [0, 1, 2, 5], [1, 3]], 'the stray one has too few'
+    rows = unowned.rows()
+    assert [(row.step, row.places, [r.box for r in row.regions]) for row in rows] == [
+        (0, (0, 1), [right, left]), (1, (0, 2), [left, right]), (2, (0, 1), [left, right]), (3, (1,), [right]),
+        (4, (0,), [right]), (5, (0,), [left])]
+    assert rows[0].bbox == {'x': 0, 'y': 0, 'w': 550, 'h': 350}
+    assert rows[4].bbox == {'x': 500, 'y': 300, 'w': 50, 'h': 50}
+    assert rows[1].smoke['features']['mask_pixels'] == 200, 'both are measured together, without the stray one'
 
 
 def test_the_strength_is_stated_also_of_smoke_that_is_too_weak():
@@ -162,41 +178,117 @@ def test_the_strength_is_stated_also_of_smoke_that_is_too_weak():
 # --------------------------------------------------------------------------- #
 # the pictures that are kept for it
 # --------------------------------------------------------------------------- #
+HERE, THERE = (0, 0, 50, 50), (500, 300, 550, 350)
+
+
 def kept(unowned):
-    return sorted(unowned._frames)
+    return sorted(unowned._pictures)
 
 
-def test_the_strongest_frames_are_kept():
-    strengths = [0.91, 0.99, 0.95, 0.5, 0.97, 0.99, 0.92, 0.96]
-    _, unowned = chains(*[[region(0, 0, 50, 50, p)] for p in strengths], max_frames=3)
-    assert kept(unowned) == [1, 4, 5]
-    assert [seen.step for seen in unowned.rows()] == list(range(8)), 'the rows do not depend on it'
+def one(strength, severity, box=HERE):
+    return free([region(*box, strength)], [severity])
+
+
+def two(*regions):
+    """A frame with a region at each of the two places: ``(strength, severity)``."""
+    return free([region(*box, strength) for box, (strength, _severity) in zip((HERE, THERE), regions)],
+                [severity for _strength, severity in regions])
+
+
+def test_the_most_severe_pictures_are_kept_and_the_one_with_the_strongest_region():
+    """A small dense plume is surer to be smoke than the cloud it becomes, which is the worse one."""
+    severities = [0.40, 0.42, 0.70, 0.60, 0.71, 0.65, 0.62, 0.66]
+    strengths = [0.95, 0.99, 0.91, 0.99, 0.93, 0.92, 0.94, 0.92]
+    _, unowned = chains(*map(one, strengths, severities), max_pictures=3)
+    assert kept(unowned) == [1, 2, 4], 'the first of two equally strong regions'
     rows = unowned.rows()
-    assert unowned.frame(rows[1]).shape == PICTURE.shape and unowned.frame(rows[0]) is None
+    assert [row.step for row in rows] == list(range(8)), 'the rows do not depend on it'
+    assert unowned.picture(rows[1]).shape == PICTURE.shape and unowned.picture(rows[0]) is None
+    _, unowned = chains(*map(one, strengths, severities), max_pictures=8)
+    assert kept(unowned) == list(range(8))
 
 
-def test_each_smoke_keeps_its_strongest_frame_before_any_keeps_two():
-    def two(a, b):
-        return [region(0, 0, 50, 50, a), region(500, 300, 550, 350, b)]
+def test_of_several_chains_the_best_two_pictures_stay():
+    """They are one finding: its most severe picture and its strongest region, whichever chain has them."""
+    severe, dense = [one(0.95, 0.8)] * 6, [one(0.99, p, THERE) for p in (0.4, 0.5, 0.3, 0.2)]
+    for frames, stay in ((severe + dense, [0, 1, 6]), (dense + severe, [0, 4, 9])):
+        joined, unowned = chains(*frames, max_pictures=3)
+        assert len(joined) == 2 and kept(unowned) == stay and len(unowned.rows()) == 10
+    frames = [one(p, severity, (100 * n, 0, 100 * n + 30, 30)) for n, (p, severity) in enumerate(
+        [(0.95, 0.5), (0.99, 0.3), (0.96, 0.9), (0.97, 0.6)]) for _ in range(4)]
+    joined, unowned = chains(*frames, max_pictures=4)
+    assert len(joined) == 4 and kept(unowned) == [4, 8, 12, 15]
 
-    _, unowned = chains(two(0.99, 0.4), two(0.98, 0.4), two(0.97, 0.91), two(0.4, 0.4), max_frames=2)
-    assert kept(unowned) == [0, 2]
+
+def test_smoke_that_ended_too_soon_takes_no_place():
+    strong = one(0.99, 0.9)
+    _, unowned = chains(strong, strong, strong, [], [], [], *[one(0.95, 0.4, THERE)] * 6, max_pictures=6)
+    assert kept(unowned) == [6, 7, 8, 9, 10, 11] == [row.step for row in unowned.rows()]
+    _, unowned = chains(strong, strong, strong, [], one(0.95, 0.4, THERE))
+    assert kept(unowned) == [0, 1, 2, 4], 'it could still go on'
 
 
-def test_smoke_that_ended_too_soon_or_is_too_weak_takes_no_place():
-    strong = [region(0, 0, 50, 50, 0.99)]
-    weak = [region(500, 300, 550, 350, 0.89)]
-    _, unowned = chains(strong, strong, strong, [], [], [], *[weak] * 6)
-    assert kept(unowned) == [] == unowned.rows()
-    _, unowned = chains(strong, strong, strong, [], weak)
-    assert kept(unowned) == [0, 1, 2], 'it could still go on'
+def test_smoke_that_does_not_pass_so_far_waits_behind_what_does():
+    """Haze can stay for a whole video, look worse than any plume and never be strong enough."""
+    plume, haze = (0.95, 0.4), (0.8, 0.9)
+    _, unowned = chains(*[one(*haze, THERE)] * 9, max_pictures=4)
+    assert kept(unowned) == [0, 1, 2, 3] and not unowned.rows()
+
+    beside = [two(plume, haze)] * 7 + [two((0.95, 0.5), haze), two((0.96, 0.3), haze)] + [two(plume, haze)] * 7
+    _, unowned = chains(*[one(*haze, THERE)] * 9, *beside, max_pictures=4)
+    assert kept(unowned) == [9, 10, 16, 17], 'the plume is judged by itself: 16 is its worst picture, 17 its strongest'
+    assert [row.step for row in unowned.rows()] == list(range(9, 25))
+
+
+def test_a_picture_that_can_become_the_main_one_waits_for_its_smoke_to_pass():
+    plume, late = [one(0.95, 0.4)] * 8, [one(0.8, p, THERE) for p in (0.7, 0.3, 0.9, 0.3)]
+    _, unowned = chains(*plume, *late, max_pictures=3)
+    assert kept(unowned) == [0, 1, 10], 'not yet, but it can'
+    _, unowned = chains(*plume, *late, *[one(0.97, 0.3, THERE)] * 8, max_pictures=3)
+    assert len(unowned.rows()) == 20 and kept(unowned) == [0, 10, 12], 'the most severe one and the strongest'
+    _, unowned = chains(*plume, *late, [], [], [], one(0.95, 0.4), max_pictures=3)
+    assert kept(unowned) == [0, 1, 15] and len(unowned.rows()) == 8, 'it has ended; what it had taken is gone'
+    # Smoke that is less than what passes takes no place at all.
+    _, unowned = chains(*plume, *[one(0.8, 0.3, THERE)] * 3, max_pictures=3)
+    assert kept(unowned) == [0, 1, 2]
+
+
+def test_smoke_that_passes_so_far_can_still_fail():
+    """Until a chain has all the regions its strength is taken over, a weak one lowers it."""
+    fading, plume = (0.5, 0.1), (0.95, 0.4)
+    _, unowned = chains(*[one(0.95, 0.9)] * 4, two(fading, (0.95, 0.6)), *[two(fading, plume)] * 6, max_pictures=3)
+    assert [row.step for row in unowned.rows()] == list(range(4, 11)) and len(unowned.rows()[0].places) == 1
+    assert 4 in kept(unowned), 'the worst picture of the plume, from the time when the other one passed'
+
+
+def test_the_two_pictures_are_there_whatever_happens():
+    """Against the same frames with every picture kept."""
+    places, findings = [HERE, THERE, (0, 300, 50, 350)], 0
+    for seed in range(150):
+        rng = np.random.default_rng(seed)
+        level, ends = rng.uniform(0.7, 0.98, 3), np.sort(rng.integers(0, 30, (3, 2)))
+        frames = []
+        for step in range(30):
+            there = [k for k in range(3) if ends[k][0] <= step <= ends[k][1] and rng.random() < 0.9]
+            regions = [region(*places[k], float(np.clip(level[k] + rng.normal(0, 0.1), 0.2, 0.99))) for k in there]
+            frames.append(free(regions, (rng.integers(20, 90, len(there)) / 100).tolist()) if there else [])
+        _, unowned = chains(*frames, max_pictures=8)
+        rows = unowned.rows()
+        if rows:
+            findings += 1
+            shown = [row for row in rows if unowned.picture(row) is not None]
+            assert max(row.smoke['intensity'] for row in shown) == max(row.smoke['intensity'] for row in rows), seed
+            strongest = [max(r.strength for r in row.regions) for row in rows]
+            assert unowned.picture(rows[int(np.argmax(strongest))]) is not None, seed
+            assert len(kept(unowned)) <= 8
+    assert findings > 50
 
 
 def test_the_pictures_are_copies():
     unowned, picture = UnownedSmoke(RULE, 12), PICTURE.copy()
-    unowned.add(0, 0, 0.0, [region(0, 0, 50, 50)], picture)
+    unowned.add(0, 0, 0.0, free([region(0, 0, 50, 50)]), picture)
     picture[:] = 255                                           # the decoder uses its memory for the next frame
-    assert not unowned._frames[0][0].any()
+    assert not unowned._pictures[0].image.any()
 
 
 # --------------------------------------------------------------------------- #
@@ -269,8 +361,7 @@ def test_a_row_is_what_a_photo_of_that_frame_shows(photo_networks, networks, run
                                   smoke_map_photo_score='max'))
     for row in (video, photo):
         assert row['smoke'].pop('mask_path')
-        del row['frame_number'], row['timestamp_seconds'], row['smoke']['opacity']
-    assert video['smoke'].pop('intensity') == pytest.approx(photo['smoke'].pop('intensity'), abs=1e-3)
+        del row['frame_number'], row['timestamp_seconds']
     assert video == photo
 
 
@@ -310,12 +401,43 @@ def test_smoke_a_helper_box_owns_is_not_used(run):  # noqa: F811
     assert len(findings(result)) == 7, 'the other region of the same frames is'
 
 
-def test_the_strongest_of_several_is_the_row(run):  # noqa: F811
+def test_all_regions_of_a_frame_are_one_row(run, monkeypatch, tmp_path):  # noqa: F811
+    """As in a photo: one box and one mask around them, one severity for all of them, the strength of the strongest."""
     other = (16, 176, 64, 208)
-    frames = [([], [(*SMOKE, 0.95), (*other, p)]) for p in (0.93, 0.97, 0.96, 0.92, 0.96)]
-    result = run(frames)
-    assert result['total_smoke'] == 5, 'one finding, however many chains pass'
-    assert [v['bounding_box']['x'] for v in findings(result)] == [208, 16, 16, 208, 16]
+    frames = [([], [(*SMOKE, 0.95), *([(*other, p)] if p else [])]) for p in (0.93, 0.97, 0, 0.96, 0.92, 0.96)]
+    measured = []
+    monkeypatch.setattr(smoke_map_source, 'map_severity_score', lambda features, vehicle, shape: (
+        measured.append((features, vehicle, shape)) or map_severity_score(features, vehicle, shape)))
+    monkeypatch.setattr(smoke_map_source.MapSource, 'score', staticmethod(smoke_map_source.map_severity_score))
+    rows = findings(run(frames))
+    assert len(rows) == 6, 'one finding, however many chains pass'
+    both, alone = {'x': 16, 'y': 96, 'w': 240, 'h': 112}, {'x': 208, 'y': 96, 'w': 48, 'h': 32}
+    assert [row['bounding_box'] for row in rows] == [both, both, alone, both, both, both]
+    assert [row['smoke']['confidence'] for row in rows] == pytest.approx([0.95, 0.97, 0.95, 0.96, 0.95, 0.96])
+    assert rows[1]['smoke']['intensity'] > rows[2]['smoke']['intensity'], 'twice the smoke'
+
+    features, vehicle, shape = measured[-1]
+    assert features['mask_pixels'] == 2 * 48 * 32 and vehicle is None and tuple(shape[:2]) == (240, 320)
+    assert rows[5]['smoke']['intensity'] == cut_score(map_severity_score(features, None, shape), 0.5, 0.65)
+    smoke = rows[5]['smoke']
+    mask, at = cv2.imread(str(tmp_path / 'out' / smoke['mask_path']), cv2.IMREAD_UNCHANGED), smoke['mask_box']
+    whole = np.zeros((240, 320), np.uint8)
+    whole[at['y']:at['y'] + at['height'], at['x']:at['x'] + at['width']] = mask
+    assert whole[112, 232] == int(np.float32(0.95) * 255) and whole[192, 40] == int(np.float32(0.96) * 255)
+    assert not whole[140:165].any(), 'nothing between them'
+
+
+def test_the_most_severe_picture_is_the_main_one_beside_that_of_the_strongest_region(run, monkeypatch,  # noqa: F811
+                                                                                     tmp_path):
+    """A cloud of 24 patches is worse than a dense plume of 6, which the map is surer of."""
+    monkeypatch.setattr(P, 'MAX_ANNOTATED_FRAMES', 2)
+    small, large = [([], [(*SMOKE, p)]) for p in (0.96, 0.99)], ([], [(192, 80, 288, 144, 0.93)])
+    result = run([small[0], small[0], small[1], small[0], large, small[0], *[([CAR_ROW], [])] * 3])
+    rows = findings(result)
+    assert max(rows, key=lambda row: row['smoke']['intensity'])['frame_number'] == 4
+    assert max(rows, key=lambda row: row['smoke']['confidence'])['frame_number'] == 2
+    assert result['annotated_frames'] == ['frames/frame_000004.jpg', 'frames/frame_000002.jpg']
+    assert files(tmp_path / 'out') == written(result)
 
 
 def test_every_other_frame_on_a_cpu(run, networks, monkeypatch, tmp_path):  # noqa: F811
@@ -392,8 +514,8 @@ def test_nothing_is_reported_once_the_map_has_failed(run, monkeypatch, tmp_path)
 
 
 @pytest.mark.parametrize('module, name', [
-    (smoke_unowned.UnownedSmoke, 'add'), (smoke_unowned.UnownedSmoke, 'rows'), (smoke_unowned.UnownedSmoke, 'frame'),
-    (P, '_mask_box')])
+    (smoke_unowned.UnownedSmoke, 'add'), (smoke_unowned.UnownedSmoke, 'rows'), (smoke_unowned.UnownedSmoke, 'picture'),
+    (smoke_map_source, '_region_crop'), (P, '_mask_box')])
 def test_an_error_while_joining_or_reporting_costs_the_finding_only(run, monkeypatch, tmp_path, module, name):  # noqa: F811
     real, clean = getattr(module, name), ([CAR_ROW], [])
     monkeypatch.setattr(module, name, fail)
@@ -403,12 +525,6 @@ def test_an_error_while_joining_or_reporting_costs_the_finding_only(run, monkeyp
     assert files(tmp_path / 'out') == written(result)
     monkeypatch.setattr(module, name, real)
     assert len(findings(run([*PASSING, clean, clean], 'again'))) == 5
-
-
-def test_an_error_while_a_region_is_measured_is_a_failure_of_the_map(run, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(smoke_map_source, '_region_crop', fail)
-    result = run(PASSING)
-    assert result['smoke_source']['status'] == 'fallback' and result['total_smoke'] == 0
 
 
 @pytest.mark.parametrize('chosen, runs', [({}, [1, None]), (ALIKE, [1]),

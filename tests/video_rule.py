@@ -70,7 +70,8 @@ def collected(video, cfg):
         detections = [A_CAR] * boxes
         source.analyze(step, picture, detections, 0, index=step)
         found = source.free_regions(step, picture, detections, step)
-        unowned.add(step, step, step / 3, found, picture)
+        if found is not None:
+            unowned.add(step, step, step / 3, found, picture)
     return unowned
 
 
@@ -99,5 +100,6 @@ def judge(video, p, p_u):
     rows = unowned.rows()
     return {'c': rule.strength_frames // cfg.smoke_map_strength_frames, 'vehicles': values, 'alarms': alarms,
             'chains': [value(chain.track, unowned.rule) for chain in unowned.chains],
-            'rows': [{'q': seen.step, 'box': list(seen.region.box), 'strength': seen.region.strength} for seen in rows],
-            'strength': unowned.strength(), 'pictures': [seen.step for seen in rows if unowned.frame(seen) is not None]}
+            'rows': [{'q': row.step, 'box': list(best.box), 'strength': best.strength, 'regions': len(row.regions)}
+                     for row in rows for best in [max(row.regions, key=lambda region: region.strength)]],
+            'strength': unowned.strength(), 'pictures': [row.step for row in rows if unowned.picture(row) is not None]}

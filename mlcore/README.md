@@ -19,17 +19,18 @@ exactly one function, `mlcore.analyze_media`, from `analysis/worker.py`.
 | `detector.py` | `VehicleDetector` — thin wrapper over an Ultralytics YOLO model restricted to COCO classes `{2: car, 3: motorcycle, 5: bus, 7: truck}`; computes the exhaust ROI under each detection; `detect_with_helpers` also returns the boxes below the vehicle threshold, for `smoke_helpers`. Weights: `yolo11s.pt` with the smoke map, `yolo11n.pt` otherwise |
 | `model.py` | `SmokeUNet` — the segmentation network architecture |
 | `segmenter.py` | `SmokeSegmenter` — loads `SmokeUNet` checkpoints, runs batched inference, and falls back to a classical CV heuristic when no checkpoint is present |
-| `intensity.py` | Turns a probability mask into `area_ratio` / `mean_opacity` / `edge_density` / `darkness` / `compactness` / `largest_blob_ratio` / `largest_blob_pixels` features; `smoke_density` (the detection-floor score); `map_severity_score` (the severity of a smoke map region) and `severity_score` (of any other), see "Severity" below; `classify_severity` (inclusive band edges); `aggregate` (worst-case-present media verdict) |
+| `intensity.py` | Turns a probability mask into `area_ratio` / `mean_opacity` / `edge_density` / `darkness` / `compactness` / `largest_blob_ratio` / `largest_blob_pixels` features; `smoke_density` (the detection-floor score); `map_severity_score` (the severity of a smoke map region) and `severity_score` (of any other), see "Severity" below; `classify_severity` (inclusive band edges); `cut_score` (the two decimals people see, never in another band; smoke map only); `aggregate` (worst-case-present media verdict) |
 | `tracking.py` | `VehicleTracker` — greedy IoU association of detections into per-vehicle tracks across sampled frames, plus `track_is_persistent`, the rule that decides whether a vehicle's smoke responses persisted long enough to count (see "Why one firing ROI is not an emission" below) and, on the smoke map, were strong enough together |
-| `listing.py` | `duplicate_tracks` — after the smoke decision, finds tracks that are one vehicle boxed twice (IoU >= 90% in every shared frame, at least two of them; a photo has one) so it is listed once. Never affects the alarm or any severity |
+| `listing.py` | `duplicate_tracks` — after the smoke decision, finds tracks that are one vehicle boxed twice (IoU >= 90% in every shared frame, at least two of them; a photo has one) so it is listed once. `joined_tracks` does the same with the smoke map, where also a vehicle the tracker lost and found again, and a clean track of a smoking vehicle, are one entry. Neither affects the alarm or any severity |
 | `smoke_map.py` | The smoke map: DINOv3 ViT-S/16 (Siméoni et al. 2025, frozen, published weights) re-declared in plain torch, plus the small head trained for this project: P(smoke) per 16×16 patch of the whole raw frame. Two sha256-pinned files; the backbone is downloaded, the head committed (`ml_assets/smoke_map/SOURCE.md`) |
 | `smoke_map_source.py` | The smoke source for photos and videos: regions of the smoke map (in a video patches ≥ 0.2, ≥ 2 of them) → one vehicle each → a record with the region's mask and its strength. A video's vehicle smokes when its regions persist and the mean strength over its strongest frames is ≥ 0.85; a photo's when one region reaches 0.44. Smoke in a photo that belongs to no box is reported from 0.60 on, as type `unidentified`. Description: `backend/README.md`, "Smoke map" |
-| `smoke_unowned.py` | Smoke without a vehicle in a video, with the smoke map only: regions on the sampled frames without a vehicle box, joined over time; what has ≥ 4 of them, 3 in a row, and a mean strength ≥ 0.90 is one finding of type `unidentified`, reported only when no vehicle and no helper box of the video smokes. Rule and reasons in the module |
+| `smoke_unowned.py` | Smoke without a vehicle in a video, with the smoke map only: regions on the sampled frames without a vehicle box, joined over time; what has ≥ 4 of them, 3 in a row, and a mean strength ≥ 0.90 is one finding of type `unidentified`, with one record a frame from all its regions there, reported only when no vehicle and no helper box of the video smokes. It also keeps the finding's pictures during the scan. Rule and reasons in the module |
 | `weights.py` | Weight files used only when their bytes match a pinned sha256, and a reader for the `safetensors` format |
 | `dbnet.py` | DB-Net (Chen & Peng 2023) block smoke detector re-declared on torchvision's ResNet-50: sha256 check of the downloaded checkpoint, `weights_only=True` strict loading, cached per device, P(smoke) per 16×16 block of a raw frame. The checkpoint is not committed (`ml_assets/dbnet/SOURCE.md`) |
 | `smoke_cver.py` | `RegionSource`: what region-based smoke sources share — regions of a block grid, their owners, stride with carry-over, helper boxes. `CVerSource`: the **fallback for videos** when the smoke map cannot run: DB-Net regions (blocks ≥ 0.4, ≥ 2 blocks) → one vehicle each (overlap wins; else nearest bottom edge of a box above the region, < 150 px at 960×540; else a plume up to one box height above the box) → kept when ≥ 1 region pixel has SmokeUNet ≥ 0.5 (≥ 0.7 in a run with helper boxes). Still images (and videos with a single sampled frame) then use the exhaust-ROI path. `python -m mlcore.smoke_cver` prints the launcher's status line. Numbers: `backend/README.md`, "Fallback for videos: DB-Net regions confirmed by SmokeUNet" |
 | `smoke_helpers.py` | Helper boxes, with the smoke map on every device, on the DB-Net path on Apple GPUs (mps) only: vehicle boxes from confidence 0.15 up to the vehicle threshold that take part in the smoke step alone and are reported only when their smoke is confirmed, under a normal vehicle or as type `vehicle`. An error in this step switches it off for the rest of the run and is named in the result. Off above a vehicle threshold of 0.35: a stricter one would turn the boxes it leaves out into helper boxes and bring their alarms back. `result["smoke_helper_boxes"]` says whether a run used them. Rule in the module; numbers: `backend/README.md`, "Helper boxes" |
-| `annotate.py` | Draws vehicle boxes, smoke overlays and severity chips onto frames for the PDF/UI artifacts |
+| `annotate.py` | Draws vehicle boxes, smoke overlays and severity chips onto frames for the PDF/UI artifacts: `draw_findings` with the smoke map, `draw` with the other sources |
+| `pictures.py` | With the smoke map: which frames become pictures (the first one is the frame with the highest severity score), and what `draw_findings` shows on them, with the names of the result page ("Truck 1") |
 | `pipeline.py` | `analyze_media` — the single entry point; orchestrates detection → smoke regions per vehicle (`_smoke_gate` picks the source: `smoke_map_source`, else `smoke_cver` for videos, else the exhaust-ROI path with its density gate; `result["smoke_source"]` records which and why, `result["vehicle_detector"]` which YOLO weights found the vehicles; an error of the source during a run switches the rest of that run to the exhaust-ROI path) → **persistence confirmation** → number-plate reading for vehicles with smoke (stage `reading plates`, progress 76–88) → artifact writing → progress reporting for one image or video |
 | `plates/` | Number-plate reading: Pakistani plate text rules (`formats.py`), multi-frame combination (`combine.py`), the ONNX plate detector/OCR wrappers and runtime check (`detector.py`, `ocr.py`, `runtime.py`), the per-vehicle crop bank (`crops.py`) and `PlateReader` (`reader.py`) |
 | `selftest.py` | `python -m mlcore.selftest` — runs the real pipeline against the bundled sample files (`backend/sample_media_real/` with the smoke map, `backend/sample_media/` with the other sources, or `--media DIR`), asserts the NFR budgets, the clean/smoking expectations per file, and (for files named `*_plate*`, e.g. `sample_car_smoking_plate.jpg`) a `read`/`uncertain` plate when the plate runtime is available |
@@ -321,24 +322,27 @@ Every smoke region gets a severity score (stored as `intensity`).
 `severity_moderate_max` (defaults 0.50 / 0.65, both edges inclusive — the same
 rule as `SystemSetting.severity_for`); the media verdict is the worst band present.
 
-**Regions of the smoke map** (`map_severity_score`):
+**The smoke of a vehicle on the smoke map** (`map_severity_score`), all its regions
+together:
 
-    strength^0.3 × size^0.7, then moved onto the scale of the bands
+    size + 0.3 × ln(ratio) + 1.5 × ln(P / (1 − P)), then moved onto the scale of the bands
 
-`strength` is the mean of the map inside the region (0.35 → 0, 0.90 → 1): the map
-is less sure of thin smoke than of thick smoke. `size` is the larger of two
-readings on a log scale, the region against the picture (0.3 % → 0, 25 % → 1) and
-against its vehicle's box (5 % → 0, twice the box → 1); the second one rates a
-truck far away. Smoke without a vehicle has the first one only. The two raw scores
-that part faint from clear and clear from thick smoke, 0.64 and 0.94, become the
-default band edges. Share of regions in the right band, as the mean over the three
-grades, on regions graded by eye: 0.59 [0.56, 0.63] of 942 in photos, 0.55
-[0.49, 0.62] of 229 in videos; the formula below gets 0.30 and 0.31, two people
-0.72. Known limits: faint smoke comes out as "moderate" more often than as "low",
-and clear smoke that covers more than a third of the picture as "high". The
-measurements are taken from the run's region threshold on, 0.3 in photos and 0.2 in
-videos. The formula was fitted at 0.3; on the same 229 video regions measured from
-0.2 on it gets 0.56, a tenth of them one band lower.
+`size` is the logarithm of the smoke's share of the picture, growing slower beyond a fifth
+of it: such a cloud is mostly near the camera. `ratio` is its size beside the vehicle's
+box, up to four boxes; smoke without a vehicle is measured as if a box took 30 % of the
+picture. `P` is the mean of the map inside the smoke: it is less sure of thin smoke than
+of thick smoke. The two raw scores that part faint from clear and clear from thick smoke
+become the default band edges (`MAP_SCALE`). Smoke never scores 0, and only thick smoke
+that fills the picture comes near 1. On 1058 photo and 229 video regions graded by eye
+it picks the right band for 55 % and 58 %, as the mean over the three grades; the formula
+below for about 30 %, two people agree on 72 %. Known limits: faint smoke in a photo comes
+out as "moderate" more often than as "low", and most clear clouds that cover more than a
+third of the picture as "high". The measurements are taken from the run's region threshold
+on, 0.3 in photos and 0.2 in videos.
+
+The stored `intensity` has two decimals, cut and not rounded (`cut_score`), so that the
+number people see and its band agree: 0.649 is 0.64 and "moderate", 0.6531 is "high" and
+therefore 0.66.
 
 **Regions of the other two detectors** (`severity_score`):
 
