@@ -6,6 +6,7 @@ backend interpreter (``python -m mlcore.smoke_cver``), because it holds the
 sha256 pin, the device and the configuration.
 """
 import http.client
+import re
 
 import pytest
 
@@ -14,6 +15,7 @@ from .test_launcher_plate_check import _Step
 
 READY = ('smoke detector: DB-Net confirmed (video)\n'
          'DB-Net on cpu: every other sampled frame, regions carried over in between\n'
+         'helper boxes: off\n'
          'stills: SmokeUNet exhaust-ROI path (DB-Net confirmation is multi-frame evidence '
          'and has no validation on still images)\n')
 FALLBACK = ('smoke detector: SmokeUNet exhaust ROI (fallback: DB-Net weights not found '
@@ -69,7 +71,7 @@ def test_present_weights_are_not_downloaded_and_ready_is_relayed(dbnet_launcher,
     out = capsys.readouterr().out
     assert 'already present (sha256 verified)' in out
     assert 'smoke detector: DB-Net confirmed (video)' in out
-    assert 'stills: SmokeUNet exhaust-ROI path' in out
+    assert 'helper boxes: off' in out and 'stills: SmokeUNet exhaust-ROI path' in out
     assert launcher.fetches == [] and launcher.warnings == []
     assert step.summary == 'DB-Net confirmed (video)' and not step.soft_failed
 
@@ -193,6 +195,44 @@ def test_an_interpolated_env_value_is_not_guessed(dbnet_launcher, monkeypatch, t
     assert 'ASG_ML_ASSETS' not in kwargs['env'] or kwargs['env']['ASG_ML_ASSETS'] != '${HOME}/asg-assets'
     warned = [w for w in launcher.warnings if 'interpolation' in w]
     assert len(warned) == 1, 'warned once, not per lookup'
+
+
+def status_check_env(launcher):
+    run_phase(launcher)
+    (_cmd, kwargs), = launcher.calls
+    return kwargs['env']
+
+
+def test_the_status_check_sees_the_settings_of_backend_env(dbnet_launcher, monkeypatch, tmp_path):
+    """Else it would describe another configuration than the server, which reads the file, runs with."""
+    wanted = {'ASG_SMOKE_SOURCE': 'unet', 'ASG_SMOKE_HELPER_BOXES': 'on', 'ASG_FORCE_CPU': '1', 'ASG_DBNET_STRIDE': '2'}
+    for key in wanted:
+        monkeypatch.delenv(key, raising=False)
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text('SECRET_KEY=x\nASG_WORKER_BOOTSTRAP=True\n# ASG_DBNET_WEIGHTS=/not/this\n'
+                        'ASG_SMOKE_SOURCE=cver\nASG_SMOKE_HELPER_BOXES="on"  \nexport ASG_FORCE_CPU=1\n'
+                        'ASG_DBNET_STRIDE=2 # every other frame\nASG_SMOKE_SOURCE=unet\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    env = status_check_env(dbnet_launcher())
+    assert {key: env.get(key) for key in wanted} == wanted
+    assert env['ASG_WORKER_BOOTSTRAP'] == 'False' and 'ASG_DBNET_WEIGHTS' not in env
+
+
+def test_the_process_environment_wins_over_backend_env(dbnet_launcher, monkeypatch, tmp_path):
+    env_file = tmp_path / 'backend.env'
+    env_file.write_text('ASG_SMOKE_HELPER_BOXES=on\nASG_SMOKE_SOURCE=unet\n', encoding='utf-8')
+    monkeypatch.setattr(dev_runner, 'ENV_FILE', env_file)
+    monkeypatch.setenv('ASG_SMOKE_HELPER_BOXES', 'off')
+    monkeypatch.setenv('ASG_SMOKE_SOURCE', '')
+    env = status_check_env(dbnet_launcher())
+    assert (env['ASG_SMOKE_HELPER_BOXES'], env['ASG_SMOKE_SOURCE']) == ('off', '')
+
+
+def test_every_setting_the_models_read_is_passed_on():
+    config = (dev_runner.BACKEND_DIR / 'mlcore' / 'config.py').read_text(encoding='utf-8')
+    names = set(re.findall(r'environ\.get\("(ASG_\w+)"', config))
+    assert {'ASG_SMOKE_HELPER_BOXES', 'ASG_SMOKE_SOURCE', 'ASG_ML_ASSETS', 'ASG_FORCE_CPU'} <= names
+    assert [name for name in names if not name.startswith(dev_runner.MLCORE_ENV)] == []
 
 
 # --------------------------------------------------------------------------- #

@@ -134,6 +134,11 @@ class CropBank:
             whole_area = (x1 * scale, y1 * scale, x2 * scale, y2 * scale)
         return cv2.resize(crop, size, interpolation=cv2.INTER_AREA), whole_area
 
+    def take(self, bank: "CropBank", track_index: int, into: int) -> None:
+        """Offer the crops *bank* (which may be this one) keeps for *track_index* to track *into*."""
+        for quality, _sequence, crop, whole_area in bank._ranked(track_index):
+            self.offer(into, crop, quality, whole_area)
+
     def crops(self, track_index: int) -> list[np.ndarray]:
         """The kept crops of *track_index*, best first (earlier first on ties)."""
         return [item[2] for item in self._ranked(track_index)]

@@ -33,3 +33,12 @@ maximum is within 0.2 of the 0.5 threshold (2 of 77) confirm differently, and
 require every other region and the resulting per-frame sets to match exactly
 (`tests/test_cver_parity.py`, `BORDERLINE`). The grid comparison runs only on
 frames that decode byte-identically to the recording.
+
+## `before_helper_boxes.json`
+
+Whole `analyze_media` results, and the names of the files they wrote, recorded
+with the code just before helper boxes existed (commit bd31425) on two scripted
+clips, with DB-Net on every frame (GPU) and on every other one (CPU). No model
+output: the three networks are scripted. `tests/test_smoke_before_helper_boxes.py`
+requires the same results from a run without helper boxes and says how to record
+them again.

@@ -1434,6 +1434,18 @@ def _smoke_detector_name(analysis, segmenter_mode):
     return name
 
 
+def _helper_boxes_note(analysis):
+    """What helper boxes (``mlcore.smoke_helpers``) added to this report, if the analysis used them, else ``None``."""
+    runtime = (analysis.settings_snapshot or {}).get(_RUNTIME_SNAPSHOT_KEY)
+    record = runtime.get('smoke_helper_boxes') if isinstance(runtime, dict) else None
+    if not isinstance(record, dict) or not record.get('used'):
+        return None
+    note = ('Used in the smoke check only. A vehicle detected below the confidence threshold is listed only '
+            'if its smoke was confirmed, as type “Vehicle” when its kind is not certain.')
+    failure = record.get('failure')
+    return f'{note} The step stopped early because of an error ({failure}).' if failure else note
+
+
 def _methodology_section(analysis):
     styles = _styles()
     device, segmenter_mode = _runtime_info(analysis)
@@ -1455,6 +1467,9 @@ def _methodology_section(analysis):
     # A Paragraph, because a fallback reason can need more than one line.
     rows.append(['Smoke detector',
                  Paragraph(_esc(_smoke_detector_name(analysis, segmenter_mode)), styles['cell_left'])])
+    helper_boxes = _helper_boxes_note(analysis)
+    if helper_boxes:
+        rows.append(['Low-confidence vehicle boxes', Paragraph(_esc(helper_boxes), styles['cell_left'])])
     rows.append(['Segmenter mode', _esc(segmenter_mode)])
     rows.append(['Compute device', _esc(device)])
 

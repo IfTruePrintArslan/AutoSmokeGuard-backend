@@ -1716,3 +1716,29 @@ class TestSmokeDetectorInPdf:
     def test_an_analysis_without_the_record_does_not_guess(self, auth_client, source):
         text = _smoke_source_text(auth_client.user, 'video', source)
         assert _in_pdf('Smoke detector Not recorded for this analysis', text)
+
+
+@pytest.mark.django_db
+class TestHelperBoxesInPdf:
+    """A report can list a vehicle below the confidence threshold, typed "Vehicle": it says why."""
+
+    @staticmethod
+    def text(user, record):
+        analysis = _make_analysis(user, media=_make_media(user, kind='video'))
+        analysis.settings_snapshot = {**analysis.settings_snapshot, '_runtime': {'smoke_helper_boxes': record}}
+        analysis.save(update_fields=['settings_snapshot'])
+        return _report_text(analysis)
+
+    def test_used(self, auth_client):
+        text = self.text(auth_client.user, {'used': True, 'failure': None})
+        assert _in_pdf('Low-confidence vehicle boxes Used in the smoke check only.', text)
+        assert _in_pdf('listed only if its smoke was confirmed, as type “Vehicle” when its kind is not certain.', text)
+        assert not _in_pdf('stopped early', text)
+
+    def test_stopped_by_an_error(self, auth_client):
+        text = self.text(auth_client.user, {'used': True, 'failure': 'RuntimeError'})
+        assert _in_pdf('The step stopped early because of an error (RuntimeError).', text)
+
+    @pytest.mark.parametrize('record', [{'used': False, 'failure': None}, {}, None, 'text'])
+    def test_not_used_or_not_recorded_adds_nothing(self, auth_client, record):
+        assert not _in_pdf('Low-confidence vehicle boxes', self.text(auth_client.user, record))

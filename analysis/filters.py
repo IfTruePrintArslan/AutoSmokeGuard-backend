@@ -81,6 +81,7 @@ VEHICLE_TYPE_FILTER_CHOICES = (
     ('motorcycle', 'Motorcycle'),
     ('bus', 'Bus'),
     ('truck', 'Truck'),
+    ('vehicle', 'Vehicle'),
 )
 
 
