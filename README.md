@@ -684,8 +684,9 @@ was judged by the others.
   (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.85
   becomes 0.65 at 0.25 and 0.94 at 0.75. The region thresholds and the counts of frames
   stay, and so does the vehicle threshold. On 182 development videos (102 clean, 80 with
-  smoke) 0.5 finds 75, with 5 false alarms; 0.25 finds no more and has 9; 0.75 finds 67,
-  with 2.
+  smoke), with a map on every sampled frame, 0.5 finds 75, with 5 false alarms; 0.25 finds
+  no more and has 9; 0.75 finds 67, with 2. With a map on every other frame (CPU) these are
+  74 with 6, 76 with 9 and 67 with 3.
 - **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a
   second try. If that fails too, the whole file is analysed again with the next detector,
   exactly as if there were no map: with that detector's own rule and vehicle detector, and
