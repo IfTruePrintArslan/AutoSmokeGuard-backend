@@ -118,6 +118,70 @@ def test_the_shipped_rule_finds_short_smoke_at_30_fps(strengths):
     assert got['alarms'] == [0] and got['vehicles'][0] == pytest.approx(0.95)
 
 
+@pytest.mark.parametrize('sample_rate, strength_frames, window_rows, strength', [
+    (1, 30, 150, None),     # six frames are 0.2 s here: the mean is over thirty, and .95 on six is not enough
+    (2, 15, 75, None),
+    (4, 8, 38, 0.880),
+    (5, 6, 30, 0.95),
+    (10, 6, 30, 0.95),      # sampled less often than measured: nothing changes
+])
+def test_below_a_sample_rate_of_5_the_counts_of_frames_grow(sample_rate, strength_frames, window_rows, strength):
+    rule = P._persistence_rule(MLConfig(frame_sample_rate=sample_rate).validate(), P._SmokeGate(P.SMOKE_STATUS_MAP, ''))
+    assert (rule.min_hits, rule.min_run, rule.min_fraction) == (4, 3, 0.30)
+    assert (rule.strength_frames, rule.window_rows) == (strength_frames, window_rows)
+    rows = [[step, 0.95 if 12 <= step < 18 else 0.3] for step in range(30)]
+    video = {'fps': 30.0, 'sample_rate': sample_rate, 'vehicles': [1] * len(rows), 'regions': [[] for _ in rows],
+             'tracks': [{'id': 0, 'rows': rows}]}
+    got = judge(video, MLConfig.smoke_map_min_strength, MLConfig.smoke_map_unowned_min_strength)
+    assert got['alarms'] == ([] if strength is None else [0])
+    if strength is not None:
+        assert got['vehicles'][0] == pytest.approx(strength, abs=1e-3)
+
+
+def at_fps(monkeypatch, fps):
+    """The scripted clips that follow state this frame rate."""
+    probe = P.probe_video
+    monkeypatch.setattr(P, 'probe_video', lambda path: {**probe(path), 'fps': fps})
+
+
+@pytest.fixture
+def clip_at(networks, monkeypatch, tmp_path):  # noqa: F811
+    """``run``, for a video of *fps* frames a second and with the shipped thresholds."""
+    def analyse(fps, frames, device='mps'):
+        networks(device=device, grid=map_of)
+        clip = scripted_clip(monkeypatch, tmp_path, frames)
+        at_fps(monkeypatch, fps)
+        return P.analyze_media(clip, tmp_path / 'out', config(**{
+            **RULE, 'smoke_map_min_strength': MLConfig.smoke_map_min_strength,
+            'smoke_map_unowned_min_strength': MLConfig.smoke_map_unowned_min_strength}))
+
+    return analyse
+
+
+@pytest.mark.parametrize('fps', [30.0, 60.0])
+def test_a_vehicle_needs_six_strong_frames_at_every_frame_rate(clip_at, fps):
+    result = clip_at(fps, car_smoke(*[0.3] * 7, *[0.95] * 6, *[0.3] * 7))
+    (track,) = result['smoke_persistence']['confirmed']
+    assert track['strength'] == pytest.approx(0.95) and result['total_smoke'] == 20
+    assert result['smoke_persistence']['rule']['strength_frames'] == 6
+
+
+@pytest.mark.parametrize('fps, frames', [(30.0, 6), (60.0, 12)])
+def test_smoke_without_a_vehicle_is_judged_on_more_frames_where_they_lie_closer(clip_at, fps, frames):
+    """*frames* strong and as many faint: their mean is below the threshold, that of the strong ones is not."""
+    result = clip_at(fps, [([], [(*CAR_SMOKE, p)]) for p in [0.97] * frames + [0.2] * frames])
+    assert result['total_smoke'] == 0
+    assert result['smoke_persistence']['unidentified']['strength'] == pytest.approx(0.740, abs=1e-3)
+
+
+def test_with_a_map_on_every_other_frame_six_frames_are_three_maps(clip_at):
+    """A skipped frame takes over its neighbour's strength.  The maps of frames 1, 3, 5, ... are not made."""
+    maps = [0.3] * 3 + [0.95] * 3 + [0.3] * 4
+    result = clip_at(30.0, car_smoke(*[p for m in maps for p in (m, 0.01)]), device='cpu')
+    (track,) = result['smoke_persistence']['confirmed']
+    assert track['strength'] == pytest.approx(0.95)
+
+
 def test_the_tracker_keeps_the_strength_of_every_hit():
     tracker = VehicleTracker()
     box = {'bbox': {'x': 10, 'y': 10, 'w': 50, 'h': 50}}
