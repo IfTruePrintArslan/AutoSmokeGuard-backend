@@ -79,7 +79,7 @@ def judge(video, p, p_u):
     """What the rule makes of *video* when a vehicle needs the strength *p* and smoke without one *p_u*."""
     cfg = MLConfig(frame_sample_rate=video.get('sample_rate', 5), smoke_map_min_strength=p,
                    smoke_map_unowned_min_strength=p_u).validate()
-    rule = P._persistence_rule(cfg, MAP_RUN, video.get('fps'))
+    rule = P._persistence_rule(cfg, MAP_RUN)
 
     def value(track, rule, helper_hit=True):
         if not helper_hit or not track_is_persistent(track, *rule._replace(min_strength=0.0)):
@@ -98,7 +98,7 @@ def judge(video, p, p_u):
 
     unowned = collected(video, cfg)
     rows = unowned.rows()
-    return {'c': rule.strength_frames // cfg.smoke_map_strength_frames, 'vehicles': values, 'alarms': alarms,
+    return {'c': unowned.rule.strength_frames // cfg.smoke_map_strength_frames, 'vehicles': values, 'alarms': alarms,
             'chains': [value(chain.track, unowned.rule) for chain in unowned.chains],
             'rows': [{'q': row.step, 'box': list(best.box), 'strength': best.strength, 'regions': len(row.regions)}
                      for row in rows for best in [max(row.regions, key=lambda region: region.strength)]],

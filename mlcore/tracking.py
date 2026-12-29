@@ -404,8 +404,8 @@ def _counts_hold(rows: Sequence[tuple[int, bool]], min_hits: int, min_run: int, 
 def frames_per_third(fps: float | None, sample_rate: int) -> int:
     """How many sampled frames a third of a second has: 1 at 15 fps for every 5th frame, 2 at 25 and 30, 4 at 60.
 
-    What was measured on one sampled frame in a third of a second needs as many times more
-    frames where they lie closer.  A frame rate that cannot be one (some containers state
+    Asked of smoke without a vehicle only: what was measured there on one sampled frame in a
+    third of a second needs as many times more frames where they lie closer.  A frame rate that cannot be one (some containers state
     1000) counts as 25, as for a video that states none.
     """
     fps = float(fps or 0.0)
