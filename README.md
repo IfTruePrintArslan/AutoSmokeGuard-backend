@@ -640,6 +640,26 @@ vehicle is only partly in view. The 95 % interval of the 28 of 40 is 55 to 82 %,
 sampled frame. The test ran with a window of 60 sampled frames and, for a vehicle, the 12
 strongest frames at 25 or 30 frames a second, not with the rule for videos described above.
 
+**A second test, on harder clips.** On the evening of the same day the rule for videos
+described above and the one before it (a window of 60 sampled frames, 12 strongest frames) ran
+once over 200 other clips from public video collections, graded in the same way. They hold far
+more than ordinary traffic: tractor pulls, mower races, engines filmed from close up. In 29 of
+the 80 smoky ones the smoke shows for less than half of the clip.
+
+| | This rule | Before |
+|---|---|---|
+| Clips with a smoking vehicle: alarm, and in the right place | 45 of 80 (56 %) | 40 of 80 (50 %) |
+| Smoky clips with any alarm | 63 of 80 | 56 of 80 |
+| Clean clips with a false alarm | 2 of 120 | 0 of 120 |
+| Alarms on the smoky clips that are right | 49 of 71 | 42 of 62 |
+
+The new rule gains five clips and loses none. The 95 % interval of the 45 of 80 is 45 to 67 %.
+**Smoke that shows for at least half of the clip raises an alarm in 47 of 51 clips, but only in
+35 of them on the right thing.** Where the smoke is short, 16 of 29 clips have an alarm, 10 of
+them the right one. In the 18 clips whose alarm does not count, the smoke of a mower, tractor,
+truck or motorcycle is put down to a vehicle near it (7), what is marked is not exhaust smoke
+(tyre smoke, dust, an open engine bay, a gas flame, a bush; 7), or the graders could not decide (4).
+
 **Development numbers.** The thresholds were chosen on these clips and photos, so the numbers
 are better than what new footage gives.
 
