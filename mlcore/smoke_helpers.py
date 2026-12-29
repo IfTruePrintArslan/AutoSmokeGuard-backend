@@ -88,7 +88,7 @@ LIKELY_HITS = 4
 
 #: The app's default vehicle threshold, and the one of the final test of the DB-Net path.  That
 #: path has no helper boxes above it: a stricter one would turn the boxes it leaves out into helper
-#: boxes and bring their alarms back.  With the smoke map it raises none (backend README), and boxes
+#: boxes and bring their alarms back.  With the smoke map it can raise one (backend README), and boxes
 #: from here on say that a vehicle is in view, and what kind, also when they are not listed.
 MAX_VEHICLE_THRESHOLD = 0.35
 

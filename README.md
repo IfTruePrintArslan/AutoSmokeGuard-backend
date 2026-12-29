@@ -497,11 +497,20 @@ In a video **a vehicle smokes** when both hold:
   `_min_fraction`; the values of the other detectors). A vehicle seen on more than 30
   sampled frames (6 seconds at 25 frames a second) needs that on some 30 of them in a
   row (`smoke_map_window_rows`), so that a long drive without smoke does not hide a
-  short stretch with it;
+  short stretch with it. A shorter window is also stricter in one case: a vehicle seen on
+  32 frames with 5 hits at each end passes with a window of 60 and fails with this one,
+  because no 30 of those frames hold more than 8 of the hits;
 - *strength*: the mean over its strongest frames, averaged as logits, is at least 0.85
   (`smoke_map_min_strength`). These are 6 frames at every frame rate
   (`smoke_map_strength_frames`). If the vehicle has fewer frames with a region, it is the
-  mean over all of them.
+  mean over all of them. Where only every other sampled frame gets a map (on CPU), the
+  skipped one takes over its neighbour's strength, so 6 frames are 3 maps; on the 59 clean
+  long videos that makes 4 false alarms instead of 3.
+
+The 30 and the 6 were measured with every 5th frame sampled (`frame_sample_rate` 5, the
+default) and stay as they are above that rate. Below it both grow by 5 / rate, rounded, so
+that they cover the same time: at rate 1 the window is 150 frames and the strength is over
+30. The 4, the 3 and the 30 % do not change.
 
 Only these vehicles keep their smoke in the result, get a plate reading and count for
 the severity. A region of another vehicle can be as faint as 0.2 and says nothing by
@@ -538,6 +547,9 @@ videos with a vehicle on the list, every entry judged from its frames:
 |---|---|---|
 | An innocent vehicle is listed beside the right one | 18 without this rule, 2 with it | 19 without, 6 with it |
 | The right one is listed | 203 without this rule, 201 with it | 201 without, 200 with it |
+
+All these clips are 15 frames a second. The table was counted with a window of 60 sampled
+frames, which lists the same vehicles on them.
 
 The price is that now and then the plume goes to the wrong one. If two vehicles smoke into one
 cloud, only one of them is listed, and it gets the smoke of both.
@@ -635,7 +647,7 @@ are better than what new footage gives.
 |---|---|---|
 | The 286 clips of the final test of the DB-Net path, below (113 of 145 and 30 of 141 there) | 143 of 145 | 0 of 141 |
 | 161 older clips | 73 of 78 | 3 of 83 |
-| 73 videos of 20 to 90 seconds | 14 of 14 | 4 of 59 |
+| 73 videos of 20 to 90 seconds | 13 of 14 | 4 of 59 |
 | Photos | 1053 of 1082 (faint smoke: 233 of 248) | 8 of 2310 ordinary ones, 9 of 557 clean ones from collections of smoking vehicles, 24 of 1806 with dust, spray, snow, fog, rain or glare |
 
 What it mistakes for exhaust most often is steam and smoke that no vehicle made: 79 of 137
@@ -672,7 +684,8 @@ was judged by the others.
   (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.85
   becomes 0.65 at 0.25 and 0.94 at 0.75. The region thresholds and the counts of frames
   stay, and so does the vehicle threshold. On 182 development videos (102 clean, 80 with
-  smoke) 0.25 finds 75 instead of 74, with 6 false alarms instead of 5; 0.75 finds 65, with 2.
+  smoke) 0.5 finds 75, with 5 false alarms; 0.25 finds no more and has 9; 0.75 finds 67,
+  with 2.
 - **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a
   second try. If that fails too, the whole file is analysed again with the next detector,
   exactly as if there were no map: with that detector's own rule and vehicle detector, and
@@ -742,8 +755,8 @@ then reach 0.7, not 0.5, for every region (`smoke_helper_confirm_min_prob`).
 
 - *With the smoke map* it leaves clean vehicles out of the list, but none that smokes:
   the boxes below it become helper boxes. On 182 development videos (102 clean, 80 with
-  smoke) no clean one had an alarm at 0.50 or 0.75 that it did not have at 0.35, and none
-  with smoke lost its alarm. For fewer alarms, use the sensitivity.
+  smoke) one clean one had an alarm at 0.50 that it did not have at 0.35, none did at 0.75,
+  and none with smoke lost its alarm. For fewer alarms, use the sensitivity.
 - *On the DB-Net path* helper boxes are off above 0.35, even when switched `on`, because
   there they would bring back the alarms of the boxes a stricter threshold leaves out: at
   0.75, false alarms on 14 clean tuning clips, picked because they are prone to them, fell

@@ -306,7 +306,10 @@ class MLConfig:
     smoke_map_window_rows: int = 30
     #: ... and this mean strength over its strongest frames, averaged as logits (over all its
     #: frames with smoke if there are fewer).  0: not asked.  A vehicle's is taken over
-    #: ``smoke_map_strength_frames`` frames at every frame rate.
+    #: ``smoke_map_strength_frames`` frames at every frame rate of a video.  That number and the
+    #: window are those for a ``frame_sample_rate`` of 5 or more; below 5 both grow by 5 / rate.
+    #: Where only every other sampled frame has a map, a skipped one takes over its neighbour's
+    #: strength, so 6 frames are 3 maps (on 59 clean long videos: 4 false alarms instead of 3).
     smoke_map_min_strength: float = 0.85
     smoke_map_strength_frames: int = 6
     #: Smoke without a vehicle (:mod:`mlcore.smoke_unowned`): the same for the regions on frames
