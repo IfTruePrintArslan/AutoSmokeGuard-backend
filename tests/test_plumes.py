@@ -243,7 +243,8 @@ def without_smoke(row):
 @pytest.mark.parametrize('device', ['mps', 'cpu'])                          # cpu: a map on every other frame
 def test_the_smoke_goes_back_to_the_vehicle_it_belongs_to(run, tmp_path, caplog, device):  # noqa: F811
     before = run(passing(), 'before', device=device, smoke_map_part_threshold=0)
-    assert 'WARNING' not in caplog.text, 'the rule is switched off, not broken'
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == 'WARNING']
+    assert all('Motion reader' in said for said in warnings), 'the rule is switched off, not broken'
     result = run(passing(), device=device)
     apart = run(alone(passing(), PASSING), 'apart', device=device)
     assert len(before['vehicles']) == 22 and Counter(smoking(before)) == {(0, 'car'): 10, (1, 'bus'): 5}, 'the premise'

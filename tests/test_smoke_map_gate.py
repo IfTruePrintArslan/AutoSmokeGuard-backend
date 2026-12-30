@@ -43,9 +43,10 @@ def no_environment_override(monkeypatch):
 
 
 def config(**overrides):
-    """``smoke_map_yolo_weights``: tested in ``test_vehicle_detector_choice.py``; here the map uses the default detector."""
+    """The map with the default vehicle detector and as it is, uncorrected; its own detector is tested in
+    ``test_vehicle_detector_choice.py``, the motion reader in ``test_smoke_motion_runs.py``."""
     return MLConfig(**{'device': 'cpu', 'enhance': False, 'plate_enabled': False, 'smoke_map_yolo_weights': '',
-                       **overrides})
+                       'smoke_motion': False, **overrides})
 
 
 def must_not_run(*_args, **_kwargs):
@@ -90,7 +91,8 @@ def test_the_smoke_map_comes_first_for_every_kind_of_media(networks, monkeypatch
     gate = P._smoke_gate(config().validate(), *MEDIA[media])
     assert gate.ready and gate.as_result() == {
         'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
-        'smoke_map_stride': 2}
+        'smoke_map_stride': 2, 'motion_reader': {'used': False, 'reason': (
+            'switched off' if MEDIA[media][1] != 1 else 'a single frame has no motion')}}
 
 
 @pytest.mark.parametrize('device, setting, stride', [
@@ -249,7 +251,8 @@ def test_a_video_on_the_map(networks, monkeypatch, tmp_path):
     result = P.analyze_media(clip, tmp_path / 'out', config())
 
     assert result['smoke_source'] == {'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '',
-                                      'dbnet_stride': None, 'smoke_map_stride': 2}
+                                      'dbnet_stride': None, 'smoke_map_stride': 2,
+                                      'motion_reader': {'used': False, 'reason': 'switched off'}}
     assert result['smoke_helper_boxes'] == {'used': True, 'failure': None}
     # the car, and the truck known only from helper boxes, on every frame: odd ones carry the region over
     assert sorted(set(smoking(result))) == [(0, 'car'), (1, 'vehicle')] and result['total_smoke'] == 16
@@ -502,12 +505,13 @@ def test_the_status_lines(networks):
     networks(device='mps')
     assert smoke_cver.status_lines(config()) == [
         'smoke detector: smoke map (photos and videos)',
-        'smoke map on mps: photos; in videos every sampled frame',
+        'smoke map on mps: photos; in videos every sampled frame; motion reader not used (switched off)',
         'vehicle detector: yolo11n',
         'helper boxes: on (low-confidence vehicle boxes, smoke step only)']
     networks(device='cpu')
     assert smoke_cver.status_lines(config(smoke_helper_boxes='off'))[1:] == [
-        'smoke map on cpu: photos; in videos every other sampled frame, regions carried over in between',
+        'smoke map on cpu: photos; in videos every other sampled frame, regions carried over in between; '
+        'motion reader not used (switched off)',
         'vehicle detector: yolo11n', 'helper boxes: off']
 
 
@@ -577,7 +581,8 @@ def test_the_self_test_without_its_samples_says_so(monkeypatch, tmp_path, caplog
 def test_the_self_test_names_the_source(networks):
     networks()
     line = smoke_source_line(P._smoke_gate(config().validate(), 'video').as_result())
-    assert line == 'smoke   : photos and videos -- smoke map (videos: on every other sampled frame, regions carried over)'
+    assert line == ('smoke   : photos and videos -- smoke map (videos: on every other sampled frame, regions carried '
+                    'over; motion reader not used: switched off)')
     networks(smoke_map_problem=NOT_FOUND)
     line = smoke_source_line(P._smoke_gate(config().validate(), 'video').as_result())
     assert 'DB-Net regions confirmed by SmokeUNet' in line and line.endswith(f'fallback: smoke map not used: {NOT_FOUND}')

@@ -52,6 +52,18 @@ def _database_status():
         return 'error'
 
 
+def _motion_reader_status():
+    """Whether the file that corrects the smoke map of a video is there and is the pinned one."""
+    try:
+        from mlcore import MLConfig
+        from mlcore.smoke_motion import motion_reader_status
+
+        return motion_reader_status(MLConfig().validate().smoke_motion_weights)[0]
+    except Exception:  # noqa: BLE001 - a probe reports, it does not fail
+        logger.warning('Could not ask mlcore for the motion reader.', exc_info=True)
+        return False
+
+
 def _smoke_map_status():
     """
     Whether both files of the smoke map are there and are the pinned ones;
@@ -79,6 +91,7 @@ def _ml_asset_status():
     return {
         'yolo': bool(yolo) and yolo.exists(),
         'segmenter': bool(segmenter) and segmenter.exists(),
+        'motion_reader': _motion_reader_status(),
         'smoke_map': _smoke_map_status(),
     }
 

@@ -821,6 +821,8 @@ def _analyze_media(
     smoke_gate = _smoke_gate(cfg, kind, planned, map_failure)
     if smoke_gate.status == SMOKE_STATUS_MAP:
         _use_smoke_map(analyzer, smoke_gate)
+        if smoke_gate.motion is not None:
+            frames = smoke_gate.motion.follow(frames)      # hands each on once it knows what comes after it
     elif smoke_gate.ready:
         _use_dbnet(analyzer, cfg, smoke_gate)
     cver_failure: tuple[str, int, int] | None = None
@@ -1695,6 +1697,9 @@ SMOKE_REASON_SINGLE_FRAME = ("video with a single sampled frame: SmokeUNet exhau
 SMOKE_REASON_OFF = "smoke_source is 'unet': SmokeUNet exhaust-ROI path for all media"
 #: Followed by why: the end of the reason of a run that should have used the smoke map and could not.
 SMOKE_REASON_NO_MAP = "smoke map not used: "
+#: Why the smoke map is not corrected by what moves (mlcore.smoke_motion).
+MOTION_REASON_ONE_FRAME = "a single frame has no motion"
+MOTION_REASON_OFF = "switched off"
 
 
 @dataclass(frozen=True)
@@ -1715,6 +1720,9 @@ class _SmokeGate:
     #: The smoke map's analyser for this media.  Made with the gate, so that an error in
     #: it picks the next source instead of ending the analysis.
     source: Any = None
+    #: What corrects the map from the frames around each frame (mlcore.smoke_motion.VideoMotion), or why nothing does.
+    motion: Any = None
+    motion_reason: str = ""
     #: The smoke map's vehicle detector; ``None``: the run's own (``MLConfig.yolo_weights``).
     vehicle_detector: VehicleDetector | None = None
     #: Why the smoke map runs with the run's own detector although it has another one.
@@ -1729,7 +1737,8 @@ class _SmokeGate:
     def as_result(self) -> dict[str, Any]:
         if self.status == SMOKE_STATUS_MAP:
             return {"status": self.status, "detector": "dinov3_smoke_map", "reason": self.reason,
-                    "dbnet_stride": None, "smoke_map_stride": self.stride}
+                    "dbnet_stride": None, "smoke_map_stride": self.stride,
+                    "motion_reader": {"used": self.motion is not None, "reason": self.motion_reason}}
         detector = self.detector or ("dbnet+smokeunet" if self.ready else "smokeunet_exhaust_roi")
         return {
             "status": self.status,
@@ -1813,26 +1822,44 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
             logger.info("Smoke map unavailable, next smoke source: %s", reason)
             return _SmokeGate(SMOKE_STATUS_FALLBACK, reason)
 
+        stride = resolve_stride(cfg.smoke_map_stride, device)
+        motion, motion_reason = _video_motion(cfg, net, device, stride, one_frame)
+
         def grid_fn(raw: np.ndarray) -> np.ndarray:
             try:
-                return predict_map(net, raw, device)
+                grid = predict_map(net, raw, device)
+                return grid if motion is None else motion.correct(grid)
             except Exception as exc:  # noqa: BLE001 - whoever asked for the map, the map failed
                 raise _SmokeMapFailed(type(exc).__name__) from exc
 
-        stride = resolve_stride(cfg.smoke_map_stride, device)
-        # Smoke without a vehicle is judged on one look in a photo and over time in a video.
+        # Smoke without a vehicle is judged on one look in a photo and over time in a video; only a video has motion.
         same = (cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
-                and cfg.smoke_map_unowned_min_strength <= 0)
+                and cfg.smoke_map_unowned_min_strength <= 0 and not cfg.smoke_motion)
         vehicle_detector, vehicle_detector_reason = _smoke_map_vehicle_detector(cfg)
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
                           one_frame=None if same else one_frame,
                           source=MapSource(cfg, grid_fn, stride, one_frame),
+                          motion=motion, motion_reason=motion_reason,
                           vehicle_detector=vehicle_detector,
                           vehicle_detector_reason=vehicle_detector_reason)
     except Exception as exc:  # noqa: BLE001 - the next source must still run
         logger.warning("Smoke map check failed; using the next smoke source.", exc_info=True)
         return _SmokeGate(SMOKE_STATUS_FALLBACK, f"smoke map check failed ({type(exc).__name__})")
+
+
+def _video_motion(cfg: MLConfig, net: Any, device: Any, stride: int, one_frame: bool) -> tuple[Any, str]:
+    """What corrects the smoke map *net* in one video (``mlcore.smoke_motion.VideoMotion``), or ``(None, why not)``."""
+    from .smoke_motion import VideoMotion, load_motion_reader  # noqa: PLC0415
+
+    if one_frame:
+        return None, MOTION_REASON_ONE_FRAME
+    reader, reason = (load_motion_reader(cfg.smoke_motion_weights, net, device) if cfg.smoke_motion
+                      else (None, MOTION_REASON_OFF))
+    if reader is None:
+        logger.warning("Motion reader not used: %s; the smoke map works without it.", reason)
+        return None, reason
+    return VideoMotion(reader, stride), ""
 
 
 def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, str]:

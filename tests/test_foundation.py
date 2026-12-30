@@ -73,7 +73,7 @@ class TestHealthEndpoint:
             'status', 'service', 'version', 'database', 'ml_assets',
             'worker', 'time',
         }
-        assert set(body['ml_assets']) == {'yolo', 'segmenter', 'smoke_map'}
+        assert set(body['ml_assets']) == {'yolo', 'segmenter', 'smoke_map', 'motion_reader'}
         assert all(isinstance(present, bool) for present in body['ml_assets'].values())
         assert body['worker'] in {'enabled', 'disabled'}
         assert body['version']
