@@ -346,7 +346,7 @@ MIN_SMOKE_TRACK_RUN = 3
 #: Share of that vehicle's observations that must have fired.
 MIN_SMOKE_TRACK_FRACTION = 0.30
 
-#: The ``frame_sample_rate`` at which the smoke map's window and number of strongest frames were measured.
+#: The ``frame_sample_rate`` at which the smoke map's counts of frames (window, strongest frames, puff) were measured.
 SMOKE_MAP_SAMPLE_RATE = 5
 
 #: Annotated frames written to ``frames/``.
@@ -1911,13 +1911,15 @@ def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, 
 def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
     """What a vehicle in a video needs to count as smoking; the smoke map has its own values."""
     if gate.status == SMOKE_STATUS_MAP:
-        # Where frames are sampled more often than measured, both counts of frames cover the same time.
+        # Where frames are sampled more often than measured, these counts of frames cover the same time.
         closer = max(1.0, SMOKE_MAP_SAMPLE_RATE / max(1, cfg.frame_sample_rate))
-        strength_frames, window_rows = (math.floor(frames * closer + 0.5)
-                                        for frames in (cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows))
+        strength_frames, window_rows, puff_hits, puff_run = (
+            math.floor(frames * closer + 0.5) for frames in (
+                cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows,
+                cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run))
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
                                cfg.moved_by_sensitivity(cfg.smoke_map_min_strength), strength_frames, window_rows,
-                               cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run)
+                               puff_hits, puff_run)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
 
 

@@ -139,6 +139,16 @@ def test_below_a_sample_rate_of_5_the_counts_of_frames_grow(sample_rate, strengt
         assert got['vehicles'][0] == pytest.approx(strength, abs=1e-3)
 
 
+@pytest.mark.parametrize('sample_rate, hits, run', [(1, 30, 20), (2, 15, 10), (4, 8, 5), (5, 6, 4), (10, 6, 4)])
+def test_a_puff_takes_the_same_time_at_every_sample_rate(sample_rate, hits, run):
+    def rule(**settings):
+        cfg = MLConfig(frame_sample_rate=sample_rate, **settings).validate()
+        return P._persistence_rule(cfg, P._SmokeGate(P.SMOKE_STATUS_MAP, ''))
+
+    assert (rule().puff_hits, rule().puff_run) == (hits, run)
+    assert rule(smoke_map_puff_hits=0).puff_hits == 0, 'off stays off'
+
+
 def at_fps(monkeypatch, fps):
     """The scripted clips that follow state this frame rate."""
     probe = P.probe_video

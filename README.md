@@ -511,10 +511,11 @@ In a video **a vehicle smokes** when both hold:
   skipped one takes over its neighbour's strength, so 6 frames are 3 maps; on the 59 clean
   long videos that makes 4 false alarms instead of 3.
 
-The 30 and the 6 were measured with every 5th frame sampled (`frame_sample_rate` 5, the
-default) and stay as they are above that rate. Below it both grow by 5 / rate, rounded, so
-that they cover the same time: at rate 1 the window is 150 frames and the strength is over
-30. The 4, the 3, the 30 %, the 6 and the 4 of a puff do not change.
+The 30, the 6 strongest and the 6 and 4 of a puff were measured with every 5th frame sampled
+(`frame_sample_rate` 5, the default) and stay as they are above that rate. Below it they grow
+by 5 / rate, rounded, so that they cover the same time: at rate 1 the window is 150 frames,
+the strength is over 30 and a puff is 30 frames with a region, 20 of them in a row. The 4,
+the 3 and the 30 % do not change.
 
 Only these vehicles keep their smoke in the result, get a plate reading and count for
 the severity. A region of another vehicle can be as faint as 0.2 and says nothing by
