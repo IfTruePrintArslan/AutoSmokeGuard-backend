@@ -1839,7 +1839,7 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
                           one_frame=None if same else one_frame,
-                          source=MapSource(cfg, grid_fn, stride, one_frame),
+                          source=MapSource(cfg, grid_fn, stride, one_frame, corrected=motion is not None),
                           motion=motion, motion_reason=motion_reason,
                           vehicle_detector=vehicle_detector,
                           vehicle_detector_reason=vehicle_detector_reason)
@@ -1887,18 +1887,19 @@ def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
         strength_frames, window_rows = (math.floor(frames * closer + 0.5)
                                         for frames in (cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows))
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
-                               cfg.moved_by_sensitivity(cfg.smoke_map_min_strength), strength_frames, window_rows,
+                               cfg.smoke_map_lines(gate.motion is not None)[0], strength_frames, window_rows,
                                cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
 
 
 def _unowned_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> UnownedSmoke | None:
     """The collector of smoke without a vehicle for a video of *fps* frames a second; ``None``: it is not looked for."""
-    if gate.status != SMOKE_STATUS_MAP or cfg.smoke_map_unowned_min_strength <= 0:
+    line = cfg.smoke_map_lines(gate.motion is not None)[1]
+    if gate.status != SMOKE_STATUS_MAP or line <= 0:
         return None
     # Its strength is taken over more frames where they lie closer; UnownedSmoke asks no window.
     rule = _persistence_rule(cfg, gate)._replace(
-        min_strength=cfg.moved_by_sensitivity(cfg.smoke_map_unowned_min_strength),
+        min_strength=line,
         strength_frames=cfg.smoke_map_strength_frames * frames_per_third(fps, cfg.frame_sample_rate))
     return UnownedSmoke(rule, MAX_ANNOTATED_FRAMES)
 

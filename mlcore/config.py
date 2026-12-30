@@ -295,7 +295,8 @@ class MLConfig:
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
     # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``
     # and the two for photos, ``..._photo_confirm_threshold`` and ``..._photo_unowned_threshold``),
-    # not the region thresholds or the counts of frames.
+    # not the region thresholds or the counts of frames.  The two that stand in for the first two
+    # behind the motion reader move like them.
     #
     # Videos.  Which regions there are, and what a vehicle needs over the frames to count
     # as smoking.
@@ -337,6 +338,11 @@ class MLConfig:
     #: ``smoke_map_strength_frames`` is the number at three sampled frames a second: at more it
     #: grows with them (:func:`mlcore.tracking.frames_per_third`).
     smoke_map_unowned_min_strength: float = 0.70
+    #: The same two where the motion reader corrects the map (``smoke_motion``).  A corrected map is
+    #: surer of what it shows, so these take the place of ``smoke_map_min_strength`` and
+    #: ``smoke_map_unowned_min_strength`` in such a run, and only there.
+    smoke_motion_min_strength: float = 0.88
+    smoke_motion_unowned_min_strength: float = 0.88
     #: Whether it counts on every frame, or only on frames without a vehicle in view.
     smoke_map_unowned_every_frame: bool = True
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
@@ -457,6 +463,13 @@ class MLConfig:
         odds = strength / (1 - strength) * self.mask_threshold / (1 - self.mask_threshold)
         return odds / (1 + odds)
 
+    def smoke_map_lines(self, corrected: bool) -> tuple[float, float]:
+        """The strength that smoke needs over a video, of a vehicle and without one, on the map
+        as it is or *corrected* by the motion reader."""
+        owned, unowned = ((self.smoke_motion_min_strength, self.smoke_motion_unowned_min_strength) if corrected
+                          else (self.smoke_map_min_strength, self.smoke_map_unowned_min_strength))
+        return self.moved_by_sensitivity(owned), self.moved_by_sensitivity(unowned)
+
     def smoke_map_regions(self, one_frame: bool) -> SmokeMapRegions:
         """What makes a region of the smoke map in a photo (*one_frame*) or a video."""
         if one_frame:
@@ -506,7 +519,8 @@ class MLConfig:
         for name, least in (("smoke_map_region_threshold", 0.01), ("smoke_map_photo_region_threshold", 0.01),
                             ("smoke_map_confirm_threshold", 0.0), ("smoke_map_photo_confirm_threshold", 0.0),
                             ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0),
-                            ("smoke_map_unowned_min_strength", 0.0), ("smoke_map_part_threshold", 0.0)):
+                            ("smoke_map_unowned_min_strength", 0.0), ("smoke_motion_min_strength", 0.0),
+                            ("smoke_motion_unowned_min_strength", 0.0), ("smoke_map_part_threshold", 0.0)):
             setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
         # Above the region threshold a region would be in no part.
         self.smoke_map_part_threshold = min(self.smoke_map_part_threshold, self.smoke_map_region_threshold)

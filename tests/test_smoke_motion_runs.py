@@ -14,6 +14,7 @@ import pytest
 from health.views import _ml_asset_status
 from mlcore import pipeline as P
 from mlcore import smoke_cver, smoke_map, smoke_motion
+from mlcore.config import MLConfig
 from mlcore.selftest import smoke_source_line
 from mlcore.smoke_map import predict_map
 from mlcore.smoke_motion import PictureSettings
@@ -34,6 +35,7 @@ from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     photo_networks,
     run_photo,
 )
+from .test_smoke_map_rule import map_of
 from .test_smoke_motion import (  # noqa: F401  (fixtures)
     CONSTANTS,
     REACH,
@@ -49,6 +51,11 @@ from .test_smoke_motion import (  # noqa: F401  (fixtures)
 USED, OFF = {'used': True, 'reason': ''}, {'used': False, 'reason': 'switched off'}
 ONE_FRAME = {'used': False, 'reason': 'a single frame has no motion'}
 SMOKING, CLEAN = ([CAR_ROW], [CAR_SMOKE]), ([CAR_ROW], [])
+#: The strength that smoke needs, of a vehicle and without one: on the plain map and on the corrected one.
+LINES = {'smoke_map_min_strength': 0.5, 'smoke_map_unowned_min_strength': 0.6,
+         'smoke_motion_min_strength': 0.8, 'smoke_motion_unowned_min_strength': 0.9}
+SWAPPED = dict(zip(LINES, [0.8, 0.9, 0.5, 0.6]))
+SAME = dict.fromkeys(LINES, 0.7)
 
 
 class ScriptedReader:
@@ -116,7 +123,8 @@ def test_every_map_is_corrected_with_the_pictures_of_its_own_frame(run, device, 
 @pytest.mark.parametrize('clip', [[SMOKING] * 8, [([], [CAR_SMOKE])] * 8, [CLEAN] * 8])
 def test_a_reader_that_changes_nothing_changes_nothing(run, clip):
     """Frames, times and results are those of a run without it, although it looks at frames ahead."""
-    with_it, without = run(clip, ScriptedReader(), 'with'), run(clip, name='without', smoke_motion=False)
+    with_it = run(clip, ScriptedReader(), 'with', **SAME)
+    without = run(clip, name='without', smoke_motion=False, **SAME)
     assert findings(with_it, 'smoke_source') == findings(without, 'smoke_source')
     assert with_it['smoke_source'] == {**without['smoke_source'], 'motion_reader': USED}
 
@@ -173,14 +181,47 @@ def test_without_the_reader_the_map_works_alone_and_the_run_says_why_once(
               'missing': 'motion reader not found (motion_reader.pt); it is part of the source tree',
               'other bytes': f'motion reader failed the sha256 check (got {tiny.sha256(b"something else")[:12]}...)'}
     with caplog.at_level('WARNING', logger='asg.ml'):
-        result = run([SMOKING] * 8, smoke_motion=problem != 'switched off', smoke_motion_weights=str(path))
+        result = run([SMOKING] * 8, smoke_motion=problem != 'switched off', smoke_motion_weights=str(path), **SAME)
     assert result['smoke_source'] == {
         'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
         'smoke_map_stride': 1, 'motion_reader': {'used': False, 'reason': reason[problem]}}
     assert [record.getMessage() for record in caplog.records] == [
         f'Motion reader not used: {reason[problem]}; the smoke map works without it.']
-    alone = run([SMOKING] * 8, ScriptedReader(), 'alone')
+    alone = run([SMOKING] * 8, ScriptedReader(), 'alone', **SAME)
     assert findings(result, 'smoke_source') == findings(alone, 'smoke_source')
+
+
+# --------------------------------------------------------------------------- #
+# how strong the smoke must be
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize('lines', [LINES, SWAPPED], ids=['higher', 'lower'])
+@pytest.mark.parametrize('used', [True, False], ids=['corrected', 'reader missing'])
+@pytest.mark.parametrize('vehicles, name', [([CAR_ROW], 'smoke_{}_min_strength'),
+                                            ([], 'smoke_{}_unowned_min_strength')], ids=['vehicle', 'no vehicle'])
+def test_a_corrected_map_has_lines_of_its_own(run, tmp_path, lines, used, vehicles, name):
+    """They take the place of the map's own, whichever are higher, and only where the reader works."""
+    line = lines[name.format('motion' if used else 'map')]
+    settings = {'grid': map_of, 'smoke_motion_weights': str(tmp_path / 'none.pt'), **lines}
+    for strength in (line - 0.05, line + 0.05):
+        result = run([(vehicles, [(*CAR_SMOKE, strength)])] * 8, ScriptedReader() if used else None,
+                     f'out {strength}', **settings)
+        assert result['smoke_source']['motion_reader']['used'] is used
+        assert result['total_smoke'] == (8 if strength > line else 0)
+        rule = result['smoke_persistence']
+        assert (rule['rule']['min_strength'], rule['unidentified']['min_strength']) == tuple(
+            lines[f'smoke_{"motion" if used else "map"}_{which}'] for which in ('min_strength', 'unowned_min_strength'))
+
+
+def test_a_line_of_zero_for_smoke_without_a_vehicle_switches_it_off_where_it_counts(run):
+    clip = [([], [CAR_SMOKE])] * 8
+    off = run(clip, ScriptedReader(), 'off', smoke_motion_unowned_min_strength=0)
+    assert off['total_smoke'] == 0 and 'unidentified' not in off['smoke_persistence']
+    assert run(clip, ScriptedReader(), 'on', smoke_map_unowned_min_strength=0)['total_smoke'] == 8
+
+
+def test_the_settings_of_the_lines():
+    cfg = MLConfig(smoke_motion_min_strength=7, smoke_motion_unowned_min_strength=-1).validate()
+    assert (cfg.smoke_motion_min_strength, cfg.smoke_motion_unowned_min_strength) == (0.999, 0.0)
 
 
 # --------------------------------------------------------------------------- #

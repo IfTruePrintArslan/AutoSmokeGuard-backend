@@ -491,6 +491,12 @@ picture, so the heads go by the frame and the map alone. A photo and a video wit
 sampled frame keep their map as it is. `smoke_motion` in `mlcore/config.py` switches the
 reader off.
 
+A corrected map is surer of what it shows than a plain one. So in a run with the reader, and
+only there, smoke must reach other strengths than those given below for the plain map:
+`smoke_motion_min_strength` for a vehicle, in place of `smoke_map_min_strength`, and
+`smoke_motion_unowned_min_strength` without one, in place of `smoke_map_unowned_min_strength`.
+`smoke_persistence` in the result has the values that were used.
+
 Per frame (`mlcore/smoke_map_source.py`):
 
 1. **Regions** are 8-connected groups of at least 2 patches with P ≥ 0.2
@@ -524,8 +530,9 @@ In a video **a vehicle smokes** when both hold:
   (`smoke_map_puff_hits`, `_puff_run`; 0 hits switches it off). A few seconds of smoke from
   a vehicle that stays long in view are less than 30 % of any stretch;
 - *strength*, asked in both cases: the mean over its strongest frames, averaged as logits,
-  is at least 0.70 (`smoke_map_min_strength`). Smoke that is plain to a viewer often has a
-  strength between 0.7 and 0.85. The strongest frames are 6 at every frame rate
+  is at least 0.70 (`smoke_map_min_strength`; with the motion reader, see above). Smoke that is
+  plain to a viewer often has a strength between 0.7 and 0.85 on the plain map. The strongest
+  frames are 6 at every frame rate
   (`smoke_map_strength_frames`). If the vehicle has fewer frames with a region, it is the
   mean over all of them. Where only every other sampled frame gets a map (on CPU), the
   skipped one takes over its neighbour's strength, so 6 frames are 3 maps; on the 59 clean
@@ -593,7 +600,8 @@ belongs to no box can count as well. It is then **one finding of the type `unide
   (`mlcore/smoke_unowned.py`). A region continues one from up to three sampled frames
   before if the two overlap or lie close together. What has 4 regions this way, 3 of them
   on frames in a row, and a strength of at least 0.70 over its strongest ones is smoke
-  (`smoke_map_unowned_min_strength`, 0 switches it off). Unlike a vehicle's, this strength is
+  (`smoke_map_unowned_min_strength`, 0 switches it off, and the same for the one that stands in
+  for it with the motion reader). Unlike a vehicle's, this strength is
   taken over 6 regions only where three frames a second are sampled and over as many times
   more where they lie closer: 12 at 25 or 30 frames a second, of which every fifth is
   sampled, and 24 at 60. There is no window and no puff rule. Every frame counts, with a

@@ -14,7 +14,7 @@ frame.  Per frame:
 The map judges its own regions; no second network runs.  In a **video** no region decides
 alone: every one from the region threshold on counts, however faint, and the persistence
 rule asks for a minimum strength of the vehicle over its strongest frames
-(``smoke_map_min_strength``) next to the number of frames.  In a **photo**, or a video with
+(:meth:`mlcore.config.MLConfig.smoke_map_lines`) next to the number of frames.  In a **photo**, or a video with
 a single sampled frame, one look decides, by the confirm threshold.  The settings of the
 two are separate (:meth:`mlcore.config.MLConfig.smoke_map_regions`).
 
@@ -139,12 +139,14 @@ class MapSource(RegionSource):
     ends_the_pass = True
     score = staticmethod(map_severity_score)
 
-    def __init__(self, config: Any, grid_fn: GridFn, stride: int, one_frame: bool = False) -> None:
+    def __init__(self, config: Any, grid_fn: GridFn, stride: int, one_frame: bool = False,
+                 corrected: bool = False) -> None:
+        """*corrected*: what *grid_fn* gives has gone through the motion reader."""
         self.rule = config.smoke_map_regions(one_frame)
         super().__init__(config, grid_fn, stride, self.rule.threshold, self.rule.min_blocks)
         #: Whether this media has a use for :meth:`free_regions`, and what that last gave:
         #: (index of the frame, its regions).
-        self._collects_free = not one_frame and config.smoke_map_unowned_min_strength > 0
+        self._collects_free = not one_frame and config.smoke_map_lines(corrected)[1] > 0
         self._free: tuple[int, FreeFrame | None] = (-1, None)
         #: Whether :meth:`free_regions` is asked on frames with a vehicle in view as well.
         self.free_on_every_frame = self._collects_free and config.smoke_map_unowned_every_frame

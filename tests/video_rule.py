@@ -14,7 +14,6 @@ what came out.  A video is
                  "rows": [[step, strength or null, 1 if a helper box else 0]]}]}
 """
 from collections import Counter
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -24,7 +23,7 @@ from mlcore.smoke_helpers import HelperVehicles, _Vehicle
 from mlcore.smoke_map_source import MapSource
 from mlcore.tracking import Track, mean_strength, persistent_tracks, track_is_persistent
 
-MAP_RUN = SimpleNamespace(status=P.SMOKE_STATUS_MAP)
+MAP_RUN = P._SmokeGate(P.SMOKE_STATUS_MAP, '')
 A_CAR = {'bbox': {'x': 0, 'y': 0, 'w': 8, 'h': 8}, 'confidence': 0.9, 'vehicle_type': 'car'}
 
 

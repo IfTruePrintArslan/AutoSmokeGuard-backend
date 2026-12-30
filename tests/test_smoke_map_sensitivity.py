@@ -59,9 +59,9 @@ def test_in_the_middle_every_bit_stays_and_never_stays_never():
         assert 0 < MLConfig(mask_threshold=mask).moved_by_sensitivity(0.999) < 1
 
 
-def asked_of(cfg):
+def asked_of(cfg, motion=None):
     """The thresholds a run with *cfg* works with: ``(those that move, those that do not)``."""
-    gate = P._SmokeGate(P.SMOKE_STATUS_MAP, '')
+    gate = P._SmokeGate(P.SMOKE_STATUS_MAP, '', motion=motion)
     rule, photo, video = P._persistence_rule(cfg, gate), cfg.smoke_map_regions(True), cfg.smoke_map_regions(False)
     lone = P._unowned_smoke(cfg, gate, 15.0).rule
     return ((rule.min_strength, lone.min_strength, photo.confirm_threshold, photo.unowned_threshold),
@@ -76,6 +76,16 @@ def test_it_moves_the_four_strengths_and_nothing_else(mask):
     assert asked_of(moved)[0] == tuple(moved.moved_by_sensitivity(getattr(MLConfig, name)) for name in THRESHOLDS)
     assert asked_of(moved)[1] == asked_of(middle)[1], 'region thresholds and counts of frames'
     assert [getattr(moved, name) for name in THRESHOLDS] == [getattr(middle, name) for name in THRESHOLDS]
+
+
+@pytest.mark.parametrize('mask', [0.25, 0.5, 0.75])
+def test_it_moves_the_lines_of_a_map_corrected_by_the_motion_reader_alike(mask):
+    cfg = MLConfig(mask_threshold=mask).validate()
+    (owned, unowned, *photos), rest = asked_of(cfg, motion='a reader')
+    assert (owned, unowned) == tuple(cfg.moved_by_sensitivity(line) for line in (
+        MLConfig.smoke_motion_min_strength, MLConfig.smoke_motion_unowned_min_strength))
+    plain = asked_of(cfg)
+    assert (tuple(photos), rest) == (plain[0][2:], plain[1]), 'nothing else is different'
 
 
 #: Strength of the smoke, and from which end of the slider on it is an alarm.

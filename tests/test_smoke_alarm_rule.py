@@ -188,7 +188,8 @@ def test_a_long_video_keeps_no_more_pictures(run, monkeypatch, tmp_path):
 # the lines and the slider
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize('mask', [0.25, 0.75], ids=['most sensitive', 'strictest'])
-@pytest.mark.parametrize('line', ['smoke_map_min_strength', 'smoke_map_unowned_min_strength'])
+@pytest.mark.parametrize('line', ['smoke_map_min_strength', 'smoke_map_unowned_min_strength',
+                                  'smoke_motion_min_strength', 'smoke_motion_unowned_min_strength'])
 def test_the_ends_of_the_slider_leave_a_line_that_means_something(mask, line):
     cfg = MLConfig(mask_threshold=mask).validate()
     assert cfg.smoke_map_region_threshold < cfg.moved_by_sensitivity(getattr(cfg, line)) < 0.99
