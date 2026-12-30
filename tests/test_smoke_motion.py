@@ -707,7 +707,6 @@ def test_the_committed_reader_is_the_pinned_one_and_learnt_from_these_pictures()
         MotionHead(384, len(meta['layers']), meta['head']['hid'], meta['head']['depth']).load_state_dict(state)
 
 
-@pytest.mark.xfail(strict=True, reason='the reader of 30 December 2026 does not name it; the next file has to')
 def test_the_committed_reader_is_one_for_the_committed_map():
     """The loader refuses it otherwise, and every video goes without."""
     meta = torch.load(SMOKE_MOTION_WEIGHTS, map_location='cpu', weights_only=True)['meta']

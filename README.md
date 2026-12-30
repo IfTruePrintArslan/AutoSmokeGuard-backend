@@ -489,7 +489,9 @@ It does so where there is a trace to go by: a map without a patch of P ≥ 0.03
 (`smoke_motion_min_map`; 0: every map is read) stays as it is, far from having a region. Its
 frame costs hardly any time then, and still is a neighbour of the frames around it. The price:
 smoke that shows in the motion alone is missed there. How often that happens depends on the
-weights of the reader, so the limit has to be checked again when they are exchanged.
+weights of the reader, so the limit has to be checked again when they are exchanged. With the
+present ones it was, on all 826 practice videos: the same videos alarm on the same vehicles with
+and without it, and in eight with smoke a vehicle has one to five smoking frames fewer with it.
 
 Without neighbours there is no motion. A frame with fewer than three of them (in a video of up
 to three sampled frames, or between two cuts that lie close together) has a plain grey motion
@@ -504,10 +506,11 @@ to five sampled frames is outside what it has seen as well. With it up to seven 
 in memory instead of two, 174 MB for a 4K video.
 
 A corrected map is surer of what it shows than a plain one. So in a run with the reader, and
-only there, smoke must reach other strengths than those given below for the plain map:
-`smoke_motion_min_strength` for a vehicle, in place of `smoke_map_min_strength`, and
-`smoke_motion_unowned_min_strength` without one, in place of `smoke_map_unowned_min_strength`.
-`smoke_persistence` in the result has the values that were used.
+only there, smoke must reach other strengths than those given below for the plain map: 0.84 for
+a vehicle (`smoke_motion_min_strength`, in place of `smoke_map_min_strength`) and 0.87 without
+one (`smoke_motion_unowned_min_strength`, in place of `smoke_map_unowned_min_strength`). They
+were chosen together with the reader's weights. `smoke_persistence` in the result has the values
+that were used.
 
 Per frame (`mlcore/smoke_map_source.py`):
 

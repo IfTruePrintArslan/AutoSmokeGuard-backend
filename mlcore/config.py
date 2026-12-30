@@ -104,7 +104,7 @@ SMOKE_MAP_HEAD_SHA256: str = "ba6e0d672e49cbdc0c581ae7af06e29600d485e2c7fadf47b5
 #: Motion reader (:mod:`mlcore.smoke_motion`): heads trained for this project that correct the
 #: smoke map of a video.  Committed.  Missing or unverified -> the map works alone.
 SMOKE_MOTION_WEIGHTS: Path = _committed_with_the_map("motion_reader.pt")
-SMOKE_MOTION_SHA256: str = "3643c0fb304d8d9d624cc35ba0e1bf9f38eb7fc05353b6ab03913c4e34df4e9b"
+SMOKE_MOTION_SHA256: str = "76b8729d51170a875735680a504775621c5be80f5802563b00ef3cbca312e7a0"
 
 #: The second vehicle detector of videos on the smoke map (``mlcore.detector.SecondVehicleDetector``):
 #: Ultralytics' ``yolo26l-objv1-150.pt``, trained on Objects365, AGPL-3.0.  NOT committed (54 MB): the
@@ -362,9 +362,10 @@ class MLConfig:
     smoke_map_unowned_min_strength: float = 0.70
     #: The same two where the motion reader corrects the map (``smoke_motion``).  A corrected map is
     #: surer of what it shows, so these take the place of ``smoke_map_min_strength`` and
-    #: ``smoke_map_unowned_min_strength`` in such a run, and only there.
-    smoke_motion_min_strength: float = 0.80
-    smoke_motion_unowned_min_strength: float = 0.80
+    #: ``smoke_map_unowned_min_strength`` in such a run, and only there.  They were chosen with the
+    #: reader's file, and another one (``SMOKE_MOTION_SHA256``) needs others.
+    smoke_motion_min_strength: float = 0.84
+    smoke_motion_unowned_min_strength: float = 0.87
     #: Whether it counts on every frame, or only on frames without a vehicle in view.
     smoke_map_unowned_every_frame: bool = True
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least

@@ -70,8 +70,12 @@ def used(frames_read, frames=None):
 
 
 def with_reader(**settings):
-    """The settings of a run with the reader.  Tests run on the processor, where it is left out unless asked for."""
-    return config(**{'smoke_motion': True, 'smoke_extras_on_cpu': True, **settings})
+    """The settings of a run with the reader.
+
+    Tests run on the processor, where it is left out unless asked for.  A corrected map has the lines of a plain one
+    here: the default ones go with the weights of the reader.
+    """
+    return config(**{'smoke_motion': True, 'smoke_extras_on_cpu': True, **SAME, **settings})
 
 
 def smoke_of(strength):
@@ -174,8 +178,8 @@ def test_a_map_that_shows_next_to_nothing_is_not_read(run, maps, limit, read):
 @pytest.mark.parametrize('clip', [[SMOKING] * 8, [([], [CAR_SMOKE])] * 8, [CLEAN] * 8])
 def test_a_reader_that_changes_nothing_changes_nothing(run, clip):
     """Frames, times and results are those of a run without it, although it looks at frames ahead."""
-    with_it = run(clip, ScriptedReader(), 'with', smoke_motion_min_map=0, **SAME)
-    without = run(clip, name='without', smoke_motion=False, **SAME)
+    with_it = run(clip, ScriptedReader(), 'with', smoke_motion_min_map=0)
+    without = run(clip, name='without', smoke_motion=False)
     assert findings(with_it, 'smoke_source') == findings(without, 'smoke_source')
     assert with_it['smoke_source'] == {**without['smoke_source'], 'motion_reader': used(8)}
 
@@ -183,10 +187,10 @@ def test_a_reader_that_changes_nothing_changes_nothing(run, clip):
 def test_a_clip_without_a_trace_of_smoke_is_never_read(run, monkeypatch):
     """What moves in it is not even measured, and the result is that of the map alone."""
     clip = [smoke_of(0.029)] * 8
-    without = run(clip, name='without', grid=map_of, smoke_motion=False, **SAME)
+    without = run(clip, name='without', grid=map_of, smoke_motion=False)
     monkeypatch.setattr(smoke_motion, '_homography', must_not_run)
     monkeypatch.setattr(ScriptedReader, 'look', must_not_run)
-    result = run(clip, ScriptedReader(), 'with', grid=map_of, **SAME)
+    result = run(clip, ScriptedReader(), 'with', grid=map_of)
     assert findings(result, 'smoke_source') == findings(without, 'smoke_source')
     assert result['smoke_source'] == {**without['smoke_source'], 'motion_reader': used(0, 8)}
 
@@ -197,7 +201,7 @@ def test_a_clip_without_a_trace_of_smoke_is_never_read(run, monkeypatch):
     ('cpu', {'smoke_map_stride': '1'}, [])], ids=['every frame', 'every other', 'only with a vehicle', 'no GPU'])
 def test_a_gpu_that_makes_every_map_starts_each_one_early(run, device, setting, started):
     """Without a GPU the processor would only do its work in another order."""
-    clip, settings = [smoke_of(0.9 - i / 50) for i in range(8)], {'device': device, **SAME, **setting}
+    clip, settings = [smoke_of(0.9 - i / 50) for i in range(8)], {'device': device, **setting}
     without = run(clip, name='without', grid=map_of, smoke_motion=False, **settings)
     assert run.started == []
     result = run(clip, ScriptedReader(), 'with', grid=map_of, **settings)
@@ -256,7 +260,7 @@ def test_without_the_reader_the_map_works_alone_and_the_run_says_why_once(
               'missing': 'motion reader not found (motion_reader.pt); it is part of the source tree',
               'other bytes': f'motion reader failed the sha256 check (got {tiny.sha256(b"something else")[:12]}...)'}
     with caplog.at_level('INFO', logger='asg.ml'):
-        result = run([SMOKING] * 8, smoke_motion=problem != 'switched off', smoke_motion_weights=str(path), **SAME)
+        result = run([SMOKING] * 8, smoke_motion=problem != 'switched off', smoke_motion_weights=str(path))
     assert result['smoke_source'] == {
         'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
         'smoke_map_stride': 1, 'motion_reader': {'used': False, 'reason': reason[problem]}}
@@ -264,7 +268,7 @@ def test_without_the_reader_the_map_works_alone_and_the_run_says_why_once(
         'WARNING', f'Motion reader not used: {reason[problem]}; the smoke map works without it.')
     assert [(r.levelname, r.getMessage()) for r in caplog.records if 'otion reader' in r.getMessage()] == [said]
     assert result['smoke_detector'] == (NOTHING if problem == 'switched off' else MISSING)
-    alone = run([SMOKING] * 8, ScriptedReader(), 'alone', **SAME)
+    alone = run([SMOKING] * 8, ScriptedReader(), 'alone')
     assert findings(result, 'smoke_source', 'smoke_detector') == findings(alone, 'smoke_source', 'smoke_detector')
 
 
