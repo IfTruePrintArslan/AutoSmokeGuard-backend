@@ -329,7 +329,7 @@ def test_an_error_behind_the_map_never_mixes_up_the_maps(run, monkeypatch):
     monkeypatch.setattr(smoke_cver, 'assign_regions', fails_once)
     result = run(clip, ScriptedReader(), grid=map_of)
     assert len(calls) == 9 and run.started == list(range(8))
-    assert findings(result, 'smoke_source') == findings(fine, 'smoke_source')
+    assert findings(result) == findings(fine), 'which counts each frame once'
 
 
 @pytest.mark.parametrize('bad', [0, 3, 7])

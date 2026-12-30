@@ -409,8 +409,8 @@ class VideoMotion:
         processor measures the smoke of one frame, reads the next one from the file and improves it.
         """
         self.reader, self.least, self.early = reader, least, early
-        #: The frames with a map so far, and those of them that the reader has looked at.
-        self.counts = {"frames": 0, "frames_read": 0}
+        #: The frames with a map so far, by their number: whether the reader has looked at it.
+        self._maps: dict[int | None, bool] = {}
         self._around: tuple[_Seen, ...] = ()       # the frames around the one in hand ...
         self._at = 0                               # ... and its position among them
         self._maker: ThreadPoolExecutor | None = None
@@ -419,6 +419,14 @@ class VideoMotion:
         self._next: tuple[int, Future] | None = None
         #: The map that was started last, by the number of its frame.
         self._started: dict[int, torch.Tensor] = {}
+
+    @property
+    def counts(self) -> dict[str, int]:
+        """The frames with a map so far, and those of them that the reader has looked at.
+
+        A frame counts once, also when an error behind the map made the run ask for it again.
+        """
+        return {"frames": len(self._maps), "frames_read": sum(self._maps.values())}
 
     def follow(self, frames: Iterable[Frame]) -> Iterator[Frame]:
         """The same *frames*, each as soon as those that its motion needs have been read."""
@@ -463,11 +471,10 @@ class VideoMotion:
         """
         started = self._started.pop(self._number, None)
         grid = predict() if started is None else smoke_map.finish_map(started)
-        read = grid.max() >= self.least
+        read = bool(grid.max() >= self.least)
         if read:
             grid = self._read(grid)
-        self.counts["frames"] += 1
-        self.counts["frames_read"] += int(read)
+        self._maps[self._number] = read
         if self._next is not None:
             self._start(*self._next)
         return grid
