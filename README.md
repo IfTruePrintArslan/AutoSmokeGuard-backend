@@ -695,7 +695,7 @@ has neither.
 | File | In git | Size (bytes) | How it gets there | Licence |
 |---|---|---|---|---|
 | `ml_assets/yolo11s.pt` | yes | 19 MB | part of the source tree | AGPL-3.0 |
-| `ml_assets/yolo26l_objects365.pt` | no | 54,105,317 | the launcher (phase "ML assets — second vehicle detector"), the Docker build (`--build-arg FETCH_SECOND_DETECTOR=0` to skip) or `python tools/fetch_vehicle_detector.py`; sha256 `9979d8da…7800` | AGPL-3.0 |
+| `ml_assets/yolo26l_objects365.pt` | no | 54,105,317 | the launcher (phase "ML assets — second vehicle detector") or `python tools/fetch_vehicle_detector.py`; the Docker build only with `--build-arg FETCH_SECOND_DETECTOR=1`, for an image that is to run with `ASG_SMOKE_EXTRAS_ON_CPU=1` (its torch has no GPU support); sha256 `9979d8da…7800` | AGPL-3.0 |
 
 The second file is the unchanged asset of
 <https://github.com/ultralytics/assets/releases/tag/v8.4.0>, used only when its sha256 matches
@@ -1080,7 +1080,7 @@ above).
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `smoke_map` | the smoke detector to start with; one that cannot run hands over to the next. `smoke_map`: photos and videos; `cver`: videos use DB-Net regions confirmed by the SmokeUNet, stills the exhaust-ROI path; `unet`: the exhaust-ROI path for everything |
 | `ASG_SMOKE_MAP_STRIDE` | `auto` | run the smoke map on every (`1`) or every other (`2`) sampled frame of a video; `auto` = 1 on mps/cuda, 2 on CPU |
-| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the motion reader and the second vehicle detector of videos are left out; `1`/`true` runs them there too, at about half the speed |
+| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the motion reader and the second vehicle detector of videos are left out; `1`/`true` runs them there too, at about half the speed. A Docker image has the second one only if it was built with `--build-arg FETCH_SECOND_DETECTOR=1` |
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_SMOKE_HELPER_BOXES` | unset → `auto` | Helper boxes in the smoke step: `auto` = on with the smoke map, on the DB-Net path on mps only; `on`/`off` (or `true`/`false`) replaces that rule |

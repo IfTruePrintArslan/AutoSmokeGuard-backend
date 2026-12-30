@@ -44,10 +44,11 @@ and therefore relies on AGPL-3.0 compliance.
     of `ultralytics` itself.
   - `yolo26l-objv1-150.pt`, a stock, unmodified pretrained weight file of the
     Ultralytics assets (release `v8.4.0`), trained on the Objects365 dataset
-    (second vehicle detector of videos). **Not committed**: the launcher, the
-    Docker build and `tools/fetch_vehicle_detector.py` download it at setup as
-    `ml_assets/yolo26l_objects365.pt` and accept it only with the pinned size
-    and sha256. No image or label of Objects365 is in this repository.
+    (second vehicle detector of videos). **Not committed**: the launcher,
+    `tools/fetch_vehicle_detector.py` and, where it is asked for, the Docker
+    build download it at setup as `ml_assets/yolo26l_objects365.pt` and accept
+    it only with the pinned size and sha256. No image or label of Objects365 is
+    in this repository.
 - **Licence:** AGPL-3.0-only (verified directly from each package's
   installed `dist-info/METADATA` in this project's `.venv`).
 - **Upstream source:** <https://github.com/ultralytics/ultralytics>

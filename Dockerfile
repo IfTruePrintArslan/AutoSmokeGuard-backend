@@ -105,12 +105,15 @@ COPY --from=builder /opt/venv /opt/venv
 COPY . .
 
 # Second vehicle detector of videos (mlcore/detector.py): Ultralytics'
-# yolo26l-objv1-150.pt, 54 MB, AGPL-3.0, not in the repository. Kept only if its
-# size and sha256 match the pins (tools/fetch_vehicle_detector.py, standard
-# library only). A failed download does not fail the build -- videos are then
-# analysed with the first detector alone and each result says why.
-# --build-arg FETCH_SECOND_DETECTOR=0 builds without it.
-ARG FETCH_SECOND_DETECTOR=1
+# yolo26l-objv1-150.pt, 54 MB, AGPL-3.0, not in the repository. Not in the image
+# by default: the torch above has no GPU support, and on a machine without a GPU
+# videos are analysed without this detector unless ASG_SMOKE_EXTRAS_ON_CPU=1 is
+# set. Build with --build-arg FETCH_SECOND_DETECTOR=1 when that variable is to be
+# used. The file is kept only if its size and sha256 match the pins
+# (tools/fetch_vehicle_detector.py, standard library only). A failed download does
+# not fail the build -- videos are then analysed with the first detector alone and
+# each result says why.
+ARG FETCH_SECOND_DETECTOR=0
 RUN if [ "$FETCH_SECOND_DETECTOR" = "1" ]; then \
         python tools/fetch_vehicle_detector.py \
         || echo "Second vehicle detector not fetched; videos will use the first one alone"; \

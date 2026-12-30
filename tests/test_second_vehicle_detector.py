@@ -596,10 +596,14 @@ def test_boxes_that_cannot_be_read_do_not_fail_the_run_either(networks, monkeypa
 LEFT_OUT = 'left out on a machine without a GPU (smoke_extras_on_cpu)'
 
 
-def test_on_the_processor_alone_it_is_left_out(networks, monkeypatch, tmp_path, second, caplog):
+@pytest.mark.parametrize('there', [True, False], ids=['the file is there', 'it is not'])
+def test_on_the_processor_alone_it_is_left_out(networks, monkeypatch, tmp_path, second, caplog, there):
+    """A Docker image has no file: nobody is to be warned of a missing one that would not be used."""
     networks()
     alone = without_it(monkeypatch, tmp_path, second)
     cfg = second(TRACTOR, smoke_extras_on_cpu=MLConfig.smoke_extras_on_cpu)
+    if not there:
+        second.weights.unlink()
     _forbid(monkeypatch)
     caplog.clear()
     with caplog.at_level('INFO', logger='asg.ml'):
