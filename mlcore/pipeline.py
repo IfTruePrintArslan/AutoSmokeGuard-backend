@@ -870,6 +870,8 @@ def _analyze_media(
 
     def discard_pass() -> None:
         """Delete the files written so far, before the media is done again from the start."""
+        if smoke_gate.motion is not None:
+            frames.close()      # with the frames it has read ahead
         _remove_written_artifacts(all_vehicles + unidentified, out_root)
         if helper_vehicles is not None:
             _remove_written_artifacts(helper_vehicles.records(), out_root)

@@ -6,8 +6,6 @@ Only the networks are scripted (``ScriptedNetworks``, and ``ScriptedReader`` for
 the pictures the reader is asked with are made by the run itself, from a clip that moves.
 What the reader does with them is in ``test_smoke_motion.py``.
 """
-import threading
-
 import numpy as np
 import pytest
 
@@ -46,6 +44,7 @@ from .test_smoke_motion import (  # noqa: F401  (fixtures)
     pan,
     settled,
     stream,
+    threads,
 )
 
 ONE_FRAME = {'used': False, 'reason': 'a single frame has no motion'}
@@ -323,6 +322,7 @@ def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, ste
 
     monkeypatch.setattr(smoke_motion, step, fails)
     result = run([SMOKING] * 8, ScriptedReader())
+    assert settled(threads, 0) == 0, 'the pass that failed is over'
     assert result['smoke_source']['status'] == source and result['total_smoke'] == 8
     assert ('(MemoryError)' in result['smoke_source']['reason']) == (source != 'smoke_map')
 
@@ -332,15 +332,13 @@ class Cancelled(BaseException):
 
 
 def test_a_cancelled_run_leaves_no_thread_behind(run):
-    before = threading.active_count()
-
     def cancel(percent, _stage):
         if percent > 40:
             raise Cancelled
 
     with pytest.raises(Cancelled):
         run([SMOKING] * 12, ScriptedReader(), progress=cancel)
-    assert settled(threading.active_count, before) == before
+    assert settled(threads, 0) == 0
 
 
 # --------------------------------------------------------------------------- #

@@ -240,6 +240,11 @@ def settled(count, limit):
     return count()
 
 
+def threads():
+    """How many of the reader's threads there are."""
+    return sum(thread.name.startswith('asg-motion') for thread in threading.enumerate())
+
+
 @pytest.fixture
 def steps(monkeypatch):
     """The pairs of small grey pictures whose homography was measured."""
@@ -362,12 +367,13 @@ def test_a_step_that_could_not_be_measured_is_measured_again(monkeypatch):
 
 
 def test_a_run_that_stops_early_leaves_no_thread_behind():
-    before, motion = threading.active_count(), VideoMotion(Looking())
+    motion = VideoMotion(Looking())
     frames = motion.follow(stream(pan(12, 180, 320)))
     next(frames)
     pictures(motion)
+    assert threads() == 1
     frames.close()
-    assert settled(threading.active_count, before) == before
+    assert settled(threads, 0) == 0
 
 
 # --------------------------------------------------------------------------- #
