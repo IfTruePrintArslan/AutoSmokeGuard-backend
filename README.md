@@ -812,12 +812,13 @@ was judged by the others.
   smoke), with a map on every sampled frame, 0.5 finds 75, with 5 false alarms; 0.25 finds
   no more and has 9; 0.75 finds 67, with 2. With a map on every other frame (CPU) these are
   74 with 6, 76 with 9 and 67 with 3.
-- **If it fails during a run** (for example a GPU out-of-memory error, in the map or in the
-  motion reader), the frame gets a second try. If that fails too, the whole file is analysed
-  again with the next detector, exactly as if there were no map: with that detector's own rule
-  and vehicle detector, and without anything the first pass had found or written. The reason in
-  `smoke_source` names the error and the frame. The progress stands still until the second pass
-  has caught up.
+- **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a second
+  try. If that fails too, the whole file is analysed again with the next detector, exactly as if
+  there were no map: with that detector's own rule and vehicle detector, and without anything the
+  first pass had found or written. The reason in `smoke_source` names the error and the frame. The
+  progress stands still until the second pass has caught up. If the error came from the motion
+  reader, at least once, the map is kept: the file is analysed again with the map alone, and
+  `motion_reader` says why.
 
 **Weights.** The backbone (86 MB) is not in the repository: the launcher (phase "ML
 assets — smoke map backbone"), the Docker build (`--build-arg FETCH_SMOKE_MAP=0` to

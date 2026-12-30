@@ -394,12 +394,17 @@ class MotionReader:
         return self.corrected(grid, self.look(small, "frame"), self.look(motion, "motion"))
 
 
+class ReaderFailed(Exception):
+    """The motion reader failed on a map that was there.  ``__cause__`` is the error itself."""
+
+
 class VideoMotion:
     """The motion reader on one video.
 
     The sampled frames go through :meth:`follow`; :meth:`correct` then corrects the map of the
     frame that was handed out last.  Whatever goes wrong on the way is raised there, where the run
-    knows what to do when a map fails, and not in its loop over the frames.
+    knows what to do when a map fails, and not in its loop over the frames.  It is a
+    :class:`ReaderFailed`, unless the map itself failed.
     """
 
     def __init__(self, reader: MotionReader, least: float = 0.0, early: bool = False) -> None:
@@ -483,12 +488,18 @@ class VideoMotion:
         """The smoke map of the frame in hand, corrected if it shows anything.
 
         *predict* makes it, unless it was started early; in a second try it does so in any case.
+
+        Raises:
+            ReaderFailed: The map could be made, but not corrected.
         """
         started = self._started.pop(self._number, None)
         grid = predict() if started is None else smoke_map.finish_map(started)
         read = bool(grid.max() >= self.least)
         if read:
-            grid = self._read(grid)
+            try:
+                grid = self._read(grid)
+            except Exception as exc:  # noqa: BLE001 - whatever it is, the map is good without it
+                raise ReaderFailed(type(exc).__name__) from exc
         self._maps[self._number] = read
         if self._next is not None:
             self._start(*self._next)

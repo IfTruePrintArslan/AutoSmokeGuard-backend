@@ -28,6 +28,7 @@ from mlcore.smoke_motion import (
     MotionHead,
     MotionReader,
     PictureSettings,
+    ReaderFailed,
     VideoMotion,
     load_motion_reader,
     motion_reader_status,
@@ -319,12 +320,15 @@ def test_a_second_try_starts_from_the_beginning(failing):
     def corrected():
         return motion.correct(lambda: reader.note('map') or a_map())
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError if failing == 'map' else ReaderFailed) as caught:
         corrected()
+    error = caught.value if failing == 'map' else caught.value.__cause__
+    assert type(error) is RuntimeError and str(error) == 'out of memory', 'and it says whose it is'
     reader.log.clear()
     assert_same_pictures([corrected()], reference.pictures(raw)[2:3])
     assert reader.log == ['map', 'frame 2', 'motion 2', 'correction']
     assert motion.counts == {'frames': 1, 'frames_read': 1}, 'a frame, not a try'
+    frames.close()                  # the error holds on to it, and it to its thread
 
 
 @pytest.fixture
@@ -409,7 +413,7 @@ def test_an_error_is_raised_where_the_map_is_asked_for_and_a_second_try_can_help
     motion, got = VideoMotion(Looking()), []
     for i, _frame in enumerate(motion.follow(stream(raw))):
         if i == 2:
-            with pytest.raises(cv2.error):
+            with pytest.raises(ReaderFailed):
                 pictures(motion)
         got.append(pictures(motion))
     assert_same_pictures(got, reference.pictures(raw))
@@ -428,7 +432,7 @@ def test_a_step_that_could_not_be_measured_is_measured_again(monkeypatch):
     motion, got = VideoMotion(Looking()), []
     for i, _frame in enumerate(motion.follow(stream(raw))):
         if i == 0:
-            with pytest.raises(cv2.error):
+            with pytest.raises(ReaderFailed):
                 pictures(motion)
         got.append(pictures(motion))
     assert_same_pictures(got, reference.pictures(raw))
@@ -465,7 +469,7 @@ def test_an_error_while_the_program_ends_is_still_one_of_its_own_frame(monkeypat
         if t < 2:
             assert pictures(motion)[0].tobytes() == want[t][0].tobytes(), 'whose motion needs none of the last frame'
         else:
-            with pytest.raises(ZeroDivisionError):
+            with pytest.raises(ReaderFailed):
                 pictures(motion)
     assert came == 8
 

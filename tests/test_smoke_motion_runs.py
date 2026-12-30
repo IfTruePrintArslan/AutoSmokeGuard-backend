@@ -36,6 +36,7 @@ from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     photo_networks,
     run_photo,
 )
+from .test_smoke_map_gate import files as written
 from .test_smoke_map_rule import map_of
 from .test_smoke_motion import (  # noqa: F401  (fixtures)
     CONSTANTS,
@@ -315,26 +316,39 @@ def test_the_settings_stay_probabilities(name):
 # errors
 # --------------------------------------------------------------------------- #
 class Failing(ScriptedReader):
-    """The first *times* it is asked for the frame *bad* it fails; :meth:`map` has to be the run's smoke map."""
+    """On the frame *bad* one try after the other fails in these *places*, as long as there are any.
 
-    def __init__(self, bad, times):
+    ``'reader'``: in the heads; ``'map'``: before they are asked.  :meth:`map` has to be the smoke map of the run.
+    """
+
+    def __init__(self, bad, *places, grid=ScriptedNetworks.grid):
         super().__init__()
-        self.bad, self.times, self.frame = bad, times, None
+        self.bad, self.places, self.grid, self.frame = bad, list(places), grid, None
+
+    def fail(self, place, error):
+        if self.frame == self.bad and self.places[:1] == [place]:
+            self.places.pop(0)
+            raise error('MPS backend out of memory')
 
     def map(self, raw):
         self.frame = ScriptedNetworks.index(raw)
-        return ScriptedNetworks.grid(raw)
+        self.fail('map', RuntimeError)
+        return self.grid(raw)
 
     def corrected(self, grid, _frame, _motion):
         self.asked.append(self.frame)
-        if self.frame == self.bad and self.asked.count(self.bad) <= self.times:
-            raise RuntimeError('MPS backend out of memory')
+        self.fail('reader', MemoryError)
         return grid
+
+
+def gave_up(frame, error='MemoryError'):
+    """What the result says of a reader that failed on this frame."""
+    return {'used': False, 'reason': f'failed during the run ({error}) at frame {5 * frame}, twice'}
 
 
 @pytest.mark.parametrize('bad', [0, 3, 7])
 def test_a_frame_the_reader_fails_on_gets_a_second_try(run, bad):
-    reader = Failing(bad, times=1)
+    reader = Failing(bad, 'reader')
     result, fine = run([SMOKING] * 8, reader, grid=reader.map), run([SMOKING] * 8, ScriptedReader(), 'fine')
     assert findings(result) == findings(fine) and result['total_smoke'] == 8
     assert reader.asked == sorted([*range(8), bad])
@@ -359,24 +373,64 @@ def test_an_error_behind_the_map_never_mixes_up_the_maps(run, monkeypatch):
 
 
 @pytest.mark.parametrize('bad', [0, 3, 7])
-def test_after_two_failures_the_file_is_analysed_without_the_map(run, networks, tmp_path, bad):  # noqa: F811
-    """As when the map itself fails: the result is that of the next smoke source, and nothing else is left over."""
-    reader = Failing(bad, times=2)
+def test_after_two_failures_the_map_works_alone_from_the_first_frame_on(run, passes, tmp_path, bad):  # noqa: F811
+    """As if there were no reader: with the lines of the plain map, and nothing else is left over."""
+    clip = [smoke_of(0.65)] * 8                 # enough on a plain map, too little on a corrected one
+    alone = run(clip, name='alone', grid=map_of, smoke_motion=False, **LINES)
+    reader = Failing(bad, *['reader'] * 100, grid=map_of)
+    passes.clear()
+    result = run(clip, reader, grid=reader.map, **LINES)
+    assert passes == [8, 8] and reader.asked == [*range(bad + 1), bad], 'and is not asked any more'
+    assert alone['total_smoke'] == 8 == result['total_smoke']
+    assert result['smoke_source'] == {**alone['smoke_source'], 'motion_reader': gave_up(bad)}
+    assert findings(result, 'smoke_source', 'smoke_detector') == findings(alone, 'smoke_source', 'smoke_detector')
+    assert written(tmp_path / 'out') == written(tmp_path / 'alone')
+
+
+@pytest.mark.parametrize('bad', [0, 3, 7])
+def test_after_two_failures_of_the_map_itself_the_file_is_analysed_without_it(run, tmp_path, bad):
+    """The result is that of the next smoke source, as without the reader."""
+    reader = Failing(bad, 'map', 'map')
     result = run([SMOKING] * 8, reader, grid=reader.map)
     before = run([SMOKING] * 8, name='before', smoke_source='cver')
     assert result['smoke_source'] == {**before['smoke_source'], 'reason': (
         f'smoke map not used: it failed during the run (RuntimeError) at frame {5 * bad}, twice; '
         'the whole file was analysed again')}
     assert findings(result, 'smoke_source', 'smoke_detector') == findings(before, 'smoke_source', 'smoke_detector')
-    names = [sorted(p.relative_to(tmp_path / out).as_posix() for p in (tmp_path / out).rglob('*') if p.is_file())
-             for out in ('out', 'before')]
-    assert names[0] == names[1]
+    assert written(tmp_path / 'out') == written(tmp_path / 'before')
 
 
-@pytest.mark.parametrize('times, source', [(1, 'smoke_map'), (2, 'dbnet_confirmed')])
-@pytest.mark.parametrize('step', ['_frame_picture', '_motion_picture', '_homography'])
-def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, step, times, source):
-    """Also one on the other thread: the frame gets a second try, and then the file the next source."""
+@pytest.mark.parametrize('places, status, reader, count', [
+    (['reader'], 'smoke_map', used(8), 1),
+    (['map'], 'smoke_map', used(8), 1),
+    (['reader', 'map'], 'smoke_map', gave_up(3), 2),            # one of the two was not the map's fault
+    (['map', 'reader'], 'smoke_map', gave_up(3), 2),
+    (['reader', 'reader', 'map'], 'smoke_map', gave_up(3), 2),
+    (['map', 'map'], 'dbnet_confirmed', None, 3),               # the gate asks itself for what comes after the map
+    (['reader', 'reader', 'map', 'map'], 'dbnet_confirmed', None, 4)])
+def test_only_a_map_that_fails_by_itself_twice_is_given_up(run, passes, places, status, reader, count):  # noqa: F811
+    failing = Failing(3, *places)
+    result = run([SMOKING] * 8, failing, grid=failing.map)
+    assert failing.places == [] and passes == [8] * count
+    assert result['smoke_source']['status'] == status and result['smoke_source'].get('motion_reader') == reader
+    assert result['total_smoke'] == 8
+
+
+def test_the_log_says_that_it_was_the_reader(run, caplog):
+    reader = Failing(3, 'reader', 'reader')
+    with caplog.at_level('WARNING', logger='asg.ml'):
+        run([SMOKING] * 8, reader, grid=reader.map)
+    assert [record.getMessage() for record in caplog.records] == [
+        f'Smoke source (the motion reader) failed on sampled frame 3 (MemoryError); {step}.' for step in (
+            'it gets a second try', 'the whole file is analysed again with the smoke map alone')]
+
+
+@pytest.mark.parametrize('step, times, frame', [
+    ('_frame_picture', 1, None), ('_motion_picture', 1, None), ('_homography', 1, None),
+    ('_frame_picture', 2, 3), ('_motion_picture', 2, 3), ('_homography', 2, 0),
+    ('_small', 1, 0)])                          # made once, for all the frames around it
+def test_an_error_in_the_pictures_is_one_of_the_reader(run, monkeypatch, step, times, frame):
+    """Also one on the other thread.  *frame*: the one it gives up on."""
     original, calls = getattr(smoke_motion, step), []
 
     def fails(*args):
@@ -387,9 +441,9 @@ def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, ste
 
     monkeypatch.setattr(smoke_motion, step, fails)
     result = run([SMOKING] * 8, ScriptedReader())
-    assert settled(threads, 0) == 0, 'the pass that failed is over'
-    assert result['smoke_source']['status'] == source and result['total_smoke'] == 8
-    assert ('(MemoryError)' in result['smoke_source']['reason']) == (source != 'smoke_map')
+    assert settled(threads, 0) == 0, 'a pass that failed is over'
+    assert result['smoke_source']['status'] == 'smoke_map' and result['total_smoke'] == 8
+    assert result['smoke_source']['motion_reader'] == (used(8) if frame is None else gave_up(frame))
 
 
 @pytest.mark.parametrize('device', ['mps', 'cpu'])
