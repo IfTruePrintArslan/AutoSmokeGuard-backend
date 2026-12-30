@@ -475,7 +475,7 @@ second network has to confirm its regions.
 
 **In a video the map is corrected by what moves** before anything else happens to it: the
 *motion reader*, `mlcore/smoke_motion.py`. Faint exhaust smoke hardly shows in a single
-frame, but it moves, and the road behind it does not. For every sampled frame
+frame, but it moves, and the road behind it does not. For a sampled frame
 
 - up to five sampled frames before it and five after it are laid onto it. Homographies from
   tracked corners take out what the camera did, and nothing from behind a cut takes part. The
@@ -484,6 +484,10 @@ frame, but it moves, and the road behind it does not. For every sampled frame
 - five small heads trained for this project look at the frame and at its motion picture,
   both about 512 px on the long side, through the same frozen transformer. Each turns that and
   the map into a correction for every patch, in logits, and their mean corrects the map.
+
+It does so where there is a trace to go by: a map without a patch of P ≥ 0.03
+(`smoke_motion_min_map`; 0: every map is read) stays as it is, far from having a region. Its
+frame costs hardly any time then, and still is a neighbour of the frames around it.
 
 Without neighbours there is no motion. A frame with fewer than three of them (in a video of up
 to three sampled frames, or between two cuts that lie close together) has a plain grey motion
@@ -766,9 +770,10 @@ the log. The backbone is under the **DINOv3 License**, not an open-source licenc
 "smoke_map" | "dbnet_confirmed" | "still_image" | "fallback" | "off", "detector",
 "reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"` and
 `"motion_reader": {"used", "reason"}`, where the reason says why it did not correct the map
-(`a single frame has no motion` in a photo); the worker stores it in the run's `_runtime`
-stash and the PDF report prints it. When a file is missing or refused, the reason ends in
-`smoke map not used: <why>`. In the same way
+(`a single frame has no motion` in a photo). If it was used, `"frames"` there is the number of
+maps and `"frames_read"` how many of them had a trace for it to look at. The worker stores
+`smoke_source` in the run's `_runtime` stash and the PDF report prints it. When a file is
+missing or refused, the reason ends in `smoke map not used: <why>`. In the same way
 `["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id into
 `settings_snapshot.model`, which the report prints. `python -m
 mlcore.smoke_cver` prints the decision; the launcher relays it (`smoke detector: smoke

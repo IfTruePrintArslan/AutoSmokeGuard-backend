@@ -48,7 +48,6 @@ from .test_smoke_motion import (  # noqa: F401  (fixtures)
     stream,
 )
 
-USED, OFF = {'used': True, 'reason': ''}, {'used': False, 'reason': 'switched off'}
 ONE_FRAME = {'used': False, 'reason': 'a single frame has no motion'}
 SMOKING, CLEAN = ([CAR_ROW], [CAR_SMOKE]), ([CAR_ROW], [])
 #: The strength that smoke needs, of a vehicle and without one: on the plain map and on the corrected one.
@@ -56,6 +55,16 @@ LINES = {'smoke_map_min_strength': 0.5, 'smoke_map_unowned_min_strength': 0.6,
          'smoke_motion_min_strength': 0.8, 'smoke_motion_unowned_min_strength': 0.9}
 SWAPPED = dict(zip(LINES, [0.8, 0.9, 0.5, 0.6]))
 SAME = dict.fromkeys(LINES, 0.7)
+
+
+def used(frames_read, frames=None):
+    """What the result says of the reader when it was there for *frames* maps and read *frames_read* of them."""
+    return {'used': True, 'reason': '', 'frames': frames_read if frames is None else frames, 'frames_read': frames_read}
+
+
+def smoke_of(strength):
+    """A frame with a car and smoke of this P behind it (``map_of``)."""
+    return [CAR_ROW], [(*CAR_SMOKE, strength)]
 
 
 class ScriptedReader:
@@ -95,20 +104,25 @@ def run(networks, monkeypatch, tmp_path):  # noqa: F811
     return analyse
 
 
+@pytest.fixture
+def maps(monkeypatch):
+    """The maps that the regions of a run are taken from."""
+    seen, original = [], smoke_cver.block_regions
+    monkeypatch.setattr(smoke_cver, 'block_regions', lambda grid, *a: seen.append(grid) or original(grid, *a))
+    return seen
+
+
 # --------------------------------------------------------------------------- #
 # a video
 # --------------------------------------------------------------------------- #
 def test_smoke_that_only_the_reader_sees_is_an_alarm_and_smoke_it_takes_away_is_none(run):
-    smoke = np.zeros((15, 20), np.float32)
-    x0, y0, x1, y1 = CAR_SMOKE
-    smoke[y0 // 16:y1 // 16, x0 // 16:x1 // 16] = 0.95
-    found = run([CLEAN] * 8, ScriptedReader(lambda grid: smoke))
+    found = run([smoke_of(0.05)] * 8, ScriptedReader(lambda grid: 19 * grid), grid=map_of)
     assert found['total_smoke'] == 8 and found['vehicles'][0]['smoke']['confidence'] == pytest.approx(0.95)
     assert found['smoke_source'] == {
         'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
-        'smoke_map_stride': 1, 'motion_reader': USED}
+        'smoke_map_stride': 1, 'motion_reader': used(8)}
     gone = run([SMOKING] * 8, ScriptedReader(np.zeros_like), 'gone')
-    assert gone['total_smoke'] == 0 and gone['smoke_source']['motion_reader'] == USED
+    assert gone['total_smoke'] == 0 and gone['smoke_source']['motion_reader'] == used(8)
     assert run([SMOKING] * 8, name='alone', smoke_motion=False)['total_smoke'] == 8
 
 
@@ -116,27 +130,49 @@ def test_smoke_that_only_the_reader_sees_is_an_alarm_and_smoke_it_takes_away_is_
 def test_every_map_is_corrected_with_the_pictures_of_its_own_frame(run, device, stride):
     """Where the map runs on every other frame the motion still comes from all of them."""
     reader = ScriptedReader()
-    result = run([SMOKING if i % 3 else CLEAN for i in range(13)], reader, device=device)
+    result = run([SMOKING if i % 3 else CLEAN for i in range(13)], reader, device=device, smoke_motion_min_map=0)
     assert result['frames_processed'] == 13 and result['smoke_source']['smoke_map_stride'] == stride
     assert_same_pictures([asked[1:] for asked in reader.asked], reference.pictures(run.raw)[::stride])
     for i, (grid, _small, _motion) in zip(range(0, 13, stride), reader.asked, strict=True):
         np.testing.assert_array_equal(grid, ScriptedNetworks.grid(run.raw[i]))
 
 
+@pytest.mark.parametrize('limit, read', [({}, [1, 3, 5, 7]), ({'smoke_motion_min_map': 0.02}, range(8)),
+                                         ({'smoke_motion_min_map': 0}, range(8))])
+def test_a_map_that_shows_next_to_nothing_is_not_read(run, maps, limit, read):
+    """Just below the limit it stays as it is, just above it is corrected with the pictures of all frames around."""
+    reader = ScriptedReader(lambda grid: 19 * grid)
+    result = run([smoke_of(0.0301 if i % 2 else 0.0299) for i in range(8)], reader, grid=map_of, **limit)
+    assert len(maps) == 8
+    for i, (raw, grid) in enumerate(zip(run.raw, maps)):
+        np.testing.assert_array_equal(grid, map_of(raw) * (19 if i in read else 1))
+    assert_same_pictures([asked[1:] for asked in reader.asked], [reference.pictures(run.raw)[i] for i in read])
+    assert result['smoke_source']['motion_reader'] == used(len(read), 8)
+
+
 @pytest.mark.parametrize('clip', [[SMOKING] * 8, [([], [CAR_SMOKE])] * 8, [CLEAN] * 8])
 def test_a_reader_that_changes_nothing_changes_nothing(run, clip):
     """Frames, times and results are those of a run without it, although it looks at frames ahead."""
-    with_it = run(clip, ScriptedReader(), 'with', **SAME)
+    with_it = run(clip, ScriptedReader(), 'with', smoke_motion_min_map=0, **SAME)
     without = run(clip, name='without', smoke_motion=False, **SAME)
     assert findings(with_it, 'smoke_source') == findings(without, 'smoke_source')
-    assert with_it['smoke_source'] == {**without['smoke_source'], 'motion_reader': USED}
+    assert with_it['smoke_source'] == {**without['smoke_source'], 'motion_reader': used(8)}
 
 
-def test_the_whole_chain_with_small_networks(motion_files, monkeypatch, tmp_path):  # noqa: F811
+def test_a_clip_without_a_trace_of_smoke_is_never_read(run, monkeypatch):
+    """What moves in it is not even measured, and the result is that of the map alone."""
+    clip = [smoke_of(0.029)] * 8
+    without = run(clip, name='without', grid=map_of, smoke_motion=False, **SAME)
+    monkeypatch.setattr(smoke_motion, '_homography', must_not_run)
+    monkeypatch.setattr(ScriptedReader, 'look', must_not_run)
+    result = run(clip, ScriptedReader(), 'with', grid=map_of, **SAME)
+    assert findings(result, 'smoke_source') == findings(without, 'smoke_source')
+    assert result['smoke_source'] == {**without['smoke_source'], 'motion_reader': used(0, 8)}
+
+
+def test_the_whole_chain_with_small_networks(motion_files, maps, monkeypatch, tmp_path):  # noqa: F811
     """What the regions are taken from is the map of the training code, corrected by the training code."""
     path, net = motion_files(motion_file((4, 5)))
-    seen, original = [], smoke_cver.block_regions
-    monkeypatch.setattr(smoke_cver, 'block_regions', lambda grid, *a: seen.append(grid) or original(grid, *a))
     clip, raw = scripted_clip(monkeypatch, tmp_path, [CLEAN] * 7), pan(7, 240, 320)
     for picture in raw:
         picture[0, 0, 0] = 0
@@ -144,8 +180,8 @@ def test_the_whole_chain_with_small_networks(motion_files, monkeypatch, tmp_path
     result = P.analyze_media(clip, tmp_path / 'out', config(
         smoke_motion=True, smoke_motion_weights=str(path), smoke_map_stride='1',
         smoke_map_backbone=str(tmp_path / 'backbone.safetensors'), smoke_map_head=str(tmp_path / 'head.pt')))
-    assert result['smoke_source']['motion_reader'] == USED and len(seen) == 7
-    for grid, picture, (small, motion) in zip(seen, raw, reference.pictures(raw)):
+    assert result['smoke_source']['motion_reader'] == used(7) and len(maps) == 7
+    for grid, picture, (small, motion) in zip(maps, raw, reference.pictures(raw)):
         want = by_the_training_code(net, (4, 5), predict_map(net, picture, CPU), small, motion)
         np.testing.assert_allclose(grid, want, atol=1e-3)
 
@@ -160,7 +196,7 @@ def test_a_photo_and_a_video_of_one_frame_have_no_motion(photo_networks, run, mo
 
 
 @pytest.mark.parametrize('promised, yielded, counts, motion', [
-    (1, 8, [1, None], USED), (8, 1, [8, 1], ONE_FRAME), (None, 8, [None], USED)])
+    (1, 8, [1, None], used(8)), (8, 1, [8, 1], ONE_FRAME), (None, 8, [None], used(8))])
 def test_a_wrong_number_of_frames_is_put_right(run, monkeypatch, passes,  # noqa: F811
                                                promised, yielded, counts, motion):
     """Also where photos and videos are judged alike, because only a video has motion."""
@@ -198,21 +234,22 @@ def test_without_the_reader_the_map_works_alone_and_the_run_says_why_once(
 # how strong the smoke must be
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize('lines', [LINES, SWAPPED], ids=['higher', 'lower'])
-@pytest.mark.parametrize('used', [True, False], ids=['corrected', 'reader missing'])
+@pytest.mark.parametrize('corrected', [True, False], ids=['corrected', 'reader missing'])
 @pytest.mark.parametrize('vehicles, name', [([CAR_ROW], 'smoke_{}_min_strength'),
                                             ([], 'smoke_{}_unowned_min_strength')], ids=['vehicle', 'no vehicle'])
-def test_a_corrected_map_has_lines_of_its_own(run, tmp_path, lines, used, vehicles, name):
+def test_a_corrected_map_has_lines_of_its_own(run, tmp_path, lines, corrected, vehicles, name):
     """They take the place of the map's own, whichever are higher, and only where the reader works."""
-    line = lines[name.format('motion' if used else 'map')]
+    line = lines[name.format('motion' if corrected else 'map')]
     settings = {'grid': map_of, 'smoke_motion_weights': str(tmp_path / 'none.pt'), **lines}
     for strength in (line - 0.05, line + 0.05):
-        result = run([(vehicles, [(*CAR_SMOKE, strength)])] * 8, ScriptedReader() if used else None,
+        result = run([(vehicles, [(*CAR_SMOKE, strength)])] * 8, ScriptedReader() if corrected else None,
                      f'out {strength}', **settings)
-        assert result['smoke_source']['motion_reader']['used'] is used
+        assert result['smoke_source']['motion_reader']['used'] is corrected
         assert result['total_smoke'] == (8 if strength > line else 0)
         rule = result['smoke_persistence']
         assert (rule['rule']['min_strength'], rule['unidentified']['min_strength']) == tuple(
-            lines[f'smoke_{"motion" if used else "map"}_{which}'] for which in ('min_strength', 'unowned_min_strength'))
+            lines[f'smoke_{"motion" if corrected else "map"}_{which}']
+            for which in ('min_strength', 'unowned_min_strength'))
 
 
 def test_a_line_of_zero_for_smoke_without_a_vehicle_switches_it_off_where_it_counts(run):
@@ -222,9 +259,10 @@ def test_a_line_of_zero_for_smoke_without_a_vehicle_switches_it_off_where_it_cou
     assert run(clip, ScriptedReader(), 'on', smoke_map_unowned_min_strength=0)['total_smoke'] == 8
 
 
-def test_the_settings_of_the_lines():
-    cfg = MLConfig(smoke_motion_min_strength=7, smoke_motion_unowned_min_strength=-1).validate()
-    assert (cfg.smoke_motion_min_strength, cfg.smoke_motion_unowned_min_strength) == (0.999, 0.0)
+@pytest.mark.parametrize('name', ['smoke_motion_min_strength', 'smoke_motion_unowned_min_strength',
+                                  'smoke_motion_min_map'])
+def test_the_settings_stay_probabilities(name):
+    assert [getattr(MLConfig(**{name: value}).validate(), name) for value in (-1, 0, 0.4, 7)] == [0, 0, 0.4, 0.999]
 
 
 # --------------------------------------------------------------------------- #
@@ -271,11 +309,10 @@ def test_after_two_failures_the_file_is_analysed_without_the_map(run, networks, 
     assert names[0] == names[1]
 
 
-@pytest.mark.parametrize('step, times, source', [('_motion_picture', 1, 'smoke_map'),
-                                                 ('_motion_picture', 2, 'dbnet_confirmed'),
-                                                 ('_homography', 1, 'dbnet_confirmed')])
+@pytest.mark.parametrize('times, source', [(1, 'smoke_map'), (2, 'dbnet_confirmed')])
+@pytest.mark.parametrize('step', ['_frame_picture', '_motion_picture', '_homography'])
 def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, step, times, source):
-    """It happens on another thread, before the map is asked for.  A step between two frames is measured once."""
+    """Also one on the other thread: the frame gets a second try, and then the file the next source."""
     original, calls = getattr(smoke_motion, step), []
 
     def fails(*args):
@@ -284,7 +321,6 @@ def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, ste
             raise MemoryError
         return original(*args)
 
-    # The fourth picture is that of frame 3, on the run's own thread the second time.
     monkeypatch.setattr(smoke_motion, step, fails)
     result = run([SMOKING] * 8, ScriptedReader())
     assert result['smoke_source']['status'] == source and result['total_smoke'] == 8
@@ -330,7 +366,7 @@ def test_warm_up_loads_it(networks, monkeypatch):  # noqa: F811
     monkeypatch.setattr(P.VehicleDetector, 'warmup', lambda self: True)
     monkeypatch.setattr(P.SmokeSegmenter, 'warmup', lambda self: True, raising=False)
     monkeypatch.setattr(P.SmokeSegmenter, 'mode', 'unet', raising=False)
-    assert P.warmup(config(smoke_motion=True))['smoke_source']['motion_reader'] == USED
+    assert P.warmup(config(smoke_motion=True))['smoke_source']['motion_reader'] == used(0)
     assert loaded == [('map', CPU)]
 
 
