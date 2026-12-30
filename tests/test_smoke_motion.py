@@ -328,10 +328,11 @@ def test_a_second_try_starts_from_the_beginning(failing):
 
 @pytest.fixture
 def early(monkeypatch):
-    """The maps of a clip of four frames, started early but for those in *failing* and each asked for so many times.
+    """The maps of a clip of four frames, started early and each asked for so many times.
 
     What was started for frame ``t`` counts as ``t``, a map that was only made when it was asked for as 9.
-    ``early.log`` has the order of things.
+    Those in *failing* cannot be started, those in *broken* turn out not to be finite.  ``early.log`` has
+    the order of things.
     """
     raw, reader = pan(4, 180, 320), Looking()
     reader.net = SimpleNamespace(fit=lambda picture: f'frame {number(picture)} at the size of the map')
@@ -340,7 +341,13 @@ def early(monkeypatch):
     def number(picture):
         return next(t for t, known in enumerate(raw) if known is picture)
 
-    def run(asked=(1, 1, 1, 1), failing=()):
+    def ask(motion):
+        try:
+            return round(10 * float(motion.correct(lambda: a_map(0.9)).max()))
+        except FloatingPointError:
+            return 'not finite'
+
+    def run(asked=(1, 1, 1, 1), failing=(), broken=()):
         run.log = []
 
         def start_map(net, picture, device):
@@ -350,13 +357,14 @@ def early(monkeypatch):
             run.log.append(f'start {t}')
             if int(t) in failing:
                 raise RuntimeError('out of memory')
-            return torch.from_numpy(a_map(int(t) / 10))
+            return torch.from_numpy(a_map(np.nan if int(t) in broken else int(t) / 10))
 
         monkeypatch.setattr(smoke_map, 'start_map', start_map)
         motion, got = VideoMotion(reader, least=10, early=True), []             # none of the maps is read
         for t, _frame in enumerate(motion.follow(stream(raw))):
             run.log.append(f'frame {t}')
-            got.append([round(10 * float(motion.correct(lambda: a_map(0.9)).max())) for _ in range(asked[t])])
+            got.append([ask(motion) for _ in range(asked[t])])
+            run.log.append(f'results {t}')
         return got
 
     return run
@@ -365,13 +373,20 @@ def early(monkeypatch):
 def test_the_next_map_is_started_as_soon_as_one_is_finished(early):
     """A GPU makes it while the processor is busy with the results and with the next frame."""
     assert early() == [[0], [1], [2], [3]]
-    assert early.log == ['start 0', 'frame 0', 'start 1', 'frame 1', 'start 2', 'frame 2', 'start 3', 'frame 3']
+    assert early.log == ['start 0', 'frame 0', 'start 1', 'results 0', 'frame 1', 'start 2', 'results 1',
+                         'frame 2', 'start 3', 'results 2', 'frame 3', 'results 3']
 
 
 def test_a_started_map_is_for_its_own_frame_only(early):
     """One can be asked for twice, after an error in what comes behind the map, or not at all."""
     assert early(asked=(2, 0, 1, 1)) == [[0, 9], [], [2], [3]]
-    assert early.log == ['start 0', 'frame 0', 'start 1', 'frame 1', 'start 2', 'frame 2', 'start 3', 'frame 3']
+    assert early.log == ['start 0', 'frame 0', 'start 1', 'results 0', 'frame 1', 'results 1',
+                         'start 2', 'frame 2', 'start 3', 'results 2', 'frame 3', 'results 3']
+
+
+def test_a_second_try_makes_the_map_anew(early):
+    """What was started early has failed, and would fail again."""
+    assert early(asked=(1, 2, 1, 1), broken=[1]) == [[0], ['not finite', 9], [2], [3]]
 
 
 def test_a_map_that_cannot_be_started_is_made_when_it_is_asked_for(early):
