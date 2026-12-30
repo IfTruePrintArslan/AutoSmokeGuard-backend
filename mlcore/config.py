@@ -291,7 +291,8 @@ class MLConfig:
     smoke_map_stride: str = "auto"
     #: Correct the map of a video by what moves between its sampled frames
     #: (:mod:`mlcore.smoke_motion`), and the weight file for it, sha256-pinned
-    #: (``SMOKE_MOTION_SHA256``; ``None``: the one of the source tree).  A photo has no motion.
+    #: (``SMOKE_MOTION_SHA256``; ``None``: the one of the source tree).  A photo has no motion, and on a
+    #: machine without a GPU ``smoke_extras_on_cpu`` below has to be on as well.
     smoke_motion: bool = True
     smoke_motion_weights: str | None = None
     #: It takes time, so it reads only the frames whose map has a patch of at least this P(smoke).
@@ -305,9 +306,14 @@ class MLConfig:
     smoke_map_yolo_weights: str | None = None
     #: Second vehicle detector of a video on the smoke map, for the vehicles the first has no class for.
     #: ``None``: ``yolo26l_objects365.pt`` in ``ml_assets``; ``""``: none.  It is asked for boxes from
-    #: ``smoke_map_second_conf`` on, or from 0.10 below ``conf_threshold`` if that is more.
+    #: ``smoke_map_second_conf`` on.  At a ``conf_threshold`` above 0.35 its boxes are listed from the
+    #: threshold on, and those under it are helper boxes.
     smoke_map_second_weights: str | None = None
     smoke_map_second_conf: float = 0.25
+    #: On a machine without a GPU the second vehicle detector and the motion reader are left out, because
+    #: with them a video takes about twice as long there; ``True``: they run there too.
+    #: ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
+    smoke_extras_on_cpu: bool = False
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
     # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``
     # and the two for photos, ``..._photo_confirm_threshold`` and ``..._photo_unowned_threshold``),
@@ -344,7 +350,7 @@ class MLConfig:
     #: ... and this mean strength over its strongest frames, averaged as logits (over all its
     #: frames with smoke if there are fewer).  0: not asked.  A vehicle's is taken over
     #: ``smoke_map_strength_frames`` frames at every frame rate of a video.  That number and the
-    #: window are those for a ``frame_sample_rate`` of 5 or more; below 5 both grow by 5 / rate.
+    #: window, like the puff counts above, are for a ``frame_sample_rate`` of 5 or more; below 5 they grow by 5 / rate.
     #: Where only every other sampled frame has a map, a skipped one takes over its neighbour's
     #: strength, so 6 frames are 3 maps (on 59 clean long videos: 4 false alarms instead of 3).
     smoke_map_min_strength: float = 0.70
@@ -580,6 +586,11 @@ class MLConfig:
         if not self.smoke_helper_boxes:
             logger.warning("Unknown smoke_helper_boxes %r; using 'auto'.", helper_boxes)
             self.smoke_helper_boxes = "auto"
+        env_extras = os.environ.get("ASG_SMOKE_EXTRAS_ON_CPU", "").strip().lower()
+        if env_extras in _TRUTHY | _FALSEY:
+            self.smoke_extras_on_cpu = env_extras in _TRUTHY
+        elif env_extras:
+            logger.warning("Ignoring ASG_SMOKE_EXTRAS_ON_CPU=%r: not true or false.", env_extras)
         self.smoke_helper_min_conf = float(min(max(self.smoke_helper_min_conf, 0.01), self.conf_threshold))
         self.smoke_helper_confirm_min_prob = float(min(max(self.smoke_helper_confirm_min_prob, 0.01), 0.99))
         return self

@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from .config import DEFAULT_YOLO_WEIGHTS, SMOKE_MAP_SECOND_SHA256, MLConfig, device_string, get_device
-from .smoke_helpers import HELPER_VEHICLE_TYPE
+from .smoke_helpers import HELPER_VEHICLE_TYPE, MAX_VEHICLE_THRESHOLD
 from .tracking import iou
 from .weights import PinnedFile
 
@@ -41,9 +41,11 @@ SECOND_VEHICLE_CLASSES: dict[str, str] = {
     "motorcycle": "motorcycle",
     **dict.fromkeys(("machinery vehicle", "crane", "train", "tricycle", "rickshaw"), HELPER_VEHICLE_TYPE),
 }
-#: The second detector's input size, and how far under a raised vehicle threshold it is asked.
+#: The second detector's input size.
 SECOND_IMGSZ = 640
-SECOND_BELOW_THRESHOLD = 0.10
+#: Sampled frames without a vehicle of its own after which the second detector is no longer asked
+#: for that reason (``mlcore.pipeline._FrameAnalyzer._ask_source``).
+SECOND_FOLLOW_FRAMES = 2
 
 #: A helper box overlapping a kept box this much is the same vehicle (any class).
 HELPER_DUPLICATE_IOU = 0.5
@@ -372,20 +374,28 @@ class SecondVehicleDetector(VehicleDetector):
         # Full precision: in half precision, though faster, smoke moved to another vehicle on a practice clip.
         return self.classes, {"imgsz": SECOND_IMGSZ}
 
-    def find(self, frame_bgr: np.ndarray, known: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
-        """The vehicles of this frame that are not among *known*, surest first; ``None``: the model failed.
+    def find(self, frame_bgr: np.ndarray, known: list[dict[str, Any]],
+             helpers: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+        """``(vehicles, helper boxes)`` this frame has beyond *known* and *helpers*, surest first;
+        ``None``: the model failed.
 
-        One vehicle, one box: a box that is the same vehicle (:func:`_same_vehicle`) as one
-        of *known* or as a surer one of this model is left out.
+        Vehicles are its boxes from ``smoke_map_second_conf`` on, and at a vehicle threshold above
+        the default from that threshold on; those under it are helper boxes, as the first
+        detector's are.  One vehicle, one box: a box that is the same vehicle
+        (:func:`_same_vehicle`) as one of *known* or as a surer one of this model is left out, a
+        helper box also when it is the same as one of *helpers*.
         """
-        conf = max(float(self.config.smoke_map_second_conf),
-                   float(self.config.conf_threshold) - SECOND_BELOW_THRESHOLD)
+        conf = float(self.config.smoke_map_second_conf)
+        raised = float(self.config.conf_threshold)
+        listed_from = max(conf, raised) if raised > MAX_VEHICLE_THRESHOLD else conf
         failed = self.failed
         scored = self._scored(frame_bgr, conf)
         if self.failed != failed:
             return None
         found: list[dict[str, Any]] = []
-        for _score, d in scored:
-            if not any(_same_vehicle(d["bbox"], k["bbox"]) for k in (*known, *found)):
-                found.append(d)
-        return found
+        below: list[dict[str, Any]] = []
+        for score, d in scored:
+            into, others = (found, ()) if score >= listed_from else (below, helpers)
+            if not any(_same_vehicle(d["bbox"], k["bbox"]) for k in (*known, *others, *found, *below)):
+                into.append(d)
+        return found, below

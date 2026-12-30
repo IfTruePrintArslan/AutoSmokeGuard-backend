@@ -50,6 +50,7 @@ from .test_smoke_motion import (  # noqa: F401  (fixtures)
 )
 
 ONE_FRAME = {'used': False, 'reason': 'a single frame has no motion'}
+LEFT_OUT = 'left out on a machine without a GPU (smoke_extras_on_cpu)'
 SMOKING, CLEAN = ([CAR_ROW], [CAR_SMOKE]), ([CAR_ROW], [])
 #: The strength that smoke needs, of a vehicle and without one: on the plain map and on the corrected one.
 LINES = {'smoke_map_min_strength': 0.5, 'smoke_map_unowned_min_strength': 0.6,
@@ -61,6 +62,11 @@ SAME = dict.fromkeys(LINES, 0.7)
 def used(frames_read, frames=None):
     """What the result says of the reader when it was there for *frames* maps and read *frames_read* of them."""
     return {'used': True, 'reason': '', 'frames': frames_read if frames is None else frames, 'frames_read': frames_read}
+
+
+def with_reader(**settings):
+    """The settings of a run with the reader.  Tests run on the processor, where it is left out unless asked for."""
+    return config(**{'smoke_motion': True, 'smoke_extras_on_cpu': True, **settings})
 
 
 def smoke_of(strength):
@@ -104,8 +110,7 @@ def run(networks, monkeypatch, tmp_path):  # noqa: F811
         for i, picture in enumerate(analyse.raw):
             picture[0, 0, 0] = i                                       # which scripted frame it is
         monkeypatch.setattr(P, 'iter_frames', lambda *a, **kw: stream(analyse.raw))
-        return P.analyze_media(clip, tmp_path / name, config(**{'smoke_motion': True, **settings}),
-                               progress_cb=progress)
+        return P.analyze_media(clip, tmp_path / name, with_reader(**settings), progress_cb=progress)
 
     return analyse
 
@@ -197,8 +202,8 @@ def test_the_whole_chain_with_small_networks(motion_files, maps, monkeypatch, tm
     for picture in raw:
         picture[0, 0, 0] = 0
     monkeypatch.setattr(P, 'iter_frames', lambda *a, **kw: stream(raw))
-    result = P.analyze_media(clip, tmp_path / 'out', config(
-        smoke_motion=True, smoke_motion_weights=str(path), smoke_map_stride='1',
+    result = P.analyze_media(clip, tmp_path / 'out', with_reader(
+        smoke_motion_weights=str(path), smoke_map_stride='1',
         smoke_map_backbone=str(tmp_path / 'backbone.safetensors'), smoke_map_head=str(tmp_path / 'head.pt')))
     assert result['smoke_source']['motion_reader'] == used(7) and len(maps) == 7
     for grid, picture, (small, motion) in zip(maps, raw, reference.pictures(raw)):
@@ -248,6 +253,26 @@ def test_without_the_reader_the_map_works_alone_and_the_run_says_why_once(
         f'Motion reader not used: {reason[problem]}; the smoke map works without it.']
     alone = run([SMOKING] * 8, ScriptedReader(), 'alone', **SAME)
     assert findings(result, 'smoke_source') == findings(alone, 'smoke_source')
+
+
+@pytest.mark.parametrize('device, on_cpu, there', [
+    ('cpu', MLConfig.smoke_extras_on_cpu, False), ('cpu', True, True), ('mps', False, True), ('cuda:0', False, True)])
+def test_on_the_processor_alone_it_is_left_out_unless_asked_for(run, networks, monkeypatch, caplog,  # noqa: F811
+                                                                device, on_cpu, there):
+    """A video would take far longer with it there.  The map then works alone, with the lines of its own."""
+    settings, maps = {'smoke_extras_on_cpu': on_cpu, **LINES}, 4 if device == 'cpu' else 8
+    if not there:
+        monkeypatch.setattr(smoke_motion, 'load_motion_reader', must_not_run)
+    with caplog.at_level('INFO', logger='asg.ml'):
+        result = run([smoke_of(0.65)] * 8, ScriptedReader() if there else None, device=device, grid=map_of, **settings)
+    assert result['smoke_source']['motion_reader'] == (used(maps) if there else {'used': False, 'reason': LEFT_OUT})
+    assert result['total_smoke'] == (0 if there else 8), 'between the two lines'
+    assert [(r.levelname, r.getMessage()) for r in caplog.records if 'otion reader' in r.getMessage()] == (
+        [] if there else [('INFO', f'Motion reader {LEFT_OUT}.')])
+    named = 'every sampled frame, corrected by the motion reader' if device != 'cpu' else (
+        'every other sampled frame, regions carried over in between'
+        + (', corrected by the motion reader' if there else f'; motion reader not used ({LEFT_OUT})'))
+    assert smoke_cver.status_lines(with_reader(**settings))[1].endswith(f'in videos {named}')
 
 
 # --------------------------------------------------------------------------- #
@@ -403,7 +428,7 @@ def test_warm_up_loads_it(networks, monkeypatch):  # noqa: F811
     monkeypatch.setattr(P.VehicleDetector, 'warmup', lambda self: True)
     monkeypatch.setattr(P.SmokeSegmenter, 'warmup', lambda self: True, raising=False)
     monkeypatch.setattr(P.SmokeSegmenter, 'mode', 'unet', raising=False)
-    assert P.warmup(config(smoke_motion=True))['smoke_source']['motion_reader'] == used(0)
+    assert P.warmup(with_reader())['smoke_source']['motion_reader'] == used(0)
     assert loaded == [('map', CPU)]
 
 

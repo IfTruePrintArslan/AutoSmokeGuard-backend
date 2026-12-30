@@ -2,14 +2,22 @@
 The motion reader and the second vehicle detector in one video.
 
 On every sampled frame: the smoke map, the reader where that map has a trace of smoke, and the second detector
-where the corrected map has a region.  Only the networks are scripted; the run around them is real.
+where the corrected map has a region or its own vehicle was a moment ago.  Only the networks are scripted; the
+run around them is real.
 """
 import numpy as np
 import pytest
 
 from mlcore import smoke_cver
 
-from .test_second_vehicle_detector import TRACTOR, Second, Watches, frames_with, second  # noqa: F401  (fixture)
+from .test_second_vehicle_detector import (  # noqa: F401  (fixture)
+    TRACTOR,
+    Passes,
+    Second,
+    Watches,
+    frames_with,
+    second,
+)
 from .test_smoke_before_helper_boxes import ScriptedNetworks
 from .test_smoke_map_gate import CAR_ROW, TRUCK_SMOKE, networks, no_environment_override  # noqa: F401  (fixtures)
 from .test_smoke_map_rule import map_of
@@ -37,11 +45,12 @@ def test_it_is_not_asked_where_the_reader_takes_the_smoke_away(analyse):
 
 
 def test_it_is_asked_where_only_the_reader_sees_smoke_and_gets_that_frame(analyse):
-    model = Watches(TRACTOR)
-    result = analyse([FAINT if n in (1, 2, 4, 5, 6) else FAINTER for n in range(8)],
+    there = (2, 3, 4, 5)
+    model = Passes(*there)
+    result = analyse([FAINT if n in there else FAINTER for n in range(10)],
                      ScriptedReader(lambda grid: np.where(grid > 0.05, np.float32(0.9), grid)), model)
-    assert model.frames == [1, 2, 4, 5, 6]
-    assert frames_with(result, 'vehicle', smoking=True) == [5 * n for n in model.frames], 'its numbers in the file'
+    assert model.frames == [*there, 6, 7], 'and looks for its vehicle on two frames more'
+    assert frames_with(result, 'vehicle', smoking=True) == [5 * n for n in there], 'its numbers in the file'
 
 
 def test_every_step_has_the_frame_in_hand_while_a_gpu_is_at_the_next_map(analyse, run):  # noqa: F811

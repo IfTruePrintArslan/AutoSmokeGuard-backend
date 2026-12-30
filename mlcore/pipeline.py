@@ -36,7 +36,7 @@ from .config import (
     device_string,
     empty_device_cache,
 )
-from .detector import SecondVehicleDetector, VehicleDetector, _same_vehicle
+from .detector import SECOND_FOLLOW_FRAMES, SecondVehicleDetector, VehicleDetector, _same_vehicle
 from .intensity import (
     REFERENCE_FRAME_AREA,
     aggregate,
@@ -346,8 +346,10 @@ MIN_SMOKE_TRACK_RUN = 3
 #: Share of that vehicle's observations that must have fired.
 MIN_SMOKE_TRACK_FRACTION = 0.30
 
-#: The ``frame_sample_rate`` at which the smoke map's window and number of strongest frames were measured.
+#: The ``frame_sample_rate`` at which the smoke map's counts of frames (window, strongest frames, puff) were measured.
 SMOKE_MAP_SAMPLE_RATE = 5
+#: Why a part of the smoke map's work that is extra does not run on the processor alone (``smoke_extras_on_cpu``).
+SMOKE_EXTRAS_LEFT_OUT = "left out on a machine without a GPU (smoke_extras_on_cpu)"
 
 #: Annotated frames written to ``frames/``.
 MAX_ANNOTATED_FRAMES = 12
@@ -455,6 +457,8 @@ class _FrameAnalyzer:
         self.second: SecondVehicleDetector | None = None
         #: Why the second detector was given up during this run; ``""``: it was not.
         self.second_failure = ""
+        #: The last sampled frame on which it added a vehicle; ``None``: none yet.
+        self._second_own: int | None = None
         self.segmenter = SmokeSegmenter(config)
         #: The region source (smoke map or DB-Net); ``None`` keeps the shipped path.
         self.cver: Any = None
@@ -615,14 +619,23 @@ class _FrameAnalyzer:
                     weaker: list[dict[str, Any]], seq: int) -> dict[int, dict[str, Any]]:
         """Everything the region source does on one frame; can be repeated.
 
-        On a frame with a region of the map, the second vehicle detector's boxes first join *detections*, and
-        the helper boxes of *weaker* that double one of them leave it (both lists are changed in place).  On
-        a second try it finds those it added already, so it adds nothing twice.
+        The second vehicle detector is asked first, on a frame whose map has a region and on the
+        SECOND_FOLLOW_FRAMES sampled frames after one on which it added a vehicle.  Without the latter a
+        vehicle that only it sees would be there on frames with smoke alone: all its rows would have smoke
+        and follow one another.  Its boxes join *detections*, and the helper boxes of *weaker* that double
+        one of them leave it; at a vehicle threshold above the default, its boxes under it join *weaker* (both
+        lists are changed in place).  On a second try it finds those it added already, so it adds nothing twice.
         """
-        if getattr(self, "second", None) is not None and cver.has_regions(raw, working, seq):
-            found = self._second_vehicles(working, detections, seq)
-            detections.extend(found)
-            weaker[:] = [w for w in weaker if not any(_same_vehicle(w["bbox"], d["bbox"]) for d in found)]
+        if getattr(self, "second", None) is not None:
+            region = cver.has_regions(raw, working, seq)        # the map of the frame is made first
+            last = getattr(self, "_second_own", None)
+            if region or last is not None and seq - last <= SECOND_FOLLOW_FRAMES:
+                found, below = self._second_vehicles(working, detections, weaker, seq)
+                if found or below:
+                    self._second_own = seq
+                detections.extend(found)
+                weaker[:] = [w for w in weaker if not any(_same_vehicle(w["bbox"], d["bbox"]) for d in found)]
+                weaker.extend(below)
         smoke = cver.analyze(raw, working, detections, smoke_blob_floor(working.shape), index=seq)
         helpers: list[dict[str, Any]] = []
         if getattr(self, "helper_boxes", False) and getattr(self, "helper_failure", None) is None:
@@ -639,11 +652,11 @@ class _FrameAnalyzer:
         self.plume_regions = cver.plume_regions([*detections, *helpers])
         return smoke
 
-    def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]],
-                         seq: int) -> list[dict[str, Any]]:
+    def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]], weaker: list[dict[str, Any]],
+                         seq: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """What the second detector adds; after a failure it is not asked again in this run."""
         try:
-            found = self.second.find(working, detections)
+            found = self.second.find(working, detections, weaker)
         except Exception:  # noqa: BLE001 - it must never fail a run
             logger.debug("Second vehicle detector", exc_info=True)
             found = None
@@ -653,7 +666,7 @@ class _FrameAnalyzer:
         self.second_failure = (f"it failed on sampled frame {seq + 1}; that frame and the rest used the first "
                                "detector alone")
         logger.warning("Second vehicle detector given up: %s.", self.second_failure)
-        return []
+        return [], []
 
     def stop_helpers(self, exc: Exception) -> None:
         """An error in the helper step: the run goes on without helper boxes and their confirmation threshold."""
@@ -1025,8 +1038,8 @@ def _analyze_media(
     # - set up for several frames but only one came: redo as a photo;
     # - the probe said one frame but more came: redo without trusting the probe;
     # - no frame at all: nothing ran, and the result says so.
-    # With the smoke map a redo is only needed when its thresholds differ (one_frame
-    # is None when they do not).
+    # With the smoke map a redo is only needed when its thresholds differ or it has a
+    # second vehicle detector for videos (else one_frame is None).
     probe_single = smoke_gate.status == SMOKE_STATUS_STILL and kind != "image"
     unfit = (smoke_gate.one_frame is False and frames_processed == 1
              or smoke_gate.one_frame is True and frames_processed > 1 and gate_mode == _GATE_BY_PROBE)
@@ -1875,11 +1888,14 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool, video: bool) -> _SmokeGate:
             except Exception as exc:  # noqa: BLE001 - whoever asked for the map, the map failed
                 raise _SmokeMapFailed(type(exc).__name__) from exc
 
-        # Smoke without a vehicle is judged on one look in a photo and over time in a video; only a video has motion.
+        # Smoke without a vehicle is judged on one look in a photo and over time in a video, and only a video of
+        # several frames has motion and a second vehicle detector.
         same = (cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
-                and cfg.smoke_map_unowned_min_strength <= 0 and not cfg.smoke_motion)
+                and cfg.smoke_map_unowned_min_strength <= 0
+                and not (video and (cfg.smoke_motion or cfg.smoke_map_second_weights)))
         vehicle_detector, vehicle_detector_reason = _smoke_map_vehicle_detector(cfg)
-        second_wanted = video and bool(cfg.smoke_map_second_weights)
+        # A video of one sampled frame is a photo here too: there is nothing to follow or to count.
+        second_wanted = video and not one_frame and bool(cfg.smoke_map_second_weights)
         second, second_reason = _second_vehicle_detector(cfg) if second_wanted else (None, "")
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
@@ -1900,6 +1916,9 @@ def _video_motion(cfg: MLConfig, net: Any, device: Any, stride: int, one_frame: 
 
     if one_frame:
         return None, MOTION_REASON_ONE_FRAME
+    if cfg.smoke_motion and not cfg.smoke_extras_on_cpu and device.type == "cpu":
+        logger.info("Motion reader %s.", SMOKE_EXTRAS_LEFT_OUT)
+        return None, SMOKE_EXTRAS_LEFT_OUT
     reader, reason = (load_motion_reader(cfg.smoke_motion_weights, net, device) if cfg.smoke_motion
                       else (None, MOTION_REASON_OFF))
     if reader is None:
@@ -1930,13 +1949,15 @@ def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, 
 def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
     """What a vehicle in a video needs to count as smoking; the smoke map has its own values."""
     if gate.status == SMOKE_STATUS_MAP:
-        # Where frames are sampled more often than measured, both counts of frames cover the same time.
+        # Where frames are sampled more often than measured, these counts of frames cover the same time.
         closer = max(1.0, SMOKE_MAP_SAMPLE_RATE / max(1, cfg.frame_sample_rate))
-        strength_frames, window_rows = (math.floor(frames * closer + 0.5)
-                                        for frames in (cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows))
+        strength_frames, window_rows, puff_hits, puff_run = (
+            math.floor(frames * closer + 0.5) for frames in (
+                cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows,
+                cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run))
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
                                cfg.smoke_map_lines(gate.motion is not None)[0], strength_frames, window_rows,
-                               cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run)
+                               puff_hits, puff_run)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
 
 
@@ -2010,6 +2031,9 @@ def _planned_frames(probe: Mapping[str, Any], cfg: MLConfig) -> int | None:
 def _second_vehicle_detector(cfg: MLConfig) -> tuple[SecondVehicleDetector | None, str]:
     """The second vehicle detector, loaded, or ``(None, why not)``.  Never raises."""
     try:
+        if not cfg.smoke_extras_on_cpu and cfg.torch_device().type == "cpu":
+            logger.info("Second vehicle detector %s.", SMOKE_EXTRAS_LEFT_OUT)
+            return None, SMOKE_EXTRAS_LEFT_OUT
         detector = SecondVehicleDetector(cfg)
         reason = detector.load()
     except Exception as exc:  # noqa: BLE001 - the map and the first detector run on
