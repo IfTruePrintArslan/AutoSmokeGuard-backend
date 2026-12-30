@@ -99,7 +99,34 @@ def always_another(n, h, w):
     return [scene(10 + t)[:h, :w] for t in range(n)]
 
 
-CLIPS = {'pan': pan, 'zoom': zoom, 'hard cut': hard_cut, 'flat': flat, 'another picture every time': always_another}
+def near_cut(contrast=1.0, share=1.0):
+    """After half of the frames another place, but with little *contrast*, or only in this *share* of the width."""
+    def clip(n, h, w):
+        frames, there = pan(n, h, w), int(w * (1 - share))
+        for frame in frames[n // 2:]:
+            frame[:, there:] = frame[::-1, there:].copy()
+        return [np.clip(128 + contrast * (frame.astype(np.float32) - 128), 0, 255).astype(np.uint8)
+                for frame in frames]
+
+    return clip
+
+
+def fast_zoom(n, h, w):
+    """Nearer by a factor of 1.3 with every frame, and after eight of them back to where it began."""
+    big, out = scene(7, 960, 1600), []
+    for t in range(n):
+        rows, cols = (int(side * 1.8 / 1.3 ** (t % 8)) for side in (h, w))
+        y, x = (960 - rows) // 2, (1600 - cols) // 2
+        out.append(cv2.resize(big[y:y + rows, x:x + cols], (w, h)))
+    return out
+
+
+CLIPS = {'pan': pan, 'zoom': zoom, 'hard cut': hard_cut, 'flat': flat, 'another picture every time': always_another,
+         # Near the limits between a cut and a movement of the camera.  Each of these limits, and each step towards
+         # the numbers that are held against them, changes the pictures of at least one of these clips.
+         'cut at contrast .3': near_cut(contrast=0.3), 'cut at contrast .5': near_cut(contrast=0.5),
+         'cut in 70 % of the width': near_cut(share=0.7), 'cut in 85 % of the width': near_cut(share=0.85),
+         'zoom by 1.3 a frame': fast_zoom}
 
 
 def stream(raw):
