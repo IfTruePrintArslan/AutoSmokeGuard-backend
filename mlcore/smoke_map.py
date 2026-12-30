@@ -39,8 +39,8 @@ import logging
 import math
 import re
 import threading
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
 
 import cv2
 import numpy as np
@@ -80,6 +80,13 @@ def _rotary(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
     centres = torch.stack(torch.meshgrid(y, x, indexing="ij"), dim=-1).reshape(-1, 2, 1)
     angles = (2.0 * math.pi * centres / periods).flatten(1).repeat(1, 2)
     return angles.sin(), angles.cos()
+
+
+@lru_cache(maxsize=4)
+def _rotary_on(rows: int, cols: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """The same on *device*; kept, because a clip has one grid on every frame, and one more for the motion reader."""
+    sin, cos = _rotary(rows, cols)
+    return sin.to(device), cos.to(device)
 
 
 def _rotate(x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
@@ -152,7 +159,6 @@ class Backbone(nn.Module):
         self.reg_token = nn.Parameter(torch.empty(1, registers, dim))
         self.blocks = nn.ModuleList([_Layer(dim, hidden, gated) for _ in range(depth)])
         self.norm = nn.LayerNorm(dim, eps=_NORM_EPS)
-        self._grid: tuple[Any, ...] | None = None
 
     @classmethod
     def from_tensors(cls, tensors: dict[str, torch.Tensor]) -> "Backbone":
@@ -168,20 +174,11 @@ class Backbone(nn.Module):
         net.load_state_dict({name: t.float() for name, t in tensors.items()}, strict=True, assign=True)
         return net
 
-    def _rotary_on(self, rows: int, cols: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        """The grid's rotary embedding; kept, because every frame of a clip has the same grid."""
-        key = (rows, cols, device)
-        grid = self._grid
-        if grid is None or grid[0] != key:
-            sin, cos = _rotary(rows, cols)
-            grid = self._grid = (key, (sin.to(device), cos.to(device)))
-        return grid[1]
-
     def forward(self, x: torch.Tensor, layers: tuple[int, ...]) -> tuple[list[torch.Tensor], torch.Tensor]:
         """``([features of each of *layers*, [n, dim, rows, cols]], class token)``, float32."""
         x = self.patch_embed["proj"](x)
         n, dim, rows, cols = x.shape
-        rotary = self._rotary_on(rows, cols, x.device)
+        rotary = _rotary_on(rows, cols, x.device)
         x = torch.cat([self.cls_token.expand(n, -1, -1), self.reg_token.expand(n, -1, -1),
                        x.flatten(2).transpose(1, 2)], dim=1)
         kept: dict[int, torch.Tensor] = {}
@@ -291,10 +288,13 @@ class SmokeMapNet(nn.Module):
         how = cv2.INTER_AREA if rows < 0.67 * h else cv2.INTER_LINEAR
         return cv2.resize(raw_bgr, (cols, rows), interpolation=how)
 
-    def forward(self, bgr: torch.Tensor) -> torch.Tensor:
+    def features(self, bgr: torch.Tensor, layers: tuple[int, ...]) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """What the backbone makes of pictures: see :meth:`Backbone.forward`."""
         x = bgr.permute(0, 3, 1, 2).flip(1).float()   # BGR -> RGB, on the 0-255 scale
-        x = ((x - self.mean) / self.std).to(self.backbone.cls_token.dtype)
-        features, cls_token = self.backbone(x, self.layers)
+        return self.backbone(((x - self.mean) / self.std).to(self.backbone.cls_token.dtype), layers)
+
+    def forward(self, bgr: torch.Tensor) -> torch.Tensor:
+        features, cls_token = self.features(bgr, self.layers)
         return torch.stack([torch.sigmoid(head(features, cls_token)) for head in self.heads]).mean(0)
 
 
