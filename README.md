@@ -721,6 +721,11 @@ the pin in `mlcore/config.py`; see `THIRD_PARTY_NOTICES.md`.
   rounded (`cut_score`), so the number and the band agree in the picture, on the page and
   in the PDF.
 
+The results of the two tests of 29 December, the development numbers and the numbers on severity
+and sensitivity below were measured without the motion reader and the second vehicle detector, and
+with earlier rules for videos than the one above: all of them asked for a strength of 0.85 with a
+vehicle and 0.77 without one, and the tests name what else was different.
+
 **How often it is right: one test on new footage.** On 29 December 2026 the smoke map and the
 version before it (DB-Net with helper boxes) ran once over 127 clips and 610 photos that no
 model had learned from and no setting had been chosen on. Every alarm on a clip was judged
