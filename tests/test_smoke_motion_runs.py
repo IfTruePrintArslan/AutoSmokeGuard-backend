@@ -397,15 +397,17 @@ def test_an_error_behind_the_map_never_mixes_up_the_maps(run, monkeypatch):
     assert findings(result) == findings(fine), 'which counts each frame once'
 
 
-@pytest.mark.parametrize('bad', [0, 3, 7])
-def test_after_two_failures_the_map_works_alone_from_the_first_frame_on(run, passes, tmp_path, bad):  # noqa: F811
+@pytest.mark.parametrize('device, stride, bad', [('mps', 1, 0), ('mps', 1, 3), ('mps', 1, 7), ('cpu', 2, 4)])
+def test_after_two_failures_the_map_works_alone_from_the_first_frame_on(
+        run, passes, tmp_path, device, stride, bad):  # noqa: F811
     """As if there were no reader: with the lines of the plain map, and nothing else is left over."""
     clip = [smoke_of(0.65)] * 8                 # enough on a plain map, too little on a corrected one
-    alone = run(clip, name='alone', grid=map_of, smoke_motion=False, **LINES)
+    alone = run(clip, name='alone', device=device, grid=map_of, smoke_motion=False, **LINES)
     reader = Failing(bad, *['reader'] * 100, grid=map_of)
     passes.clear()
-    result = run(clip, reader, grid=reader.map, **LINES)
-    assert passes == [8, 8] and reader.asked == [*range(bad + 1), bad], 'and is not asked any more'
+    result = run(clip, reader, device=device, grid=reader.map, **LINES)
+    assert passes == [8, 8] and reader.asked == [*range(0, bad + 1, stride), bad], 'and is not asked any more'
+    assert result['smoke_persistence']['rule']['strength_frames'] == 6 * stride
     assert alone['total_smoke'] == 8 == result['total_smoke']
     assert result['smoke_source'] == {**alone['smoke_source'], 'motion_reader': gave_up(bad)}
     assert (alone['smoke_detector'], result['smoke_detector']) == (NOTHING, MISSING)

@@ -21,7 +21,8 @@ Rule
   is not for it), and over its strongest
   regions at least ``smoke_map_unowned_min_strength`` (behind the motion reader
   ``smoke_motion_unowned_min_strength``).  Their number grows with the frame rate
-  (:func:`mlcore.tracking.frames_per_third`), where a vehicle's is the same at every one.
+  (:func:`mlcore.tracking.frames_per_third`), where a vehicle's is the same at every one.  Where
+  only every other sampled frame has a map, both are twice as many: the same number of maps.
 * It is reported only when no vehicle and no helper box of the video smokes.  Next to one it is
   nearly always the same smoke, before or after the detector had its vehicle.
 

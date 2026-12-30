@@ -1986,9 +1986,10 @@ def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
             math.floor(frames * closer + 0.5) for frames in (
                 cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows,
                 cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run))
+        # A frame without a map has the strength of the one before: at stride 2 as many maps are twice the frames.
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
-                               cfg.smoke_map_lines(gate.motion is not None)[0], strength_frames, window_rows,
-                               puff_hits, puff_run)
+                               cfg.smoke_map_lines(gate.motion is not None)[0],
+                               strength_frames * (gate.stride or 1), window_rows, puff_hits, puff_run)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
 
 
@@ -1997,10 +1998,11 @@ def _unowned_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> Unowne
     line = cfg.smoke_map_lines(gate.motion is not None)[1]
     if gate.status != SMOKE_STATUS_MAP or line <= 0:
         return None
-    # Its strength is taken over more frames where they lie closer; UnownedSmoke asks no window.
+    # Its strength is taken over more frames where they lie closer, and over as many maps at every stride as a
+    # vehicle's; UnownedSmoke asks no window.
     rule = _persistence_rule(cfg, gate)._replace(
-        min_strength=line,
-        strength_frames=cfg.smoke_map_strength_frames * frames_per_third(fps, cfg.frame_sample_rate))
+        min_strength=line, strength_frames=(cfg.smoke_map_strength_frames * (gate.stride or 1)
+                                            * frames_per_third(fps, cfg.frame_sample_rate)))
     return UnownedSmoke(rule, MAX_ANNOTATED_FRAMES)
 
 

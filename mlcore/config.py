@@ -352,13 +352,15 @@ class MLConfig:
     #: ``smoke_map_strength_frames`` frames at every frame rate of a video.  That number and the
     #: window, like the puff counts above, are for a ``frame_sample_rate`` of 5 or more; below 5 they grow by 5 / rate.
     #: Where only every other sampled frame has a map, a skipped one takes over its neighbour's
-    #: strength, so 6 frames are 3 maps (on 59 clean long videos: 4 false alarms instead of 3).
+    #: strength.  The number is multiplied by the stride of the map, so it is as many maps in every
+    #: run.  (Of 473 clean practice videos 21 raised an alarm there with 6 frames, 13 with 12;
+    #: both found 222 of 250 with smoke.)
     smoke_map_min_strength: float = 0.70
     smoke_map_strength_frames: int = 6
     #: Smoke that no box owns (:mod:`mlcore.smoke_unowned`): the strength it needs, its regions
     #: joined over time.  0: it is never looked for.  There is no window and no puff way, and
     #: ``smoke_map_strength_frames`` is the number at three sampled frames a second: at more it
-    #: grows with them (:func:`mlcore.tracking.frames_per_third`).
+    #: grows with them (:func:`mlcore.tracking.frames_per_third`), and with the stride like a vehicle's.
     smoke_map_unowned_min_strength: float = 0.70
     #: The same two where the motion reader corrects the map (``smoke_motion``).  A corrected map is
     #: surer of what it shows, so these take the place of ``smoke_map_min_strength`` and

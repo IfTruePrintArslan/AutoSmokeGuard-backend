@@ -23,8 +23,12 @@ from mlcore.smoke_helpers import HelperVehicles, _Vehicle
 from mlcore.smoke_map_source import MapSource
 from mlcore.tracking import Track, mean_strength, persistent_tracks, track_is_persistent
 
-MAP_RUN = P._SmokeGate(P.SMOKE_STATUS_MAP, '')
 A_CAR = {'bbox': {'x': 0, 'y': 0, 'w': 8, 'h': 8}, 'confidence': 0.9, 'vehicle_type': 'car'}
+
+
+def map_run(video):
+    """The gate of a run on the smoke map that makes a map of as many frames as *video*'s."""
+    return P._SmokeGate(P.SMOKE_STATUS_MAP, '', video.get('stride', 1))
 
 
 class ScriptedRegions(MapSource):
@@ -65,7 +69,7 @@ def collected(video, cfg):
     corners = [box for frame in video['regions'] for box in frame]
     picture = np.zeros((int(max((b[3] for b in corners), default=8)) + 1,
                         int(max((b[2] for b in corners), default=8)) + 1, 3), np.uint8)
-    unowned = P._unowned_smoke(cfg, MAP_RUN, video.get('fps'))
+    unowned = P._unowned_smoke(cfg, map_run(video), video.get('fps'))
     for step, boxes in enumerate(video['vehicles']):
         detections = [A_CAR] * boxes
         source.analyze(step, picture, detections, 0, index=step)
@@ -81,7 +85,7 @@ def judge(video, p, p_u):
     cfg = MLConfig(frame_sample_rate=video.get('sample_rate', 5), smoke_map_min_strength=p,
                    smoke_map_unowned_every_frame=video.get('every_frame', True),
                    smoke_map_unowned_min_strength=p_u).validate()
-    rule = P._persistence_rule(cfg, MAP_RUN)
+    rule = P._persistence_rule(cfg, map_run(video))
 
     def value(track, rule, helper_hit=True):
         if not helper_hit or not track_is_persistent(track, *rule._replace(min_strength=0.0)):

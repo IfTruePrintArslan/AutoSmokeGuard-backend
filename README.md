@@ -550,8 +550,9 @@ In a video **a vehicle smokes** when both hold:
   frames are 6 at every frame rate
   (`smoke_map_strength_frames`). If the vehicle has fewer frames with a region, it is the
   mean over all of them. Where only every other sampled frame gets a map (on CPU), the
-  skipped one takes over its neighbour's strength, so 6 frames are 3 maps; on the 59 clean
-  long videos that makes 4 false alarms instead of 3.
+  skipped one takes over its neighbour's strength, so there it is the mean over 12: 6 maps as
+  well. With 6 frames, which are 3 maps, 21 of 473 clean practice videos raised an alarm there,
+  with 12 it is 13, and either way 222 of 250 with smoke do.
 
 The 30, the 6 strongest and the 6 and 4 of a puff were measured with every 5th frame sampled
 (`frame_sample_rate` 5, the default) and stay as they are above that rate. Below it they grow
@@ -620,7 +621,8 @@ belongs to no box can count as well. It is then **one finding of the type `unide
   for it with the motion reader). Unlike a vehicle's, this strength is
   taken over 6 regions only where three frames a second are sampled and over as many times
   more where they lie closer: 12 at 25 or 30 frames a second, of which every fifth is
-  sampled, and 24 at 60. There is no window and no puff rule. Every frame counts, with a
+  sampled, and 24 at 60; twice as many where only every other of these has a map. There is no
+  window and no puff rule. Every frame counts, with a
   vehicle in view or not (`smoke_map_unowned_every_frame`): the smoking vehicle is often
   one the detector has no box for, beside others that it has. Switched off, only frames
   without a vehicle box count, and a box from 0.35 on is one also when a stricter vehicle
