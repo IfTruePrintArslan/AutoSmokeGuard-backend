@@ -499,9 +499,13 @@ In a video **a vehicle smokes** when both hold:
   row (`smoke_map_window_rows`), so that a long drive without smoke does not hide a
   short stretch with it. A shorter window is also stricter in one case: a vehicle seen on
   32 frames with 5 hits at each end passes with a window of 60 and fails with this one,
-  because no 30 of those frames hold more than 8 of the hits;
-- *strength*: the mean over its strongest frames, averaged as logits, is at least 0.85
-  (`smoke_map_min_strength`). These are 6 frames at every frame rate
+  because no 30 of those frames hold more than 8 of the hits. A short strong puff counts
+  without the share and the window: 6 frames with a region, 4 of them in a row
+  (`smoke_map_puff_hits`, `_puff_run`; 0 hits switches it off). A few seconds of smoke from
+  a vehicle that stays long in view are less than 30 % of any stretch;
+- *strength*, asked in both cases: the mean over its strongest frames, averaged as logits,
+  is at least 0.70 (`smoke_map_min_strength`). Smoke that is plain to a viewer often has a
+  strength between 0.7 and 0.85. The strongest frames are 6 at every frame rate
   (`smoke_map_strength_frames`). If the vehicle has fewer frames with a region, it is the
   mean over all of them. Where only every other sampled frame gets a map (on CPU), the
   skipped one takes over its neighbour's strength, so 6 frames are 3 maps; on the 59 clean
@@ -510,7 +514,7 @@ In a video **a vehicle smokes** when both hold:
 The 30 and the 6 were measured with every 5th frame sampled (`frame_sample_rate` 5, the
 default) and stay as they are above that rate. Below it both grow by 5 / rate, rounded, so
 that they cover the same time: at rate 1 the window is 150 frames and the strength is over
-30. The 4, the 3 and the 30 % do not change.
+30. The 4, the 3, the 30 %, the 6 and the 4 of a puff do not change.
 
 Only these vehicles keep their smoke in the result, get a plate reading and count for
 the severity. A region of another vehicle can be as faint as 0.2 and says nothing by
@@ -558,22 +562,25 @@ cloud, only one of them is listed, and it gets the smoke of both.
 (`smoke_map_photo_*`), because one look has to decide: a region, P ≥ 0.2 here as well, is
 smoke when the mean of its five highest patches is at least 0.50.
 
-**Smoke without a vehicle.** The detector can miss the vehicle altogether. So if no vehicle
-and no helper box in the photo or video has smoke, smoke that belongs to no box can count
-as well. It is then **one finding of the type `unidentified`, "Vehicle not identified"**:
+**Smoke without a vehicle.** The detector can miss the vehicle that smokes, also while it
+sees others. So if no vehicle and no helper box in the photo or video has smoke, smoke that
+belongs to no box can count as well. It is then **one finding of the type `unidentified`,
+"Vehicle not identified"**:
 
 - *in a photo*, all regions that belong to no box and have a strength of at least 0.60,
   together (`smoke_map_photo_unowned_threshold`, 0 switches it off);
-- *in a video*, regions on the sampled frames without any vehicle box, followed over time
+- *in a video*, regions on the sampled frames that belong to no box, followed over time
   (`mlcore/smoke_unowned.py`). A region continues one from up to three sampled frames
   before if the two overlap or lie close together. What has 4 regions this way, 3 of them
-  on frames in a row, and a strength of at least 0.77 over its strongest ones is smoke
+  on frames in a row, and a strength of at least 0.70 over its strongest ones is smoke
   (`smoke_map_unowned_min_strength`, 0 switches it off). Unlike a vehicle's, this strength is
   taken over 6 regions only where three frames a second are sampled and over as many times
   more where they lie closer: 12 at 25 or 30 frames a second, of which every fifth is
-  sampled, and 24 at 60. There is no window. Frames with a vehicle box are left
-  out, because there loose smoke is nearly always that vehicle's. A box from 0.35 on counts
-  for that also when a stricter vehicle threshold keeps it out of the list.
+  sampled, and 24 at 60. There is no window and no puff rule. Every frame counts, with a
+  vehicle in view or not (`smoke_map_unowned_every_frame`): the smoking vehicle is often
+  one the detector has no box for, beside others that it has. Switched off, only frames
+  without a vehicle box count, and a box from 0.35 on is one also when a stricter vehicle
+  threshold keeps it out of the list.
 
 The finding is a row in `vehicles` with the box around the smoke, without a detector
 confidence, a crop or a plate reading; in a video it is one such row for every sampled
@@ -586,8 +593,8 @@ valid result. The other two smoke detectors have no such finding.
 The map runs on every sampled frame on a GPU (mps/cuda) and on every other one on
 CPU, where a vehicle on the skipped frame keeps the previous frame's region if its box
 overlaps a vehicle that had one with IoU ≥ 0.3 (`MLConfig.smoke_map_stride`,
-`ASG_SMOKE_MAP_STRIDE=1|2|auto`), and a skipped frame without a vehicle the previous
-frame's regions if that had none either.
+`ASG_SMOKE_MAP_STRIDE=1|2|auto`), and the regions of the previous frame that belonged to
+no box are taken over as they are.
 
 **The vehicles** are found by `ml_assets/yolo11s.pt` instead of the default `yolo11n.pt`
 (`smoke_map_yolo_weights`): smoke needs a vehicle box to belong to, and the larger model
@@ -701,8 +708,8 @@ was judged by the others.
 - **Sensitivity.** The admin's `smoke_mask_threshold` (0.5 by default) and the slider of
   the upload page, which sets it for one run (0.25 to 0.75), move the strength that smoke
   must have: with and without a vehicle, in videos and in photos. The logits are added
-  (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.85
-  becomes 0.65 at 0.25 and 0.94 at 0.75. The region thresholds and the counts of frames
+  (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.70
+  becomes 0.44 at 0.25 and 0.88 at 0.75. The region thresholds and the counts of frames
   stay, and so does the vehicle threshold. On 182 development videos (102 clean, 80 with
   smoke), with a map on every sampled frame, 0.5 finds 75, with 5 false alarms; 0.25 finds
   no more and has 9; 0.75 finds 67, with 2. With a map on every other frame (CPU) these are

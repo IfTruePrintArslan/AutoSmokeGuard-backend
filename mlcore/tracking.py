@@ -328,14 +328,20 @@ class PersistenceRule(NamedTuple):
     strength_frames: int = 0
     #: Rows in a row the first three are asked of; 0: of all.
     window_rows: int = 0
+    #: A second way to hold the counts, for a short puff: this many rows with smoke in the whole
+    #: track, ``puff_run`` of them in a row, whatever share they are.  0: there is none.
+    puff_hits: int = 0
+    puff_run: int = 0
 
     def as_dict(self) -> dict[str, int | float]:
-        """Plain data, without the strength condition and the window where they are not asked."""
+        """Plain data, without the strength condition, the window and the puffs where they are not asked."""
         out = self._asdict()
         if self.min_strength <= 0:
             del out["min_strength"], out["strength_frames"]
         if self.window_rows <= 0:
             del out["window_rows"]
+        if self.puff_hits <= 0:
+            del out["puff_hits"], out["puff_run"]
         return out
 
 
@@ -347,11 +353,13 @@ def track_is_persistent(
     min_strength: float = 0.0,
     strength_frames: int = 0,
     window_rows: int = 0,
+    puff_hits: int = 0,
+    puff_run: int = 0,
 ) -> bool:
     """Is *track*'s smoke evidence persistent enough to be believed?
 
-    All conditions must hold.  The first three are not redundant -- each removes a
-    different failure mode, and each was measured to earn its place on the
+    The counts (the first three) and the strength must both hold.  The three counts are not
+    redundant -- each removes a different failure mode, and each was measured to earn its place on the
     evaluation corpus (see :mod:`mlcore.pipeline`'s persistence block):
 
     * **min_hits** -- total firing observations.  Rejects the vehicle that
@@ -373,6 +381,11 @@ def track_is_persistent(
     in a row: a vehicle that smokes for ten seconds and is then seen for a minute
     without smoke still smoked.  A shorter track is judged as a whole, never on the rows so
     far.
+
+    With *puff_hits*, the counts also hold for a track that has this many hits and *puff_run*
+    of them in a row, whatever share of its rows they are and however far apart the rest lie:
+    a strong puff of a few frames on a vehicle that is in view for long.  The strength is
+    asked all the same.
     """
     if window_rows > 0 and len(track.rows) > window_rows:
         counts_hold = any(_counts_hold(track.rows[start:start + window_rows], min_hits, min_run, min_fraction)
@@ -383,6 +396,8 @@ def track_is_persistent(
             and track.longest_run >= int(min_run)
             and track.hit_fraction >= float(min_fraction)
         )
+    if puff_hits > 0:
+        counts_hold = counts_hold or (track.hits >= int(puff_hits) and track.longest_run >= int(puff_run))
     return counts_hold and (
         min_strength <= 0 or not track.strengths
         or mean_strength(track.strengths, strength_frames) >= float(min_strength)

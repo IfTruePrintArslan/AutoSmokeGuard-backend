@@ -189,10 +189,11 @@ def test_the_threshold_is_a_setting(photo_networks, tmp_path, threshold):
 
 @pytest.mark.parametrize('promised, runs', [(8, [8]), (1, [1, None]), (None, [None])])
 def test_a_video_does_not_report_it_beside_a_vehicle(networks, monkeypatch, tmp_path, passes, promised, runs):
-    """Not even when the first pass took it for a single picture, where it would be a finding."""
+    """Where only frames without a vehicle count.  Not even when the first pass took it for a single
+    picture, where it would be a finding."""
     networks()
     monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: promised)
-    result = run_video(monkeypatch, tmp_path, [([CAR_ROW], [FAR_SMOKE])] * 8)
+    result = run_video(monkeypatch, tmp_path, [([CAR_ROW], [FAR_SMOKE])] * 8, smoke_map_unowned_every_frame=False)
     assert passes == runs and result['frames_processed'] == 8
     assert set(rows(result)) == {('car', 0, False)} and result['total_smoke'] == 0
     assert files(tmp_path / 'out') == written(result), 'nothing is left of the first pass'

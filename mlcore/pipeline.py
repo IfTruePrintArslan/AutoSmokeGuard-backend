@@ -270,7 +270,7 @@ def smoke_blob_floor(frame_shape: Sequence[int] | None) -> float:
 # are regions of any strength, not checked one by one.  For the same reason only the
 # vehicles that pass keep their smoke there; with the other sources a clip with one
 # such vehicle also keeps the single responses of the others.  When no vehicle passes,
-# smoke on the frames without a vehicle can still be reported (mlcore.smoke_unowned).
+# smoke that no box owns can still be reported (mlcore.smoke_unowned).
 #
 #   MIN_SMOKE_TRACK_HITS      Firing observations on one vehicle.  Rejects
 #       the vehicle that fired once or twice while crossing a shadow.  At the
@@ -467,8 +467,8 @@ class _FrameAnalyzer:
         #: Smoke of the last frame that belongs to no box, as a vehicle record: photos on the
         #: smoke map only, and only when no box has smoke.
         self.unidentified: dict[str, Any] | None = None
-        #: The last frame's smoke for mlcore.smoke_unowned: videos on the smoke map only, and
-        #: only on a frame without a vehicle.
+        #: The last frame's smoke for mlcore.smoke_unowned: videos on the smoke map only; with
+        #: ``smoke_map_unowned_every_frame`` off only on a frame without a vehicle in view.
         self.free_regions: FreeFrame | None = None
         #: All regions of the last frame for mlcore.plumes: videos on the smoke map only.  ``None``: no region,
         #: or the map did not run on it.
@@ -620,7 +620,10 @@ class _FrameAnalyzer:
             self.unidentified = cver.unidentified(raw, working)
         in_view = getattr(cver, "in_view_conf", None)
         vehicle_in_view = bool(detections) or in_view is not None and any(b["confidence"] >= in_view for b in weaker)
-        self.free_regions = None if vehicle_in_view else cver.free_regions(raw, working, seq)
+        if vehicle_in_view and not getattr(cver, "free_on_every_frame", False):
+            self.free_regions = None
+        else:
+            self.free_regions = cver.free_regions(raw, working, seq)
         self.plume_regions = cver.plume_regions([*detections, *helpers])
         return smoke
 
@@ -857,7 +860,7 @@ def _analyze_media(
     helper_vehicles = (HelperVehicles(_ArtifactBudget(), cfg.plate_crops_per_track if plate_gate.ready else 0,
                                       MAX_VEHICLE_THRESHOLD if cfg.conf_threshold > MAX_VEHICLE_THRESHOLD else None)
                        if smoke_gate.helper_boxes else None)
-    # Smoke on the frames without a vehicle, kept apart in the same way.
+    # Smoke that no box owns, kept apart in the same way.
     unowned = _unowned_smoke(cfg, smoke_gate, media_meta["fps"])
     # Whose the smoke is that several vehicles got a part of; see mlcore.plumes.
     plumes = (Plumes(cfg.smoke_map_min_hits, smoke_gate.stride or 1)
@@ -1857,7 +1860,8 @@ def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
         strength_frames, window_rows = (math.floor(frames * closer + 0.5)
                                         for frames in (cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows))
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
-                               cfg.moved_by_sensitivity(cfg.smoke_map_min_strength), strength_frames, window_rows)
+                               cfg.moved_by_sensitivity(cfg.smoke_map_min_strength), strength_frames, window_rows,
+                               cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
 
 

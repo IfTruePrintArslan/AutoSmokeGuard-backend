@@ -26,7 +26,8 @@ from .video_rule import judge
 RULE = {'smoke_map_region_threshold': 0.2, 'smoke_map_min_blocks': 2, 'smoke_map_score': 'max',
         'smoke_map_confirm_threshold': 0.0, 'smoke_map_min_hits': 4, 'smoke_map_min_run': 3,
         'smoke_map_min_fraction': 0.30, 'smoke_map_min_strength': 0.772, 'smoke_map_strength_frames': 6,
-        'smoke_map_window_rows': 30, 'smoke_map_unowned_min_strength': 0.9}
+        'smoke_map_window_rows': 30, 'smoke_map_unowned_min_strength': 0.9,
+        'smoke_map_puff_hits': 6, 'smoke_map_puff_run': 4}
 
 # 320x240 frames, next to CAR_ROW: a bus elsewhere, with a place for its smoke.
 BUS_ROW, BUS_SMOKE = (200, 100, 290, 180, 0.8, BUS), (224, 176, 272, 208)
@@ -169,9 +170,12 @@ def test_a_vehicle_needs_six_strong_frames_at_every_frame_rate(clip_at, fps):
 @pytest.mark.parametrize('fps, frames', [(30.0, 6), (60.0, 12)])
 def test_smoke_without_a_vehicle_is_judged_on_more_frames_where_they_lie_closer(clip_at, fps, frames):
     """*frames* strong and as many faint: their mean is below the threshold, that of the strong ones is not."""
-    result = clip_at(fps, [([], [(*CAR_SMOKE, p)]) for p in [0.97] * frames + [0.2] * frames])
+    strengths = [0.90] * frames + [0.25] * frames
+    result = clip_at(fps, [([], [(*CAR_SMOKE, p)]) for p in strengths])
+    assert mean_strength(strengths, 2 * frames) < MLConfig.smoke_map_unowned_min_strength
     assert result['total_smoke'] == 0
-    assert result['smoke_persistence']['unidentified']['strength'] == pytest.approx(0.740, abs=1e-3)
+    assert result['smoke_persistence']['unidentified']['strength'] == pytest.approx(
+        mean_strength(strengths, 2 * frames), abs=1e-3)
 
 
 def test_with_a_map_on_every_other_frame_six_frames_are_three_maps(clip_at):
@@ -217,7 +221,8 @@ def test_a_vehicle_must_smoke_long_and_strongly_enough(run, strengths, alarm):
     persistence = result['smoke_persistence']
     assert persistence['rule'] == {name.removeprefix('smoke_map_'): RULE[name] for name in (
         'smoke_map_min_hits', 'smoke_map_min_run', 'smoke_map_min_fraction', 'smoke_map_min_strength',
-        'smoke_map_strength_frames', 'smoke_map_window_rows')}
+        'smoke_map_strength_frames', 'smoke_map_window_rows',
+        'smoke_map_puff_hits', 'smoke_map_puff_run')}
     assert [t['strength'] for t in persistence['confirmed']] == ([pytest.approx(alarm)] if alarm else [])
     assert persistence['discarded_regions'] == (0 if alarm else hits)
 

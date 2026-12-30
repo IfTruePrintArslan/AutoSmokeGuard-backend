@@ -161,16 +161,18 @@ def test_its_type_counts_where_the_default_would_have_kept_the_box(run, sure, ki
 @pytest.mark.parametrize('threshold', [0.35, 0.75])
 @pytest.mark.parametrize('confidence, in_view', [(0.8, True), (0.6, True), (0.36, True), (0.34, False), (None, False)])
 def test_loose_smoke_beside_a_vehicle_in_view(run, helpers, threshold, confidence, in_view):  # noqa: F811
-    """A box from 0.35 on is a vehicle in view, listed or not; the smoke is not next to it."""
+    """Where only frames without a vehicle count: a box from 0.35 on is a vehicle in view, listed or not."""
     boxes = [] if confidence is None else car(confidence)[0]
-    result = run([(boxes, [(*BESIDE, 0.95)])] * 8, conf_threshold=threshold, smoke_helper_boxes=helpers)
+    result = run([(boxes, [(*BESIDE, 0.95)])] * 8, conf_threshold=threshold, smoke_helper_boxes=helpers,
+                 smoke_map_unowned_every_frame=False)
     assert smoking(result) == ([] if in_view else [(None, 'unidentified')] * 8)
     assert result['total_vehicles'] == (8 if confidence and confidence >= threshold else 0)
 
 
 @pytest.mark.parametrize('chosen, asked', [
     ({}, [0.15]), ({'smoke_helper_boxes': 'off'}, [0.35]), ({'conf_threshold': 0.75}, [0.15]),
-    ({'conf_threshold': 0.75, 'smoke_helper_boxes': 'off'}, [0.35]),
+    ({'conf_threshold': 0.75, 'smoke_helper_boxes': 'off'}, [0.75]),
+    ({'conf_threshold': 0.75, 'smoke_helper_boxes': 'off', 'smoke_map_unowned_every_frame': False}, [0.35]),
     ({'conf_threshold': 0.75, 'smoke_helper_boxes': 'off', 'smoke_map_unowned_min_strength': 0}, [0.75])])
 def test_the_detector_is_asked_once_a_frame_and_no_lower_than_needed(run, monkeypatch, chosen, asked):  # noqa: F811
     seen, scored = [], P.VehicleDetector._scored

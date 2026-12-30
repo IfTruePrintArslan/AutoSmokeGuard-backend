@@ -59,9 +59,9 @@ def test_the_shipped_operating_point(monkeypatch):
     # Videos: every region from 0.2 on counts, and the vehicle needs a mean strength.
     assert cfg.smoke_map_regions(one_frame=False) == (0.2, 2, 'max', 0.0, 0.0)
     assert (cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction) == (4, 3, 0.30)
-    assert (cfg.smoke_map_min_strength, cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows) == (0.85, 6, 30)
-    # ... and so does the smoke on frames without a vehicle.
-    assert cfg.smoke_map_unowned_min_strength == 0.77
+    assert (cfg.smoke_map_min_strength, cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows) == (0.70, 6, 30)
+    # ... and so does the smoke that no box owns.
+    assert cfg.smoke_map_unowned_min_strength == 0.70
     # Photos: one look decides, with and without a vehicle.
     assert cfg.smoke_map_regions(one_frame=True) == (0.2, 2, 'top5', 0.50, 0.60)
 

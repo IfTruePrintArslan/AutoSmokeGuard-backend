@@ -304,19 +304,26 @@ class MLConfig:
     smoke_map_min_run: int = 3
     smoke_map_min_fraction: float = 0.30
     smoke_map_window_rows: int = 30
+    #: A second way to hold these counts, for a short strong puff on a vehicle that is in view
+    #: for long: ``smoke_map_puff_hits`` rows with smoke, ``smoke_map_puff_run`` of them in a
+    #: row, with no share and no window.  0 hits: off.  The strength below is asked in both ways.
+    smoke_map_puff_hits: int = 6
+    smoke_map_puff_run: int = 4
     #: ... and this mean strength over its strongest frames, averaged as logits (over all its
     #: frames with smoke if there are fewer).  0: not asked.  A vehicle's is taken over
     #: ``smoke_map_strength_frames`` frames at every frame rate of a video.  That number and the
     #: window are those for a ``frame_sample_rate`` of 5 or more; below 5 both grow by 5 / rate.
     #: Where only every other sampled frame has a map, a skipped one takes over its neighbour's
     #: strength, so 6 frames are 3 maps (on 59 clean long videos: 4 false alarms instead of 3).
-    smoke_map_min_strength: float = 0.85
+    smoke_map_min_strength: float = 0.70
     smoke_map_strength_frames: int = 6
-    #: Smoke without a vehicle (:mod:`mlcore.smoke_unowned`): the same for the regions on frames
-    #: without a vehicle, joined over time.  0: never.  There is no window, and
+    #: Smoke that no box owns (:mod:`mlcore.smoke_unowned`): the strength it needs, its regions
+    #: joined over time.  0: it is never looked for.  There is no window and no puff way, and
     #: ``smoke_map_strength_frames`` is the number at three sampled frames a second: at more it
     #: grows with them (:func:`mlcore.tracking.frames_per_third`).
-    smoke_map_unowned_min_strength: float = 0.77
+    smoke_map_unowned_min_strength: float = 0.70
+    #: Whether it counts on every frame, or only on frames without a vehicle in view.
+    smoke_map_unowned_every_frame: bool = True
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
     #: this P(smoke) connect are one plume, and only the vehicle it belongs to is listed with
     #: smoke.  0: every vehicle that some of the smoke was given to is.
@@ -426,8 +433,8 @@ class MLConfig:
     def moved_by_sensitivity(self, strength: float) -> float:
         """*strength*, a threshold of the smoke map, moved by ``mask_threshold``: higher is stricter.
 
-        Their logits are added.  So 0.5 changes nothing, and 0.25 and 0.75 make 0.65 and 0.94 of
-        0.85: the same step for every threshold, in the unit the map is trained in.  0 means "not
+        Their logits are added.  So 0.5 changes nothing, and 0.25 and 0.75 make 0.44 and 0.88 of
+        0.70: the same step for every threshold, in the unit the map is trained in.  0 means "not
         asked" and stays 0.
         """
         if strength <= 0 or self.mask_threshold == 0.5:
@@ -501,6 +508,8 @@ class MLConfig:
             setattr(self, name, score)
         self.smoke_map_min_fraction = float(min(max(self.smoke_map_min_fraction, 0.0), 1.0))
         self.smoke_map_window_rows = max(0, int(self.smoke_map_window_rows))
+        self.smoke_map_puff_hits = max(0, int(self.smoke_map_puff_hits))
+        self.smoke_map_puff_run = max(1, int(self.smoke_map_puff_run))
         self.dbnet_weights = (os.environ.get("ASG_DBNET_WEIGHTS", "").strip()
                               or (str(self.dbnet_weights) if self.dbnet_weights else str(DBNET_WEIGHTS)))
         self.dbnet_stride = _stride(os.environ.get("ASG_DBNET_STRIDE", "").strip() or self.dbnet_stride)
