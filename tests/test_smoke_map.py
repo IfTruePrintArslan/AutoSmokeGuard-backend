@@ -26,7 +26,15 @@ from mlcore.config import (
     SMOKE_MAP_HEAD,
     SMOKE_MAP_HEAD_SHA256,
 )
-from mlcore.smoke_map import Backbone, SmokeMapNet, load_smoke_map, predict_map, smoke_map_status
+from mlcore.smoke_map import (
+    Backbone,
+    SmokeMapNet,
+    finish_map,
+    load_smoke_map,
+    predict_map,
+    smoke_map_status,
+    start_map,
+)
 from mlcore.weights import read_safetensors
 
 from . import tiny_smoke_map as tiny
@@ -314,6 +322,13 @@ def test_a_map_that_is_not_finite_is_an_error_not_a_clean_frame():
     net.heads[0].out[1].bias.fill_(float('nan'))
     with pytest.raises(FloatingPointError):
         predict_map(net, tiny.picture(96, 160), CPU)
+
+
+def test_a_map_can_be_started_now_and_finished_later():
+    net, first, second = tiny_net('plain'), tiny.picture(96, 160), tiny.picture(200, 330)
+    started = [start_map(net, first, CPU), start_map(net, second, CPU)]
+    np.testing.assert_array_equal(finish_map(started[0]), predict_map(net, first, CPU))
+    np.testing.assert_array_equal(finish_map(started[1]), predict_map(net, second, CPU))
 
 
 def test_the_frame_is_not_changed_and_may_be_a_view():

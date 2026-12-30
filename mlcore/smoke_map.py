@@ -359,11 +359,24 @@ def load_smoke_map(
         return net, ""
 
 
-@torch.inference_mode()
 def predict_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device) -> np.ndarray:
     """P(smoke) per patch of the resized raw BGR frame, ``float32`` of shape ``(rows, cols)``."""
+    return finish_map(start_map(net, raw_bgr, device))
+
+
+@torch.inference_mode()
+def start_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device) -> torch.Tensor:
+    """The first part of :func:`predict_map`: a GPU may still be at work on it, and the processor is free."""
     frame = torch.from_numpy(np.ascontiguousarray(net.fit(raw_bgr)))
-    out = net(frame[None].to(device))[0].cpu().numpy()
+    out = net(frame[None].to(device))[0]
+    if device.type == "mps":
+        torch.mps.Event().record()      # it starts now, not when somebody waits for the result
+    return out
+
+
+def finish_map(started: torch.Tensor) -> np.ndarray:
+    """The second part: the map itself."""
+    out = started.cpu().numpy()
     if not np.isfinite(out).all():   # would read as "no smoke" further on
         raise FloatingPointError("the smoke map is not finite")
     return out

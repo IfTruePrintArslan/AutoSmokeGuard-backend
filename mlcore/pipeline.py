@@ -1826,7 +1826,7 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
             return _SmokeGate(SMOKE_STATUS_FALLBACK, reason)
 
         stride = resolve_stride(cfg.smoke_map_stride, device)
-        motion, motion_reason = _video_motion(cfg, net, device, one_frame)
+        motion, motion_reason = _video_motion(cfg, net, device, stride, one_frame)
 
         def grid_fn(raw: np.ndarray) -> np.ndarray:
             try:
@@ -1852,7 +1852,7 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
         return _SmokeGate(SMOKE_STATUS_FALLBACK, f"smoke map check failed ({type(exc).__name__})")
 
 
-def _video_motion(cfg: MLConfig, net: Any, device: Any, one_frame: bool) -> tuple[Any, str]:
+def _video_motion(cfg: MLConfig, net: Any, device: Any, stride: int, one_frame: bool) -> tuple[Any, str]:
     """What corrects the smoke map *net* in one video (``mlcore.smoke_motion.VideoMotion``), or ``(None, why not)``."""
     from .smoke_motion import VideoMotion, load_motion_reader  # noqa: PLC0415
 
@@ -1863,7 +1863,9 @@ def _video_motion(cfg: MLConfig, net: Any, device: Any, one_frame: bool) -> tupl
     if reader is None:
         logger.warning("Motion reader not used: %s; the smoke map works without it.", reason)
         return None, reason
-    return VideoMotion(reader, cfg.smoke_motion_min_map), ""
+    # Where every sampled frame has a map, with a vehicle or without, a GPU can start on the next one early.
+    early = stride == 1 and cfg.smoke_map_lines(True)[1] > 0 and device.type != "cpu"
+    return VideoMotion(reader, cfg.smoke_motion_min_map, early), ""
 
 
 def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, str]:

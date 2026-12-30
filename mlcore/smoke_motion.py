@@ -402,24 +402,36 @@ class VideoMotion:
     knows what to do when a map fails, and not in its loop over the frames.
     """
 
-    def __init__(self, reader: MotionReader, least: float = 0.0) -> None:
-        """*least*: a map whose highest patch is below this one shows nothing, and stays as it is."""
-        self.reader, self.least = reader, least
+    def __init__(self, reader: MotionReader, least: float = 0.0, early: bool = False) -> None:
+        """*least*: a map whose highest patch is below this one shows nothing, and stays as it is.
+
+        *early*: each map is started when the one before it is finished.  Then a GPU makes it while the
+        processor measures the smoke of one frame, reads the next one from the file and improves it.
+        """
+        self.reader, self.least, self.early = reader, least, early
         #: The frames with a map so far, and those of them that the reader has looked at.
         self.counts = {"frames": 0, "frames_read": 0}
         self._around: tuple[_Seen, ...] = ()       # the frames around the one in hand ...
         self._at = 0                               # ... and its position among them
         self._maker: ThreadPoolExecutor | None = None
+        self._number: int | None = None            # that of the frame in hand
+        #: The frame after it: its number, and its picture at the size of the map.
+        self._next: tuple[int, Future] | None = None
+        #: The map that was started last, by the number of its frame.
+        self._started: dict[int, torch.Tensor] = {}
 
     def follow(self, frames: Iterable[Frame]) -> Iterator[Frame]:
         """The same *frames*, each as soon as those that its motion needs have been read."""
         settings = self.reader.settings
         around: deque[_Seen] = deque(maxlen=2 * settings.reach + 1)
         waiting: deque[Frame] = deque()
+        fitted: deque[tuple[int, Future]] = deque()        # their numbers, and they at the size of the map
         with ThreadPoolExecutor(1, thread_name_prefix="asg-motion") as self._maker:
             for frame in chain(frames, repeat(None)):          # None: the video is over
                 if frame is not None:
                     around.append(_Seen(self._maker.submit(_small, frame[2], settings)))
+                    if self.early:
+                        fitted.append((frame[0], self._maker.submit(self.reader.net.fit, frame[2])))
                     waiting.append(frame)
                     if len(waiting) <= settings.reach:
                         continue
@@ -428,16 +440,36 @@ class VideoMotion:
                 self._around, self._at = tuple(around), len(around) - len(waiting)
                 # Behind the frame in hand no whole frame is needed any more, and no work piles up.
                 self._around[self._at].small.exception()
+                if self.early:
+                    self._start(*fitted.popleft())
+                    self._next = fitted[0] if fitted else None
+                self._number = waiting[0][0]
                 yield waiting.popleft()
 
+    def _start(self, number: int, picture: Future) -> None:
+        """Start the map of the frame with this *number*, if that is not done yet."""
+        if number in self._started:
+            return
+        self._started.clear()
+        try:
+            self._started[number] = smoke_map.start_map(self.reader.net, picture.result(), self.reader.device)
+        except Exception:  # noqa: BLE001 - correct() makes it then, where an error is dealt with
+            logger.debug("The smoke map could not be started early.", exc_info=True)
+
     def correct(self, predict: Callable[[], np.ndarray]) -> np.ndarray:
-        """The smoke map that *predict* makes of the frame in hand, corrected if it shows anything."""
-        grid = predict()
+        """The smoke map of the frame in hand, corrected if it shows anything.
+
+        *predict* makes it, unless it was started early; in a second try it does so in any case.
+        """
+        started = self._started.pop(self._number, None)
+        grid = predict() if started is None else smoke_map.finish_map(started)
         read = grid.max() >= self.least
         if read:
             grid = self._read(grid)
         self.counts["frames"] += 1
         self.counts["frames_read"] += int(read)
+        if self._next is not None:
+            self._start(*self._next)
         return grid
 
     def _read(self, grid: np.ndarray) -> np.ndarray:

@@ -6,6 +6,8 @@ Only the networks are scripted (``ScriptedNetworks``, and ``ScriptedReader`` for
 the pictures the reader is asked with are made by the run itself, from a clip that moves.
 What the reader does with them is in ``test_smoke_motion.py``.
 """
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -70,6 +72,7 @@ class ScriptedReader:
     """The heads: *answer* turns the map of a frame into the corrected one."""
 
     settings = PictureSettings.from_meta(CONSTANTS, patch=16)
+    net, device = SimpleNamespace(fit=lambda raw: raw), 'scripted'
 
     def __init__(self, answer=lambda grid: grid):
         self.answer, self.asked = answer, []
@@ -86,10 +89,14 @@ class ScriptedReader:
 def run(networks, monkeypatch, tmp_path):  # noqa: F811
     """Analyse a panned clip of scripted frames with *reader* in the place of the heads (``None``: the real loader).
 
-    Frame ``i`` is frame ``5 * i`` of the file; ``run.raw`` has the pictures.
+    Frame ``i`` is frame ``5 * i`` of the file; ``run.raw`` has the pictures, ``run.started`` the frames whose map
+    was started ahead of time.
     """
     def analyse(frames, reader=None, name='out', device='mps', grid=ScriptedNetworks.grid, progress=None, **settings):
         networks(device=device, grid=grid, dbnet_grid=ScriptedNetworks.grid)
+        analyse.started = []
+        monkeypatch.setattr(smoke_map, 'start_map', lambda net, raw, device: (
+            analyse.started.append(ScriptedNetworks.index(raw)) or raw))
         if reader is not None:
             monkeypatch.setattr(smoke_motion, 'load_motion_reader', lambda *a: (reader, ''))
         clip = scripted_clip(monkeypatch, tmp_path, frames)
@@ -167,6 +174,20 @@ def test_a_clip_without_a_trace_of_smoke_is_never_read(run, monkeypatch):
     result = run(clip, ScriptedReader(), 'with', grid=map_of, **SAME)
     assert findings(result, 'smoke_source') == findings(without, 'smoke_source')
     assert result['smoke_source'] == {**without['smoke_source'], 'motion_reader': used(0, 8)}
+
+
+@pytest.mark.parametrize('device, setting, started', [
+    ('mps', {}, range(8)), ('mps', {'smoke_map_stride': '2'}, []),
+    ('mps', dict.fromkeys(['smoke_map_unowned_min_strength', 'smoke_motion_unowned_min_strength'], 0), []),
+    ('cpu', {'smoke_map_stride': '1'}, [])], ids=['every frame', 'every other', 'only with a vehicle', 'no GPU'])
+def test_a_gpu_that_makes_every_map_starts_each_one_early(run, device, setting, started):
+    """Without a GPU the processor would only do its work in another order."""
+    clip, settings = [smoke_of(0.9 - i / 50) for i in range(8)], {'device': device, **SAME, **setting}
+    without = run(clip, name='without', grid=map_of, smoke_motion=False, **settings)
+    assert run.started == []
+    result = run(clip, ScriptedReader(), 'with', grid=map_of, **settings)
+    assert run.started == list(started)
+    assert findings(result, 'smoke_source') == findings(without, 'smoke_source')
 
 
 def test_the_whole_chain_with_small_networks(motion_files, maps, monkeypatch, tmp_path):  # noqa: F811
@@ -291,6 +312,24 @@ def test_a_frame_the_reader_fails_on_gets_a_second_try(run, bad):
     result, fine = run([SMOKING] * 8, reader, grid=reader.map), run([SMOKING] * 8, ScriptedReader(), 'fine')
     assert findings(result) == findings(fine) and result['total_smoke'] == 8
     assert reader.asked == sorted([*range(8), bad])
+
+
+def test_an_error_behind_the_map_never_mixes_up_the_maps(run, monkeypatch):
+    """The next frame's has been started by then, and the second try needs this frame's again."""
+    clip = [smoke_of(0.9 - i / 50) for i in range(8)]
+    fine = run(clip, ScriptedReader(), 'fine', grid=map_of)
+    original, calls = smoke_cver.assign_regions, []
+
+    def fails_once(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 4:
+            raise RuntimeError('out of memory')
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(smoke_cver, 'assign_regions', fails_once)
+    result = run(clip, ScriptedReader(), grid=map_of)
+    assert len(calls) == 9 and run.started == list(range(8))
+    assert findings(result, 'smoke_source') == findings(fine, 'smoke_source')
 
 
 @pytest.mark.parametrize('bad', [0, 3, 7])

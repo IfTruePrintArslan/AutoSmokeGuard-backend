@@ -71,6 +71,8 @@ def networks(monkeypatch):
             (None, smoke_map_problem) if smoke_map_problem else ('map', '')))
         monkeypatch.setattr(dbnet, 'load_dbnet', lambda *a: (None, dbnet_problem) if dbnet_problem else ('dbnet', ''))
         monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device: grid(raw))
+        monkeypatch.setattr(smoke_map, 'start_map', lambda net, raw, device: raw)
+        monkeypatch.setattr(smoke_map, 'finish_map', grid)
         monkeypatch.setattr(dbnet, 'predict_grid', lambda net, raw, device: (dbnet_grid or grid)(raw))
         monkeypatch.setattr(P, 'empty_device_cache', lambda device: None)      # no real GPU in these tests
 
