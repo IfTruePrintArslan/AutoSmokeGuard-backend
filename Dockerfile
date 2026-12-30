@@ -104,6 +104,18 @@ COPY --from=builder /opt/venv /opt/venv
 # for model weights today.
 COPY . .
 
+# Second vehicle detector of videos (mlcore/detector.py): Ultralytics'
+# yolo26l-objv1-150.pt, 54 MB, AGPL-3.0, not in the repository. Kept only if its
+# size and sha256 match the pins (tools/fetch_vehicle_detector.py, standard
+# library only). A failed download does not fail the build -- videos are then
+# analysed with the first detector alone and each result says why.
+# --build-arg FETCH_SECOND_DETECTOR=0 builds without it.
+ARG FETCH_SECOND_DETECTOR=1
+RUN if [ "$FETCH_SECOND_DETECTOR" = "1" ]; then \
+        python tools/fetch_vehicle_detector.py \
+        || echo "Second vehicle detector not fetched; videos will use the first one alone"; \
+    fi
+
 # Backbone of the smoke map (mlcore/smoke_map.py), the smoke detector for photos
 # and videos: DINOv3 ViT-S/16, 86 MB, not in the repository. Downloaded from a
 # pinned Hugging Face revision and kept only if its size and sha256 match the

@@ -461,7 +461,11 @@ def status_lines(config: Any | None = None) -> list[str]:
                   else ", corrected by the motion reader")
         detector = _vehicle_detector_result(config, gate)
         vehicles = "vehicle detector: " + detector["model"] + (f" ({detector['reason']})" if detector["reason"] else "")
-        return [STATUS_MAP, f"smoke map on {gate.device}: photos; in videos {every}", vehicles, helpers]
+        second = []
+        if gate.second_wanted:
+            named = gate.as_result()["second_vehicle_detector"]
+            second = [f"second vehicle detector (videos): {named or f'not used ({gate.second_reason})'}"]
+        return [STATUS_MAP, f"smoke map on {gate.device}: photos; in videos {every}", vehicles, *second, helpers]
     return [STATUS_READY + instead, f"DB-Net on {gate.device}: {every}", helpers, STILLS_NOTE]
 
 

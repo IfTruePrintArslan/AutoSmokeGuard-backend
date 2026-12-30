@@ -50,6 +50,8 @@ ml_assets/dbnet/*
 # The same for the smoke map's backbone (--build-arg FETCH_SMOKE_MAP=0); its head,
 # the motion reader and the licence text do ride along.
 ml_assets/smoke_map/*.safetensors*
+# And for the second vehicle detector (--build-arg FETCH_SECOND_DETECTOR=0).
+ml_assets/yolo26l_objects365.pt*
 
 # Offline training code — invoked only via `python -m mlcore.training.*`;
 # mlcore/__init__.py does not import this subpackage, so the running server

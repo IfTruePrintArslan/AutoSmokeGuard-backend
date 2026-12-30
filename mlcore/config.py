@@ -106,6 +106,14 @@ SMOKE_MAP_HEAD_SHA256: str = "ba6e0d672e49cbdc0c581ae7af06e29600d485e2c7fadf47b5
 SMOKE_MOTION_WEIGHTS: Path = _committed_with_the_map("motion_reader.pt")
 SMOKE_MOTION_SHA256: str = "3643c0fb304d8d9d624cc35ba0e1bf9f38eb7fc05353b6ab03913c4e34df4e9b"
 
+#: The second vehicle detector of videos on the smoke map (``mlcore.detector.SecondVehicleDetector``):
+#: Ultralytics' ``yolo26l-objv1-150.pt``, trained on Objects365, AGPL-3.0.  NOT committed (54 MB): the
+#: launcher / Docker build download it (``tools/fetch_vehicle_detector.py``, which repeats these pins; a
+#: test keeps the two in step).  Missing or unverified -> the first detector alone.
+SMOKE_MAP_SECOND_WEIGHTS: Path = ML_ASSETS_DIR / "yolo26l_objects365.pt"
+SMOKE_MAP_SECOND_SHA256: str = "9979d8da65b081857af3a049fb3dc40dc66a341e03a99700433400aa9be17800"
+SMOKE_MAP_SECOND_SIZE_BYTES: int = 54_105_317
+
 #: Smoke sources (``MLConfig.smoke_source``), best first.  A source whose weights are
 #: missing or do not verify hands over to the next one.
 SMOKE_SOURCE_MAP = "smoke_map"   # photos and videos: regions of the smoke map
@@ -295,6 +303,11 @@ class MLConfig:
     #: missing or does not load.  ``None``: ``yolo11s.pt`` in place of the default
     #: ``yolo11n.pt``, any other ``yolo_weights`` stays.  ``""``: ``yolo_weights`` stays.
     smoke_map_yolo_weights: str | None = None
+    #: Second vehicle detector of a video on the smoke map, for the vehicles the first has no class for.
+    #: ``None``: ``yolo26l_objects365.pt`` in ``ml_assets``; ``""``: none.  It is asked for boxes from
+    #: ``smoke_map_second_conf`` on, or from 0.10 below ``conf_threshold`` if that is more.
+    smoke_map_second_weights: str | None = None
+    smoke_map_second_conf: float = 0.25
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
     # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``
     # and the two for photos, ``..._photo_confirm_threshold`` and ``..._photo_unowned_threshold``),
@@ -531,6 +544,9 @@ class MLConfig:
         if self.smoke_map_yolo_weights is None:
             default = self.yolo_weights == str(DEFAULT_YOLO_WEIGHTS)
             self.smoke_map_yolo_weights = str(SMOKE_MAP_YOLO_WEIGHTS) if default else ""
+        if self.smoke_map_second_weights is None:
+            self.smoke_map_second_weights = str(SMOKE_MAP_SECOND_WEIGHTS)
+        self.smoke_map_second_conf = float(min(max(self.smoke_map_second_conf, 0.01), 0.99))
         for name in ("smoke_map_min_blocks", "smoke_map_photo_min_blocks", "smoke_map_min_hits",
                      "smoke_map_min_run", "smoke_map_strength_frames"):
             setattr(self, name, max(1, int(getattr(self, name))))

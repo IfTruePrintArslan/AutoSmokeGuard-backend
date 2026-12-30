@@ -412,10 +412,16 @@ def run(
     temporary = output_dir is None
     root = Path(output_dir) if output_dir else Path(tempfile.mkdtemp(prefix="asg_selftest_"))
     vehicles = warm.get("vehicle_detector") or {}
+    if "second_vehicle_detector" in source:
+        named = source["second_vehicle_detector"]
+        second_line = f"  second  : {named or 'not used (' + source['second_vehicle_detector_reason'] + ')'}\n"
+    else:
+        second_line = ""
     print(
         f"  media   : {media_dir}\n  output  : {root}\n"
         f"  device  : {warm['device']}\n"
         f"  vehicles: {vehicles.get('model')}{' (' + vehicles['reason'] + ')' if vehicles.get('reason') else ''}\n"
+        f"{second_line}"
         f"  segmenter: {warm['segmenter_mode']}"
         f"{'' if warm['segmenter_ready'] else '  (checkpoint missing -- classical fallback)'}\n"
         f"  warmup  : {warm_seconds:.2f}s\n"

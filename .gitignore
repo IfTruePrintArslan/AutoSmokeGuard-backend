@@ -110,3 +110,7 @@ ml_assets/dbnet/*
 # motion_reader.pt) are ours and are tracked, like the licence text and
 # SOURCE.md.  The pattern also covers a half-finished download.
 ml_assets/smoke_map/*.safetensors*
+
+# Second vehicle detector (Ultralytics, 54 MB): downloaded by
+# tools/fetch_vehicle_detector.py.  The pattern also covers a half-finished download.
+ml_assets/yolo26l_objects365.pt*

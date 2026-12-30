@@ -10,13 +10,16 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from .config import DEFAULT_YOLO_WEIGHTS, MLConfig, device_string, get_device
+from .config import DEFAULT_YOLO_WEIGHTS, SMOKE_MAP_SECOND_SHA256, MLConfig, device_string, get_device
+from .smoke_helpers import HELPER_VEHICLE_TYPE
 from .tracking import iou
+from .weights import PinnedFile
 
 logger = logging.getLogger("asg.ml")
 
@@ -27,6 +30,20 @@ COCO_VEHICLE_CLASSES: dict[int, str] = {
     5: "bus",
     7: "truck",
 }
+
+#: Objects365 class name (lower case) -> the label the product uses; no other class is asked for.
+#: ``vehicle``: a vehicle of a type the product has no name for, or one whose class is a guess (the
+#: model calls an old bulldozer a "train").
+SECOND_VEHICLE_CLASSES: dict[str, str] = {
+    **dict.fromkeys(("car", "suv", "van", "sports car", "race car", "ambulance"), "car"),
+    **dict.fromkeys(("truck", "pickup truck", "fire truck"), "truck"),
+    "bus": "bus",
+    "motorcycle": "motorcycle",
+    **dict.fromkeys(("machinery vehicle", "crane", "train", "tricycle", "rickshaw"), HELPER_VEHICLE_TYPE),
+}
+#: The second detector's input size, and how far under a raised vehicle threshold it is asked.
+SECOND_IMGSZ = 640
+SECOND_BELOW_THRESHOLD = 0.10
 
 #: A helper box overlapping a kept box this much is the same vehicle (any class).
 HELPER_DUPLICATE_IOU = 0.5
@@ -222,13 +239,15 @@ class VehicleDetector:
             return []
 
         threshold = float(self.config.conf_threshold if conf is None else conf)
+        classes, options = self._classes()
         try:
             results = model.predict(
                 frame_bgr,
                 verbose=False,
                 device=self.device,
                 conf=threshold,
-                classes=sorted(COCO_VEHICLE_CLASSES),
+                classes=sorted(classes),
+                **options,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("YOLO inference failed on a frame: %s", exc)
@@ -254,7 +273,7 @@ class VehicleDetector:
         frame_h, frame_w = frame_bgr.shape[:2]
         scored: list[tuple[float, dict[str, Any]]] = []
         for (x1, y1, x2, y2), cls_id, score in zip(xyxy, cls_ids, confs):
-            label = COCO_VEHICLE_CLASSES.get(int(cls_id))
+            label = classes.get(int(cls_id))
             if label is None or score < threshold:
                 continue
             x = int(max(0, min(round(float(x1)), frame_w - 1)))
@@ -272,6 +291,10 @@ class VehicleDetector:
 
         scored.sort(key=lambda item: item[1]["confidence"], reverse=True)
         return scored
+
+    def _classes(self) -> tuple[dict[int, str], dict[str, Any]]:
+        """``({class number: label}, further arguments of predict)``."""
+        return COCO_VEHICLE_CLASSES, {}
 
     # -- geometry ---------------------------------------------------------- #
 
@@ -316,3 +339,53 @@ class VehicleDetector:
             y0, y1 = max(0, min(top, frame_h - 1)), min(frame_h, max(top + 1, y0 + 1))
 
         return {"x": int(x0), "y": int(y0), "w": int(x1 - x0), "h": int(y1 - y0)}
+
+
+class SecondVehicleDetector(VehicleDetector):
+    """A YOLO model trained on Objects365, for the vehicles the first detector does not see.
+
+    COCO has no class for a tractor or a machine, and the first detector misses some
+    motorcycles seen from close by; their smoke then goes to the neighbour.  What this one
+    adds to the first one's detections are vehicles like those.
+    """
+
+    def __init__(self, config: MLConfig) -> None:
+        super().__init__(replace(config, yolo_weights=str(config.smoke_map_second_weights)))
+        #: ``{class number: label}``, from the model's own names (:meth:`load`).
+        self.classes: dict[int, str] = {}
+
+    def load(self) -> str:
+        """Verify and load the weights: ``""``, or why this detector cannot run."""
+        path = Path(self.weights)
+        usable, reason = PinnedFile("second vehicle detector", path, SMOKE_MAP_SECOND_SHA256,
+                                    "fetch it with: python tools/fetch_vehicle_detector.py").status()
+        if not usable:
+            return reason
+        model = self._ensure_model()
+        if model is None:
+            return f"{path.name} does not load"
+        self.classes = {int(number): SECOND_VEHICLE_CLASSES[name.lower()] for number, name in model.names.items()
+                        if name.lower() in SECOND_VEHICLE_CLASSES}
+        return "" if self.classes else f"{path.name} has none of the vehicle classes"
+
+    def _classes(self) -> tuple[dict[int, str], dict[str, Any]]:
+        # Full precision: in half precision, though faster, smoke moved to another vehicle on a practice clip.
+        return self.classes, {"imgsz": SECOND_IMGSZ}
+
+    def find(self, frame_bgr: np.ndarray, known: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """The vehicles of this frame that are not among *known*, surest first; ``None``: the model failed.
+
+        One vehicle, one box: a box that is the same vehicle (:func:`_same_vehicle`) as one
+        of *known* or as a surer one of this model is left out.
+        """
+        conf = max(float(self.config.smoke_map_second_conf),
+                   float(self.config.conf_threshold) - SECOND_BELOW_THRESHOLD)
+        failed = self.failed
+        scored = self._scored(frame_bgr, conf)
+        if self.failed != failed:
+            return None
+        found: list[dict[str, Any]] = []
+        for _score, d in scored:
+            if not any(_same_vehicle(d["bbox"], k["bbox"]) for k in (*known, *found)):
+                found.append(d)
+        return found

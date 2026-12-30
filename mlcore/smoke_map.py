@@ -240,6 +240,74 @@ class MapHead(nn.Module):
         return self.out(x)[:, 0]
 
 
+def _unit_norm(x: torch.Tensor) -> torch.Tensor:
+    """LayerNorm, without weights of its own, over the channels of ``[n, channels, rows, cols]``."""
+    return F.layer_norm(x.permute(0, 2, 3, 1), (x.shape[1],)).permute(0, 3, 1, 2)
+
+
+class _JoinedHeads(nn.Module):
+    """Heads of one shape as one network: ``[n, heads, rows, cols]`` logits, those of each :class:`MapHead`.
+
+    One after the other, ten small heads cost as many small jobs for a GPU.  Here their
+    convolutions are grouped, one group a head.  The features that all heads get are
+    normalised once; each head's own scale and shift of that normalisation are folded
+    into the projection that follows it.
+    """
+
+    def __init__(self, heads: list[MapHead]) -> None:
+        super().__init__()
+        first = heads[0]
+        self.count, self.use = len(heads), first.use
+        self.depth, self.has_ctx = len(first.blocks), first.ctx is not None
+
+        def cat(get) -> torch.Tensor:
+            return torch.cat([get(head).detach() for head in heads])
+
+        def folded(norm, layer) -> tuple[torch.Tensor, torch.Tensor]:
+            """``layer(norm(x))`` as ``(weight, bias)`` of one layer on the normalised ``x``."""
+            weights, biases = [], []
+            for head in heads:
+                before, after = norm(head), layer(head)
+                flat = after.weight.detach().flatten(1)
+                weights.append((flat * before.weight.detach()).reshape(after.weight.shape))
+                biases.append(after.bias.detach() + flat @ before.bias.detach())
+            return torch.cat(weights), torch.cat(biases)
+
+        def keep(name: str, weight: torch.Tensor, bias: torch.Tensor) -> None:
+            self.register_buffer(f"{name}_w", weight, persistent=False)
+            self.register_buffer(f"{name}_b", bias, persistent=False)
+
+        for j in range(len(self.use)):
+            keep(f"lat{j}", *folded(lambda h: h.lat[j][0], lambda h: h.lat[j][1]))
+        if self.has_ctx:
+            keep("ctx", *folded(lambda h: h.ctx[0], lambda h: h.ctx[1]))
+        for i in range(self.depth):
+            keep(f"c{i}", cat(lambda h: h.blocks[i].c.weight), cat(lambda h: h.blocks[i].c.bias))
+            # one row a head: (heads, 1, 1, width), for tensors with the channels last
+            keep(f"n{i}", torch.stack([h.blocks[i].n.weight.detach() for h in heads])[:, None, None],
+                 torch.stack([h.blocks[i].n.bias.detach() for h in heads])[:, None, None])
+            keep(f"p{i}", cat(lambda h: h.blocks[i].p.weight), cat(lambda h: h.blocks[i].p.bias))
+        keep("out", *folded(lambda h: h.out[0], lambda h: h.out[1]))
+
+    def forward(self, features: list[torch.Tensor], cls_token: torch.Tensor) -> torch.Tensor:
+        dtype = self.out_w.dtype
+        x = sum(F.conv2d(_unit_norm(features[i]).to(dtype), getattr(self, f"lat{j}_w"), getattr(self, f"lat{j}_b"))
+                for j, i in enumerate(self.use))
+        if self.has_ctx:
+            ctx = F.layer_norm(cls_token, (cls_token.shape[-1],)).to(dtype)
+            x = x + F.linear(ctx, self.ctx_w, self.ctx_b)[:, :, None, None]
+        n, channels, rows, cols = x.shape
+        width = channels // self.count
+        for i in range(self.depth):
+            y = F.conv2d(x, getattr(self, f"c{i}_w"), getattr(self, f"c{i}_b"), padding=1, groups=self.count)
+            y = y.reshape(n, self.count, width, rows, cols).permute(0, 1, 3, 4, 2)
+            y = F.layer_norm(y, (width,)) * getattr(self, f"n{i}_w") + getattr(self, f"n{i}_b")
+            y = F.gelu(y.permute(0, 1, 4, 2, 3).reshape(n, channels, rows, cols))
+            x = x + F.conv2d(y, getattr(self, f"p{i}_w"), getattr(self, f"p{i}_b"), groups=self.count)
+        y = _unit_norm(x.reshape(n * self.count, width, rows, cols)).reshape(n, channels, rows, cols)
+        return F.conv2d(y, self.out_w, self.out_b, groups=self.count)
+
+
 # --------------------------------------------------------------------------- #
 # The whole network
 # --------------------------------------------------------------------------- #
@@ -255,6 +323,8 @@ class SmokeMapNet(nn.Module):
         if not all(0 <= i < len(backbone.blocks) for i in layers):
             raise ValueError("the backbone has too few layers for this head")
         self.backbone, self.heads = backbone, nn.ModuleList(heads)
+        #: The heads as one network, on a GPU (:meth:`place`); ``None``: they run one after the other.
+        self.joined: _JoinedHeads | None = None
         self.side, self.layers = int(side), tuple(layers)
         for name, value in (("mean", _MEAN), ("std", _STD)):
             self.register_buffer(name, torch.tensor(value).view(1, 3, 1, 1) * 255, persistent=False)
@@ -271,10 +341,12 @@ class SmokeMapNet(nn.Module):
 
     def place(self, device: torch.device) -> "SmokeMapNet":
         """Ready to predict on *device*.  On a GPU the backbone runs in half precision, as it
-        was evaluated; the heads and the rotary angles stay in float32."""
+        was evaluated, and the heads as one network in half precision (P within .002 of
+        float32); on the CPU everything stays in float32."""
         self.eval().requires_grad_(False).to(device)
         if device.type != "cpu":
             self.backbone.half()
+            self.joined = _JoinedHeads(list(self.heads)).half().to(device)
         return self
 
     def input_size(self, h: int, w: int) -> tuple[int, int]:
@@ -295,6 +367,8 @@ class SmokeMapNet(nn.Module):
         x = bgr.permute(0, 3, 1, 2).flip(1).float()   # BGR -> RGB, on the 0-255 scale
         x = ((x - self.mean) / self.std).to(self.backbone.cls_token.dtype)
         features, cls_token = self.backbone(x, self.layers)
+        if self.joined is not None:
+            return torch.sigmoid(self.joined(features, cls_token).float()).mean(1)
         return torch.stack([torch.sigmoid(head(features, cls_token)) for head in self.heads]).mean(0)
 
 

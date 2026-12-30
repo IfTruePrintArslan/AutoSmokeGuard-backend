@@ -639,6 +639,44 @@ committed. The other two smoke detectors keep `yolo11n`, which they were measure
 and so does the map if `yolo11s.pt` is missing or does not load. A detector named in the
 request (`settings.model`) is used as it is.
 
+**A second vehicle detector in videos.** `yolo11s` knows only car, motorcycle, bus and truck:
+it has no class for a tractor or a machine and misses some motorcycles seen from close by, and
+their smoke then goes to a neighbour. So a video on the smoke map is also read by Ultralytics'
+`yolo26l-objv1-150.pt`, trained on Objects365 (`smoke_map_second_weights`, kept as
+`ml_assets/yolo26l_objects365.pt`; `""` switches it off). Its boxes only decide whose smoke it
+is, so it is asked only on frames whose map has a region once the motion reader has corrected
+it. Where the map runs on every other frame, the frame after such a one takes its regions over
+and is asked as well. It gets the same picture as the first detector, at 640 pixels, and is
+asked for boxes from confidence 0.25 (`smoke_map_second_conf`), or from 0.10 below the vehicle
+threshold if that is more, of these classes only:
+
+| Its class | Listed as |
+|---|---|
+| car, suv, van, sports car, race car, ambulance | `car` |
+| truck, pickup truck, fire truck | `truck` |
+| bus | `bus` |
+| motorcycle | `motorcycle` |
+| machinery vehicle, crane, train, tricycle, rickshaw | `vehicle` |
+
+A box of it that is the same vehicle as one of the first detector (IoU 0.5 or more, or 90 % of
+the smaller box inside the other) or as a surer one of its own is left out. The others are
+vehicles like any: tracked, given smoke, listed, their plates read, counted. A helper box that
+is the same vehicle as one of them is dropped. Photos and the other smoke sources do not use it.
+
+If its file is missing or does not verify, does not load, or it fails on a frame, the run goes
+on with the first detector alone and never fails because of it. For a video on the smoke map
+`smoke_source` has `second_vehicle_detector` (the file name, or `null`) and
+`second_vehicle_detector_reason`.
+
+| File | In git | Size (bytes) | How it gets there | Licence |
+|---|---|---|---|---|
+| `ml_assets/yolo11s.pt` | yes | 19 MB | part of the source tree | AGPL-3.0 |
+| `ml_assets/yolo26l_objects365.pt` | no | 54,105,317 | the launcher (phase "ML assets — second vehicle detector"), the Docker build (`--build-arg FETCH_SECOND_DETECTOR=0` to skip) or `python tools/fetch_vehicle_detector.py`; sha256 `9979d8da…7800` | AGPL-3.0 |
+
+The second file is the unchanged asset of
+<https://github.com/ultralytics/assets/releases/tag/v8.4.0>, used only when its sha256 matches
+the pin in `mlcore/config.py`; see `THIRD_PARTY_NOTICES.md`.
+
 **The list and the pictures** (they never change whether there is an alarm):
 
 - *One vehicle, one entry.* A vehicle that the detector boxed twice, or that the tracker
@@ -743,10 +781,11 @@ was judged by the others.
   These numbers are older than the motion reader, which takes about 65 ms on the GPU for a map
   that it reads. Runs with it win time back on every frame, because the next map is made while
   the processor measures the smoke of one frame, reads the next one and improves it. Three 1080p
-  clips, while other programs used the machine too: 172 ms a sampled frame with the reader and
-  198 without it where no map had a trace of smoke, 195 and 193 where 21 of 46 had one, 245 and
-  213 (4.1 and 4.7 a second) where all 28 had. On the CPU nothing is won back, and a map that it
-  reads took 190 ms more: about 95 ms for every sampled frame of a clip where it reads them all.
+  clips, without the second vehicle detector and while other programs used the machine too: 172
+  ms a sampled frame with the reader and 198 without it where no map had a trace of smoke, 195
+  and 193 where 21 of 46 had one, 245 and 213 (4.1 and 4.7 a second) where all 28 had. On the
+  CPU nothing is won back, and a map that it reads took 190 ms more: about 95 ms for every
+  sampled frame of a clip where it reads them all.
 - **Sensitivity.** The admin's `smoke_mask_threshold` (0.5 by default) and the slider of
   the upload page, which sets it for one run (0.25 to 0.75), move the strength that smoke
   must have: with and without a vehicle, in videos and in photos. The logits are added
@@ -779,8 +818,8 @@ the log. The backbone is under the **DINOv3 License**, not an open-source licenc
 "smoke_map" | "dbnet_confirmed" | "still_image" | "fallback" | "off", "detector",
 "reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"` and
 `"motion_reader": {"used", "reason"}`, where the reason says why it did not correct the map
-(`a single frame has no motion` in a photo). If it was used, `"frames"` there is the number of
-maps and `"frames_read"` how many of them had a trace for it to look at. The worker stores
+(`a single frame has no motion` in a photo). If it was used, `"frames"` there counts the frames
+with a map and `"frames_read"` those with a trace for it to look at. The worker stores
 `smoke_source` in the run's `_runtime` stash and the PDF report prints it. When a file is
 missing or refused, the reason ends in `smoke map not used: <why>`. In the same way
 `["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id into
@@ -800,7 +839,8 @@ failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("
 says nothing then) or on a tenth of them or more (some vehicles may be missing), a file of
 which no frame could be processed. A detector chosen by a setting is no backup. Before a run,
 `GET /api/health/` says whether both files of the map are there and match
-(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), and
+(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), the same for
+the second vehicle detector (`ml_assets.second_vehicle_detector`), and
 `GET /api/settings` whether the next analysis will use it (`runtime.smoke_map`).
 
 ### Helper boxes: smoke of vehicles the detector is unsure about
