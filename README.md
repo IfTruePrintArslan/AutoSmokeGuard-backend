@@ -608,9 +608,12 @@ request (`settings.model`) is used as it is.
 it has no class for a tractor or a machine and misses some motorcycles seen from close by, and
 their smoke then goes to a neighbour. So a video on the smoke map is also read by Ultralytics'
 `yolo26l-objv1-150.pt`, trained on Objects365 (`smoke_map_second_weights`, kept as
-`ml_assets/yolo26l_objects365.pt`; `""` switches it off). Its boxes only decide whose smoke it
-is, so it is asked only on frames whose map has a region (with a map on every other frame, on
-those): the same picture as the first detector's, at 640 pixels, and is asked for boxes from confidence 0.25
+`ml_assets/yolo26l_objects365.pt`; `""` switches it off). Its boxes are vehicles of the list and
+decide alarms like the first detector's. It is asked on the sampled frames whose map has a region
+and, once it has added a vehicle of its own, on the two sampled frames after that one as well:
+it follows the vehicle until two frames in a row are without it. So a tractor or a machine is
+counted over the frames it is seen on, not only over those with smoke. It sees the same picture
+as the first detector, at 640 pixels, and is asked for boxes from confidence 0.25
 (`smoke_map_second_conf`), or from 0.10 below the vehicle threshold if that is more, of these
 classes only:
 

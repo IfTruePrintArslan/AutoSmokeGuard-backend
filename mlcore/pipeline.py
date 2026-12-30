@@ -36,7 +36,7 @@ from .config import (
     device_string,
     empty_device_cache,
 )
-from .detector import SecondVehicleDetector, VehicleDetector, _same_vehicle
+from .detector import SECOND_FOLLOW_FRAMES, SecondVehicleDetector, VehicleDetector, _same_vehicle
 from .intensity import (
     REFERENCE_FRAME_AREA,
     aggregate,
@@ -455,6 +455,8 @@ class _FrameAnalyzer:
         self.second: SecondVehicleDetector | None = None
         #: Why the second detector was given up during this run; ``""``: it was not.
         self.second_failure = ""
+        #: The last sampled frame on which it added a vehicle; ``None``: none yet.
+        self._second_own: int | None = None
         self.segmenter = SmokeSegmenter(config)
         #: The region source (smoke map or DB-Net); ``None`` keeps the shipped path.
         self.cver: Any = None
@@ -615,14 +617,22 @@ class _FrameAnalyzer:
                     weaker: list[dict[str, Any]], seq: int) -> dict[int, dict[str, Any]]:
         """Everything the region source does on one frame; can be repeated.
 
-        On a frame whose map has a region, the second vehicle detector's boxes first join *detections*, and
-        the helper boxes of *weaker* that double one of them leave it (both lists are changed in place).  On
-        a second try it finds those it added already, so it adds nothing twice.
+        The second vehicle detector is asked first, on a frame whose map has a region and on the
+        SECOND_FOLLOW_FRAMES sampled frames after one on which it added a vehicle.  Without the latter a
+        vehicle that only it sees would be there on frames with smoke alone: all its rows would have smoke
+        and follow one another.  Its boxes join *detections*, and the helper boxes of *weaker* that double
+        one of them leave it (both lists are changed in place).  On a second try it finds those it added
+        already, so it adds nothing twice.
         """
-        if getattr(self, "second", None) is not None and cver.has_regions(raw, working, seq):
-            found = self._second_vehicles(working, detections, seq)
-            detections.extend(found)
-            weaker[:] = [w for w in weaker if not any(_same_vehicle(w["bbox"], d["bbox"]) for d in found)]
+        if getattr(self, "second", None) is not None:
+            region = cver.has_regions(raw, working, seq)        # the map of the frame is made first
+            last = getattr(self, "_second_own", None)
+            if region or last is not None and seq - last <= SECOND_FOLLOW_FRAMES:
+                found = self._second_vehicles(working, detections, seq)
+                if found:
+                    self._second_own = seq
+                detections.extend(found)
+                weaker[:] = [w for w in weaker if not any(_same_vehicle(w["bbox"], d["bbox"]) for d in found)]
         smoke = cver.analyze(raw, working, detections, smoke_blob_floor(working.shape), index=seq)
         helpers: list[dict[str, Any]] = []
         if getattr(self, "helper_boxes", False) and getattr(self, "helper_failure", None) is None:

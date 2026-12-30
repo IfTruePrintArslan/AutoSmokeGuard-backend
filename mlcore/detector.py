@@ -44,6 +44,9 @@ SECOND_VEHICLE_CLASSES: dict[str, str] = {
 #: The second detector's input size, and how far under a raised vehicle threshold it is asked.
 SECOND_IMGSZ = 640
 SECOND_BELOW_THRESHOLD = 0.10
+#: Sampled frames without a vehicle of its own after which the second detector is no longer asked
+#: for that reason (``mlcore.pipeline._FrameAnalyzer._ask_source``).
+SECOND_FOLLOW_FRAMES = 2
 
 #: A helper box overlapping a kept box this much is the same vehicle (any class).
 HELPER_DUPLICATE_IOU = 0.5

@@ -248,7 +248,7 @@ def test_no_other_smoke_source_loads_it(networks, monkeypatch, second, overrides
 
 
 # --------------------------------------------------------------------------- #
-# only where the map has a region
+# only where the map has a region, and behind its own vehicles
 # --------------------------------------------------------------------------- #
 class Watches(Second):
     """Notes the scripted frame of every question."""
@@ -274,14 +274,84 @@ def frames_with(result, vehicle_type, smoking=False):
     return [v['frame_number'] for v in of_type(result, vehicle_type) if v['smoke'] or not smoking]
 
 
-def test_it_is_asked_only_on_frames_with_a_region(networks, monkeypatch, tmp_path, second):
+def test_it_is_asked_from_the_first_region_on_as_long_as_it_sees_its_vehicle(networks, monkeypatch, tmp_path,
+                                                                             second):
     networks()
     model = Watches(TRACTOR)
-    blobs = [[], [TRUCK_SMOKE], [ONE_PATCH], [TRUCK_SMOKE], [], [TRUCK_SMOKE], [TRUCK_SMOKE], []]
+    blobs = [[], [TRUCK_SMOKE], [ONE_PATCH], [TRUCK_SMOKE], [], [], [], []]
     result = clip_of(monkeypatch, tmp_path, second(model=model), blobs)
-    assert model.frames == [1, 3, 5, 6]
-    assert frames_with(result, 'vehicle') == [1, 3, 5, 6]
+    assert model.frames == list(range(1, 8)) == frames_with(result, 'vehicle')
     assert frames_with(result, 'car') == list(range(8))
+
+
+class Passes(Watches):
+    """Its vehicle is in the picture on *there* only."""
+
+    def __init__(self, *there):
+        super().__init__(TRACTOR)
+        self.there = there
+
+    def predict(self, image, conf, **kwargs):
+        found = super().predict(image, conf, **kwargs)
+        return found if self.frames[-1] in self.there else ScriptedYolo([]).predict(image, conf)
+
+
+@pytest.mark.parametrize('there, asked', [
+    ((1,), [1, 2, 3]),                  # two frames without it, then not any more
+    ((1, 3), [1, 2, 3, 4, 5]),          # seen again on the second: followed on
+    ((1, 2, 3, 4), [1, 2, 3, 4, 5, 6]),
+    ((), [1]),                          # nothing of its own: nothing to follow
+])
+def test_it_follows_its_vehicle_until_two_frames_are_without_it(networks, monkeypatch, tmp_path, second, there, asked):
+    networks()
+    model = Passes(*there)
+    result = clip_of(monkeypatch, tmp_path, second(model=model), [[], [TRUCK_SMOKE]] + [[]] * 7)
+    assert model.frames == asked
+    assert frames_with(result, 'vehicle') == list(there)
+
+
+def test_a_box_the_first_one_has_already_is_not_followed(networks, monkeypatch, tmp_path, second):
+    networks()
+    model = Watches(row(CAR_ROW[:4], 0.9, 'suv'))
+    clip_of(monkeypatch, tmp_path, second(model=model), [[], [CAR_SMOKE], [], [], []])
+    assert model.frames == [1]
+
+
+def test_single_regions_far_apart_do_not_make_a_lone_tractor_smoke(networks, monkeypatch, tmp_path, second):
+    """Asked only where there is smoke, its rows would all have some and follow one another."""
+    networks()
+    blobs = ([[TRUCK_SMOKE]] + [[]] * 9) * 4
+    result = clip_of(monkeypatch, tmp_path, second(TRACTOR), blobs, rows=())
+    assert frames_with(result, 'vehicle') == list(range(40))
+    assert result['total_smoke'] == 0 and result['smoke_persistence']['confirmed_vehicles'] == 0
+
+
+def test_a_tractor_smoking_in_bursts_is_one_vehicle(networks, monkeypatch, tmp_path, second):
+    networks()
+    blobs = ([[TRUCK_SMOKE]] * 4 + [[]] * 8) * 5
+    result = clip_of(monkeypatch, tmp_path, second(TRACTOR), blobs)
+    assert result['total_smoke'] > 0
+    assert [e['vehicle_type'] for e in result['identified_vehicles']] == ['car', 'vehicle']
+    assert len({v['track_index'] for v in of_type(result, 'vehicle')}) == 1
+
+
+def test_a_second_try_on_a_followed_frame_changes_nothing(networks, monkeypatch, tmp_path, second):
+    from mlcore.smoke_map_source import MapSource
+
+    networks()
+    model, planes, calls = Watches(TRACTOR), MapSource.plume_regions, []
+
+    def fails_once(self, boxes):
+        calls.append(1)
+        if len(calls) == 3:                 # the third frame, one asked only to follow
+            raise RuntimeError('out of memory')
+        return planes(self, boxes)
+
+    monkeypatch.setattr(MapSource, 'plume_regions', fails_once)
+    result = clip_of(monkeypatch, tmp_path, second(model=model), [[TRUCK_SMOKE]] + [[]] * 5)
+    assert result['smoke_source']['status'] == 'smoke_map'
+    assert model.frames == [0, 1, 2, 2, 3, 4, 5]
+    assert frames_with(result, 'vehicle') == list(range(6))
 
 
 def test_what_it_finds_gets_the_smoke_of_that_same_frame(networks, monkeypatch, tmp_path, second):
@@ -307,11 +377,13 @@ def test_the_map_still_runs_once_a_frame(networks, monkeypatch, tmp_path, second
     assert seen == list(range(6))
 
 
-def test_with_a_map_on_every_other_frame_only_those_are_asked(networks, monkeypatch, tmp_path, second):
+def test_with_a_map_on_every_other_frame_it_follows_over_the_frames_between(networks, monkeypatch, tmp_path, second):
+    """A region starts it on a frame with a map; following counts every sampled frame."""
     networks()
     model = Watches(TRACTOR)
-    result = clip_of(monkeypatch, tmp_path, second(model=model, smoke_map_stride='2'), [[TRUCK_SMOKE]] * 8)
-    assert model.frames == [0, 2, 4, 6] == frames_with(result, 'vehicle')
+    blobs = [[], [TRUCK_SMOKE], [TRUCK_SMOKE]] + [[]] * 5
+    result = clip_of(monkeypatch, tmp_path, second(model=model, smoke_map_stride='2'), blobs)
+    assert model.frames == list(range(2, 8)) == frames_with(result, 'vehicle')
 
 
 def test_a_map_that_needs_a_second_try_adds_each_vehicle_once(networks, monkeypatch, tmp_path, second):
