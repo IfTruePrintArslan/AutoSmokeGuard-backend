@@ -1762,9 +1762,11 @@ SMOKE_REASON_SINGLE_FRAME = ("video with a single sampled frame: SmokeUNet exhau
 SMOKE_REASON_OFF = "smoke_source is 'unet': SmokeUNet exhaust-ROI path for all media"
 #: Followed by why: the end of the reason of a run that should have used the smoke map and could not.
 SMOKE_REASON_NO_MAP = "smoke map not used: "
-#: Why the smoke map is not corrected by what moves (mlcore.smoke_motion).
+#: Why the smoke map is not corrected by what moves (mlcore.smoke_motion).  Where it is not meant to be:
 MOTION_REASON_ONE_FRAME = "a single frame has no motion"
 MOTION_REASON_OFF = "switched off"
+MOTION_REASONS_BY_DESIGN = (MOTION_REASON_ONE_FRAME, MOTION_REASON_OFF, SMOKE_EXTRAS_LEFT_OUT)
+#: Where it is, and the reader failed (or :func:`mlcore.smoke_motion.load_motion_reader` says why there is none):
 MOTION_REASON_FAILED = "failed during the run ({}) at frame {}, twice"
 
 
@@ -1943,13 +1945,13 @@ def _video_motion(cfg: MLConfig, net: Any, device: Any, stride: int, one_frame: 
 
     if one_frame:
         return None, MOTION_REASON_ONE_FRAME
+    if not cfg.smoke_motion or not cfg.smoke_extras_on_cpu and device.type == "cpu":
+        reason = SMOKE_EXTRAS_LEFT_OUT if cfg.smoke_motion else MOTION_REASON_OFF
+        logger.info("Motion reader %s.", reason)
+        return None, reason
     if "motion_reader" in failures:
         return None, MOTION_REASON_FAILED.format(*failures["motion_reader"])
-    if cfg.smoke_motion and not cfg.smoke_extras_on_cpu and device.type == "cpu":
-        logger.info("Motion reader %s.", SMOKE_EXTRAS_LEFT_OUT)
-        return None, SMOKE_EXTRAS_LEFT_OUT
-    reader, reason = (load_motion_reader(cfg.smoke_motion_weights, net, device) if cfg.smoke_motion
-                      else (None, MOTION_REASON_OFF))
+    reader, reason = load_motion_reader(cfg.smoke_motion_weights, net, device)
     if reader is None:
         logger.warning("Motion reader not used: %s; the smoke map works without it.", reason)
         return None, reason
@@ -2115,7 +2117,8 @@ def _smoke_detector_result(analyzer: Any, gate: _SmokeGate, dbnet_failure: tuple
     finder = getattr(analyzer, "detector", None)
     return run_notes.smoke_detector(source, better, frames=frames,
                                     vehicle_failures=(getattr(finder, "failed", 0), getattr(finder, "asked", 0)),
-                                    smaller_vehicle_detector=bool(gate.vehicle_detector_reason))
+                                    smaller_vehicle_detector=bool(gate.vehicle_detector_reason),
+                                    motion_reader_missing=gate.motion_reason not in ("", *MOTION_REASONS_BY_DESIGN))
 
 
 def _vehicle_detector_result(cfg: MLConfig, gate: _SmokeGate) -> dict[str, Any]:

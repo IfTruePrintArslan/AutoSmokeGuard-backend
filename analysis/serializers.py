@@ -513,8 +513,9 @@ class SmokeDetectorSerializer(serializers.Serializer):
                   'did not work.')
     note = serializers.CharField(
         allow_blank=True,
-        help_text='What and why, in a plain sentence; empty when `backup` is '
-                  'false.')
+        help_text='What and why, in plain sentences; empty when there is '
+                  'nothing to say. With `backup` false it names a step that '
+                  'only improves the smoke map and did not run.')
 
 
 class AnalysisDetailSerializer(AnalysisRowSerializer):

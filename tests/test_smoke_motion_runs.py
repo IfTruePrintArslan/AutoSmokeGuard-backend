@@ -53,6 +53,9 @@ from .test_smoke_motion import (  # noqa: F401  (fixtures)
 
 ONE_FRAME = {'used': False, 'reason': 'a single frame has no motion'}
 LEFT_OUT = 'left out on a machine without a GPU (smoke_extras_on_cpu)'
+#: What the reader of the result is told: nothing, or that the reader is missing although it should be there.
+NOTHING = {'source': 'smoke_map', 'backup': False, 'note': ''}
+MISSING = {**NOTHING, 'note': 'The step that looks at movement did not run, so faint smoke may be missed.'}
 SMOKING, CLEAN = ([CAR_ROW], [CAR_SMOKE]), ([CAR_ROW], [])
 #: The strength that smoke needs, of a vehicle and without one: on the plain map and on the corrected one.
 LINES = {'smoke_map_min_strength': 0.5, 'smoke_map_unowned_min_strength': 0.6,
@@ -134,6 +137,7 @@ def test_smoke_that_only_the_reader_sees_is_an_alarm_and_smoke_it_takes_away_is_
     assert found['smoke_source'] == {
         'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
         'smoke_map_stride': 1, 'motion_reader': used(8)}
+    assert found['smoke_detector'] == NOTHING
     gone = run([SMOKING] * 8, ScriptedReader(np.zeros_like), 'gone')
     assert gone['total_smoke'] == 0 and gone['smoke_source']['motion_reader'] == used(8)
     assert run([SMOKING] * 8, name='alone', smoke_motion=False)['total_smoke'] == 8
@@ -220,6 +224,7 @@ def test_a_photo_and_a_video_of_one_frame_have_no_motion(photo_networks, run, mo
     monkeypatch.setattr(smoke_motion, 'load_motion_reader', must_not_run)
     for result in (run_photo(tmp_path, SMOKING, 'photo', smoke_motion=True), run([SMOKING], name='video')):
         assert result['smoke_source']['motion_reader'] == ONE_FRAME and result['total_smoke'] == 1
+        assert result['smoke_detector'] == NOTHING
 
 
 @pytest.mark.parametrize('promised, yielded, counts, motion', [
@@ -246,15 +251,17 @@ def test_without_the_reader_the_map_works_alone_and_the_run_says_why_once(
     reason = {'switched off': 'switched off', 'another backbone': 'the motion reader was trained on another backbone',
               'missing': 'motion reader not found (motion_reader.pt); it is part of the source tree',
               'other bytes': f'motion reader failed the sha256 check (got {tiny.sha256(b"something else")[:12]}...)'}
-    with caplog.at_level('WARNING', logger='asg.ml'):
+    with caplog.at_level('INFO', logger='asg.ml'):
         result = run([SMOKING] * 8, smoke_motion=problem != 'switched off', smoke_motion_weights=str(path), **SAME)
     assert result['smoke_source'] == {
         'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
         'smoke_map_stride': 1, 'motion_reader': {'used': False, 'reason': reason[problem]}}
-    assert [record.getMessage() for record in caplog.records] == [
-        f'Motion reader not used: {reason[problem]}; the smoke map works without it.']
+    said = ('INFO', 'Motion reader switched off.') if problem == 'switched off' else (
+        'WARNING', f'Motion reader not used: {reason[problem]}; the smoke map works without it.')
+    assert [(r.levelname, r.getMessage()) for r in caplog.records if 'otion reader' in r.getMessage()] == [said]
+    assert result['smoke_detector'] == (NOTHING if problem == 'switched off' else MISSING)
     alone = run([SMOKING] * 8, ScriptedReader(), 'alone', **SAME)
-    assert findings(result, 'smoke_source') == findings(alone, 'smoke_source')
+    assert findings(result, 'smoke_source', 'smoke_detector') == findings(alone, 'smoke_source', 'smoke_detector')
 
 
 @pytest.mark.parametrize('device, on_cpu, there', [
@@ -269,6 +276,7 @@ def test_on_the_processor_alone_it_is_left_out_unless_asked_for(run, networks, m
         result = run([smoke_of(0.65)] * 8, ScriptedReader() if there else None, device=device, grid=map_of, **settings)
     assert result['smoke_source']['motion_reader'] == (used(maps) if there else {'used': False, 'reason': LEFT_OUT})
     assert result['total_smoke'] == (0 if there else 8), 'between the two lines'
+    assert result['smoke_detector'] == NOTHING, 'by design, not a fault'
     assert [(r.levelname, r.getMessage()) for r in caplog.records if 'otion reader' in r.getMessage()] == (
         [] if there else [('INFO', f'Motion reader {LEFT_OUT}.')])
     named = 'every sampled frame, corrected by the motion reader' if device != 'cpu' else (
@@ -383,6 +391,7 @@ def test_after_two_failures_the_map_works_alone_from_the_first_frame_on(run, pas
     assert passes == [8, 8] and reader.asked == [*range(bad + 1), bad], 'and is not asked any more'
     assert alone['total_smoke'] == 8 == result['total_smoke']
     assert result['smoke_source'] == {**alone['smoke_source'], 'motion_reader': gave_up(bad)}
+    assert (alone['smoke_detector'], result['smoke_detector']) == (NOTHING, MISSING)
     assert findings(result, 'smoke_source', 'smoke_detector') == findings(alone, 'smoke_source', 'smoke_detector')
     assert written(tmp_path / 'out') == written(tmp_path / 'alone')
 

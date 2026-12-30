@@ -855,11 +855,13 @@ true, something stood in for a better part or did not work, and `note` says what
 sentence, without file names and errors: a smoke detector that was not available or
 failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("0 vehicles"
 says nothing then) or on a tenth of them or more (some vehicles may be missing), a file of
-which no frame could be processed. A detector chosen by a setting is no backup. Before a run,
-`GET /api/health/` says whether both files of the map are there and match
+which no frame could be processed. If only the motion reader is missing, refused or failed,
+`note` says so and `backup` stays false, because the smoke map itself ran; there is no note
+where it is switched off or left out by design. A detector chosen by a setting is no backup.
+Before a run, `GET /api/health/` says whether both files of the map are there and match
 (`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), the same for
-the second vehicle detector (`ml_assets.second_vehicle_detector`), and
-`GET /api/settings` whether the next analysis will use it (`runtime.smoke_map`).
+the second vehicle detector (`ml_assets.second_vehicle_detector`), and `GET /api/settings`
+whether the next analysis will use it (`runtime.smoke_map`).
 
 ### Helper boxes: smoke of vehicles the detector is unsure about
 
