@@ -1,0 +1,335 @@
+"""The second vehicle detector (Objects365) of videos on the smoke map.
+
+``yolo11s`` has no class for a tractor or a machine and misses some motorcycles, so their
+smoke goes to the neighbour.  A second model finds them; its boxes are vehicles like the
+first one's.  The networks are scripted; the detectors' code, the frame analyzer, the
+tracker and the persistence rule are real.
+"""
+import hashlib
+
+import pytest
+
+from mlcore import detector as D
+from mlcore import pipeline as P
+from mlcore import smoke_cver, smoke_map
+from mlcore.config import MLConfig
+
+from .test_smoke_before_helper_boxes import CAR, ScriptedNetworks, ScriptedYolo, scripted_clip
+from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
+    CAR_ROW,
+    CAR_SMOKE,
+    NOT_FOUND,
+    TRUCK_ROW,
+    TRUCK_SMOKE,
+    config,
+    networks,
+    no_environment_override,
+)
+
+NAME = 'yolo26l_objects365.pt'
+#: Numbers unlike any real model's, and capitals: the classes are looked up by name.
+NAMES = {0: 'Person', 3: 'Car', 4: 'SUV', 6: 'Van', 9: 'Sports Car', 11: 'Race car', 12: 'Ambulance', 20: 'Truck',
+         21: 'Pickup Truck', 22: 'Fire Truck', 30: 'Bus', 40: 'Motorcycle', 50: 'Machinery Vehicle', 51: 'Crane',
+         52: 'Train', 53: 'Tricycle', 54: 'Rickshaw', 60: 'Carriage', 61: 'Bicycle'}
+NUMBER = {name.lower(): number for number, name in NAMES.items()}
+TYPES = {'car': 'car', 'suv': 'car', 'van': 'car', 'sports car': 'car', 'race car': 'car', 'ambulance': 'car',
+         'truck': 'truck', 'pickup truck': 'truck', 'fire truck': 'truck', 'bus': 'bus', 'motorcycle': 'motorcycle',
+         'machinery vehicle': 'vehicle', 'crane': 'vehicle', 'train': 'vehicle', 'tricycle': 'vehicle',
+         'rickshaw': 'vehicle'}
+
+
+def row(box, confidence, name):
+    return (*box, confidence, NUMBER[name])
+
+
+class Second:
+    """The second model: the same rows in every frame; an exception from call *broken_from* on."""
+
+    names = NAMES
+
+    def __init__(self, *rows, broken_from=None):
+        self.rows, self.broken_from, self.calls = rows, broken_from, []
+
+    def predict(self, frame, conf, **kwargs):
+        self.calls.append({'conf': conf, **kwargs})
+        if self.broken_from is not None and len(self.calls) > self.broken_from:
+            raise RuntimeError('out of memory')
+        return ScriptedYolo([r for r in self.rows if r[5] in kwargs['classes']]).predict(frame, conf)
+
+
+@pytest.fixture
+def second(monkeypatch, tmp_path):
+    """The weights' file with its pin, and the model it loads; returns the settings of a run with them."""
+    weights = tmp_path / 'weights' / NAME
+    weights.parent.mkdir()
+    weights.write_bytes(b'scripted objects365')
+    monkeypatch.setattr(D, 'SMOKE_MAP_SECOND_SHA256', hashlib.sha256(weights.read_bytes()).hexdigest())
+
+    def make(*rows, broken_from=None, model=None, **overrides):
+        make.model = model or Second(*rows, broken_from=broken_from)
+        monkeypatch.setattr(D.SecondVehicleDetector, '_ensure_model', lambda self: make.model)
+        return config(**{'smoke_map_second_weights': str(weights), **overrides})
+
+    make.weights = weights
+    return make
+
+
+def finder(second, *rows, **overrides):
+    made = D.SecondVehicleDetector(second(*rows, **overrides).validate())
+    assert made.load() == ''
+    return made
+
+
+def frame():
+    import numpy as np
+
+    return np.zeros((240, 320, 3), dtype=np.uint8)
+
+
+def box(x, y, w, h, vehicle_type='car'):
+    return {'bbox': {'x': x, 'y': y, 'w': w, 'h': h}, 'vehicle_type': vehicle_type, 'confidence': 0.9}
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+def test_the_default_file_and_the_clamped_confidence(monkeypatch):
+    from mlcore import config as C
+
+    monkeypatch.setattr(C, 'SMOKE_MAP_SECOND_WEIGHTS', C.ML_ASSETS_DIR / NAME)   # tests run with it off
+    cfg = MLConfig().validate()
+    assert cfg.smoke_map_second_weights == str(C.ML_ASSETS_DIR / NAME) and cfg.smoke_map_second_conf == 0.25
+    assert MLConfig(smoke_map_second_weights='').validate().smoke_map_second_weights == ''
+    assert MLConfig(yolo_weights='a.pt').validate().smoke_map_second_weights == str(C.ML_ASSETS_DIR / NAME)
+    assert MLConfig(smoke_map_second_conf=0).validate().smoke_map_second_conf == 0.01
+    assert MLConfig(smoke_map_second_conf=3).validate().smoke_map_second_conf == 0.99
+
+
+# --------------------------------------------------------------------------- #
+# types, classes, order, duplicates, threshold
+# --------------------------------------------------------------------------- #
+def test_types_go_by_the_class_names_of_the_model(second):
+    rows = [row((8 * i, 0, 8 * i + 6, 6), 0.9 - i / 100, name) for i, name in enumerate(TYPES)]
+    rows += [row((0, 100, 50, 150), 0.99, name) for name in ('person', 'carriage', 'bicycle')]
+    made = finder(second, *rows)
+    got = made.find(frame(), [])
+    assert [d['vehicle_type'] for d in got] == list(TYPES.values())
+    (call,) = second.model.calls
+    assert sorted(call['classes']) == sorted(NUMBER[name] for name in TYPES) and call['imgsz'] == 640
+
+
+def test_known_vehicles_are_not_taken_again(second):
+    known = [box(0, 0, 100, 100)]
+    made = finder(
+        second,
+        row((0, 0, 100, 100), 0.9, 'car'),          # the same place
+        row((60, 0, 160, 100), 0.8, 'truck'),       # IoU 0.25, 40 % inside: another vehicle
+        row((10, 10, 40, 40), 0.7, 'car'),          # wholly inside the known box
+    )
+    assert [d['vehicle_type'] for d in made.find(frame(), known)] == ['truck']
+
+
+@pytest.mark.parametrize('other, taken', [
+    ((0, 0, 100, 50), False),       # IoU 0.50
+    ((0, 0, 100, 49), False),       # IoU 0.49, but wholly inside
+    ((51, 0, 151, 100), True),      # IoU 0.32, 49 % inside
+    ((10, 0, 110, 100), False),     # IoU 0.82
+    ((11, 50, 111, 150), True),     # just apart from both rules
+])
+def test_the_limits_are_those_of_the_same_vehicle(second, other, taken):
+    made = finder(second, row(other, 0.9, 'car'))
+    assert bool(made.find(frame(), [box(0, 0, 100, 100)])) is taken
+
+
+def test_ninety_percent_inside_is_the_same_vehicle_and_less_is_not(second):
+    known = [box(0, 0, 100, 100)]
+    assert finder(second, row((91, 0, 101, 100), 0.9, 'car')).find(frame(), known) == []
+    assert len(finder(second, row((92, 0, 112, 100), 0.9, 'car')).find(frame(), known)) == 1
+
+
+def test_of_two_of_its_own_boxes_on_one_vehicle_the_surer_stays(second):
+    made = finder(second, row((200, 100, 300, 200), 0.4, 'car'), row((202, 100, 302, 200), 0.8, 'machinery vehicle'),
+                  row((20, 20, 80, 80), 0.6, 'bus'))
+    assert [(d['vehicle_type'], d['confidence']) for d in made.find(frame(), [])] == [('vehicle', 0.8), ('bus', 0.6)]
+
+
+@pytest.mark.parametrize('threshold, asked', [(0.15, 0.25), (0.35, 0.25), (0.5, 0.4), (0.75, 0.65)])
+def test_the_threshold_follows_a_raised_slider_and_never_drops_below_its_own(second, threshold, asked):
+    made = finder(second, row((0, 0, 50, 50), 0.66, 'car'), row((100, 0, 150, 50), 0.3, 'car'),
+                  conf_threshold=threshold)
+    got = made.find(frame(), [])
+    assert second.model.calls[0]['conf'] == pytest.approx(asked)
+    assert len(got) == (2 if asked < 0.3 else 1)
+
+
+# --------------------------------------------------------------------------- #
+# whole runs
+# --------------------------------------------------------------------------- #
+TRACTOR = row(TRUCK_ROW[:4], 0.6, 'machinery vehicle')    # where only the first one's weak box is
+
+
+def run(monkeypatch, tmp_path, cfg, rows=(CAR_ROW,), blobs=(CAR_SMOKE, TRUCK_SMOKE), frames=8, name='out'):
+    clip = scripted_clip(monkeypatch, tmp_path, [(list(rows), list(blobs))] * frames)
+    return P.analyze_media(clip, tmp_path / name, cfg)
+
+
+def of_type(result, vehicle_type):
+    return [v for v in result['vehicles'] if v['vehicle_type'] == vehicle_type]
+
+
+def test_its_vehicles_follow_the_first_ones_and_are_vehicles_like_them(networks, monkeypatch, tmp_path, second):
+    networks()
+    result = run(monkeypatch, tmp_path, second(TRACTOR, row(CAR_ROW[:4], 0.9, 'suv')))
+    assert [(v['frame_number'], v['vehicle_type']) for v in result['vehicles']] == [
+        (n, t) for n in range(8) for t in ('car', 'vehicle')]
+    assert all(v['smoke'] for v in result['vehicles']) and result['smoke_persistence']['confirmed_vehicles'] == 2
+    assert {e['vehicle_type'] for e in result['identified_vehicles']} == {'car', 'vehicle'}
+    assert len(result['identified_vehicles']) == 2
+    source = result['smoke_source']
+    assert source['second_vehicle_detector'] == NAME and source['second_vehicle_detector_reason'] == ''
+    assert result['vehicle_detector'] == {'model': 'yolo11n', 'reason': ''}
+    assert len(second.model.calls) == 8, 'every sampled frame, also those the map skips'
+
+
+def test_a_weak_box_of_the_first_one_that_it_doubles_is_no_helper_box(networks, monkeypatch, tmp_path, second):
+    networks()
+    result = run(monkeypatch, tmp_path, second(TRACTOR), rows=(CAR_ROW, TRUCK_ROW))
+    assert len(of_type(result, 'vehicle')) == 8 and of_type(result, 'truck') == []
+    assert len(result['identified_vehicles']) == 2
+
+
+def test_it_gets_the_frame_of_the_first_one(networks, monkeypatch, tmp_path, second):
+    networks()
+    seen = {}
+
+    class Looks(Second):
+        def predict(self, image, conf, **kwargs):
+            seen.setdefault('second', []).append(image.copy())
+            return super().predict(image, conf, **kwargs)
+
+    first = ScriptedNetworks.predict
+    monkeypatch.setattr(ScriptedNetworks, 'predict', lambda self, image, conf, **kw: (
+        seen.setdefault('first', []).append(image.copy()), first(self, image, conf, **kw))[1])
+    run(monkeypatch, tmp_path, second(model=Looks(), enhance=True), frames=3)
+    assert len(seen['first']) == 3 and all((a == b).all() for a, b in zip(seen['first'], seen['second']))
+
+
+def test_off_the_result_says_nothing_of_it(networks, monkeypatch, tmp_path, second):
+    networks()
+    result = run(monkeypatch, tmp_path, second(TRACTOR, smoke_map_second_weights=''))
+    assert second.model.calls == [] and 'second_vehicle_detector' not in result['smoke_source']
+
+
+def _forbid(monkeypatch):
+    def must_not_load(self):
+        raise AssertionError('the second detector has nothing to do here')
+
+    monkeypatch.setattr(D.SecondVehicleDetector, 'load', must_not_load)
+
+
+def test_a_photo_never_loads_it(networks, monkeypatch, second):
+    networks()
+    cfg = second().validate()
+    _forbid(monkeypatch)
+    gate = P._smoke_gate(cfg, 'image')
+    assert gate.status == 'smoke_map' and gate.second_detector is None
+    assert 'second_vehicle_detector' not in gate.as_result()
+
+
+@pytest.mark.parametrize('overrides, problem', [
+    ({'smoke_source': 'cver'}, None), ({'smoke_source': 'unet'}, None), ({}, NOT_FOUND)],
+    ids=['dbnet', 'unet', 'no map'])
+def test_no_other_smoke_source_loads_it(networks, monkeypatch, second, overrides, problem):
+    networks(smoke_map_problem=problem)
+    cfg = second(**overrides).validate()
+    _forbid(monkeypatch)
+    gate = P._smoke_gate(cfg, 'video')
+    assert gate.status != 'smoke_map' and gate.second_detector is None
+
+
+# --------------------------------------------------------------------------- #
+# when it cannot run
+# --------------------------------------------------------------------------- #
+def without_it(monkeypatch, tmp_path, second):
+    return run(monkeypatch, tmp_path, second(smoke_map_second_weights=''), name='alone')
+
+
+def assert_alone(result, alone, caplog, reason):
+    assert result['vehicles'] == alone['vehicles'] and result['total_smoke'] == alone['total_smoke']
+    assert result['smoke_source']['status'] == 'smoke_map'
+    assert result['smoke_source']['second_vehicle_detector'] is None
+    assert reason in result['smoke_source']['second_vehicle_detector_reason']
+    assert [r.levelname for r in caplog.records if 'Second vehicle detector' in r.getMessage()] == ['WARNING']
+
+
+@pytest.mark.parametrize('problem, reason', [
+    ('missing', f'not found ({NAME}); fetch it with: python tools/fetch_vehicle_detector.py'),
+    ('altered', 'failed the sha256 check'),
+    ('load', 'does not load'),
+    ('classes', 'has none of the vehicle classes'),
+    ('check', 'RuntimeError'),
+])
+def test_a_detector_that_cannot_start_leaves_the_run_to_the_first(networks, monkeypatch, tmp_path, second, caplog,
+                                                                  problem, reason):
+    networks()
+    alone = without_it(monkeypatch, tmp_path, second)
+    cfg = second(TRACTOR)
+    if problem == 'missing':
+        second.weights.unlink()
+    elif problem == 'altered':
+        second.weights.write_bytes(b'other bytes')
+    elif problem == 'load':
+        second.model = None
+    elif problem == 'classes':
+        second.model.names = {0: 'Person'}
+    else:
+        def broken(self):
+            raise RuntimeError('mps went away')
+
+        monkeypatch.setattr(D.SecondVehicleDetector, 'load', broken)
+    caplog.clear()
+    assert_alone(run(monkeypatch, tmp_path, cfg), alone, caplog, reason)
+
+
+def test_an_error_on_a_frame_ends_it_for_the_rest_of_the_run(networks, monkeypatch, tmp_path, second, caplog):
+    networks()
+    alone = without_it(monkeypatch, tmp_path, second)
+    caplog.clear()
+    result = run(monkeypatch, tmp_path, second(TRACTOR, broken_from=3))
+    assert [v['frame_number'] for v in of_type(result, 'vehicle')] == [0, 1, 2]
+    assert [v['bounding_box'] for v in of_type(result, 'car')] == [v['bounding_box'] for v in of_type(alone, 'car')]
+    assert len(second.model.calls) == 4, 'not asked again'
+    assert result['smoke_source']['second_vehicle_detector'] is None
+    assert 'failed on sampled frame 4' in result['smoke_source']['second_vehicle_detector_reason']
+    assert [r.levelname for r in caplog.records if 'Second vehicle detector' in r.getMessage()] == ['WARNING']
+    assert result['smoke_detector'] == alone['smoke_detector'], 'the first one did not fail'
+
+
+def test_boxes_that_cannot_be_read_do_not_fail_the_run_either(networks, monkeypatch, tmp_path, second):
+    networks()
+
+    class Garbled(Second):
+        def predict(self, image, conf, **kwargs):
+            return [object.__new__(type('Result', (), {'boxes': 7}))]
+
+    result = run(monkeypatch, tmp_path, second(model=Garbled()))
+    assert result['total_smoke'] > 0 and result['smoke_source']['second_vehicle_detector'] is None
+
+
+# --------------------------------------------------------------------------- #
+# status output
+# --------------------------------------------------------------------------- #
+def test_the_status_lines_and_the_warmup_name_it(networks, monkeypatch, second):
+    networks()
+    monkeypatch.setattr(smoke_map, 'smoke_map_status', lambda *a: (True, ''))
+    monkeypatch.setattr(D.VehicleDetector, '_ensure_model', lambda self: Second())
+    monkeypatch.setattr(P.SmokeSegmenter, 'warmup', lambda self: True, raising=False)
+    monkeypatch.setattr(P.SmokeSegmenter, 'mode', 'unet', raising=False)
+    cfg = second()
+    assert f'second vehicle detector (videos): {NAME}' in smoke_cver.status_lines(cfg)
+    assert P.warmup(cfg)['smoke_source']['second_vehicle_detector'] == NAME
+    second.weights.unlink()
+    (line,) = [l for l in smoke_cver.status_lines(cfg) if l.startswith('second vehicle detector')]
+    assert line.startswith('second vehicle detector (videos): not used (') and 'not found' in line
+    off = smoke_cver.status_lines(second(smoke_map_second_weights=''))
+    assert not any(l.startswith('second') for l in off)
