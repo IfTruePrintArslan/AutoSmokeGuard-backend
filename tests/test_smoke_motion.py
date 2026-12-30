@@ -22,7 +22,13 @@ import pytest
 import torch
 
 from mlcore import smoke_map, smoke_motion
-from mlcore.config import SMOKE_MAP_BACKBONE_SHA256, SMOKE_MOTION_SHA256, SMOKE_MOTION_WEIGHTS, MLConfig
+from mlcore.config import (
+    SMOKE_MAP_BACKBONE_SHA256,
+    SMOKE_MAP_HEAD_SHA256,
+    SMOKE_MOTION_SHA256,
+    SMOKE_MOTION_WEIGHTS,
+    MLConfig,
+)
 from mlcore.smoke_map import load_smoke_map, predict_map
 from mlcore.smoke_motion import (
     MotionHead,
@@ -566,15 +572,19 @@ def test_a_video_goes_through_as_a_whole():
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def motion_files(files, tmp_path, monkeypatch):  # noqa: F811
-    """Writes the smoke map's files and that of the reader, all pinned; gives the reader's path and the map."""
+    """Writes the smoke map's files and that of the reader, all pinned; gives the reader's path and the map.
+
+    The reader is one for this map.  What is ``None`` in its ``meta`` is not in the file.
+    """
     smoke_motion.clear_cache()
 
     def write(saved=None, pin=True):
         net, reason = load_smoke_map(*files(), CPU)
         assert reason == ''
         saved = motion_file() if saved is None else saved
-        if isinstance(saved.get('meta'), dict):
-            saved['meta'].setdefault('backbone_sha256', smoke_map.SMOKE_MAP_BACKBONE_SHA256)
+        saved['meta'] = {name: value for name, value in {
+            'backbone_sha256': smoke_map.SMOKE_MAP_BACKBONE_SHA256,
+            'map_head_sha256': smoke_map.SMOKE_MAP_HEAD_SHA256, **saved['meta']}.items() if value is not None}
         path = tmp_path / 'motion_reader.pt'
         torch.save(saved, path)
         if pin:
@@ -619,9 +629,14 @@ def test_a_file_with_other_bytes_is_refused(motion_files, loaded_before):
         assert not ok and reason.startswith('motion reader failed the sha256 check (got ')
 
 
-def test_a_reader_for_another_backbone_is_refused(motion_files):
-    path, net = motion_files(motion_file(backbone_sha256='0' * 64))
-    assert load_motion_reader(path, net, CPU) == (None, 'the motion reader was trained on another backbone')
+@pytest.mark.parametrize('meta, reason', [
+    ({'backbone_sha256': '0' * 64}, 'the motion reader was trained on another backbone'),
+    ({'map_head_sha256': '0' * 64}, 'the motion reader was trained on another smoke map'),
+    ({'map_head_sha256': None}, 'the motion reader does not say on which smoke map it was trained')])
+def test_a_reader_for_another_map_is_refused(motion_files, meta, reason):
+    """What it learnt is where that one map is wrong."""
+    path, net = motion_files(motion_file(**meta))
+    assert load_motion_reader(path, net, CPU) == (None, reason)
 
 
 def without(saved, *names):
@@ -663,3 +678,10 @@ def test_the_committed_reader_is_the_pinned_one_and_learnt_from_these_pictures()
     assert saved['heads']
     for state in saved['heads']:
         MotionHead(384, len(meta['layers']), meta['head']['hid'], meta['head']['depth']).load_state_dict(state)
+
+
+@pytest.mark.xfail(strict=True, reason='the reader of 30 December 2026 does not name it; the next file has to')
+def test_the_committed_reader_is_one_for_the_committed_map():
+    """The loader refuses it otherwise, and every video goes without."""
+    meta = torch.load(SMOKE_MOTION_WEIGHTS, map_location='cpu', weights_only=True)['meta']
+    assert meta.get('map_head_sha256') == SMOKE_MAP_HEAD_SHA256

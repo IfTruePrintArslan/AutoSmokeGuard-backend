@@ -521,6 +521,19 @@ def _pinned(path: str | Path) -> PinnedFile:
     return PinnedFile("motion reader", Path(path), SMOKE_MOTION_SHA256, "it is part of the source tree")
 
 
+def _for_another_map(meta: Mapping[str, Any]) -> str:
+    """Why the reader does not go with the pinned smoke map, or ``""``.
+
+    It learnt to correct the mistakes of one set of map heads, on the features of one backbone.
+    """
+    if meta["backbone_sha256"] != smoke_map.SMOKE_MAP_BACKBONE_SHA256:
+        return "the motion reader was trained on another backbone"
+    head = meta.get("map_head_sha256")
+    if not head:
+        return "the motion reader does not say on which smoke map it was trained"
+    return "" if head == smoke_map.SMOKE_MAP_HEAD_SHA256 else "the motion reader was trained on another smoke map"
+
+
 def motion_reader_status(path: str | Path | None) -> tuple[bool, str]:
     """``(usable, reason)`` for the weight file; never raises."""
     return _pinned(path).status() if path else (False, _NO_PATH)
@@ -545,8 +558,9 @@ def load_motion_reader(path: str | Path | None, net: SmokeMapNet, device: torch.
             return None, reason
         try:
             saved = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
-            if saved["meta"]["backbone_sha256"] != smoke_map.SMOKE_MAP_BACKBONE_SHA256:
-                return None, "the motion reader was trained on another backbone"
+            reason = _for_another_map(saved["meta"])
+            if reason:
+                return None, reason
             reader = MotionReader(net, saved, device)
             rows, cols = reader.settings.shapes[0]
             blank = np.zeros((rows * reader.settings.patch, cols * reader.settings.patch, 3), np.uint8)

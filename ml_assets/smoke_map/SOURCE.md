@@ -59,8 +59,10 @@ that does not match is not loaded.
 - **Training:** by this project, on frozen DINOv3 features: the backbone above was
   not changed. Each head went without another fifth of the video clips.
 - **Format:** tensors and plain settings only, read with
-  `torch.load(..., weights_only=True)`. The file names the backbone it was trained
-  on by its sha256 and is refused with another.
+  `torch.load(..., weights_only=True)`. The file names the backbone and the head of
+  the smoke map that it was trained on by their sha256 (`backbone_sha256` and
+  `map_head_sha256` in `meta`) and is refused with others: it corrects the mistakes
+  of that one map. So it has to be made anew when one of the two is exchanged.
 - **Licence:** ours, like the head above (AGPL-3.0, see `LICENSE`). It was trained
   on the backbone's outputs too, so the DINOv3 License travels with it as well.
 

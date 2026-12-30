@@ -240,15 +240,15 @@ def test_a_wrong_number_of_frames_is_put_right(run, monkeypatch, passes,  # noqa
     assert result['total_smoke'] == yielded
 
 
-@pytest.mark.parametrize('problem', ['switched off', 'missing', 'other bytes', 'another backbone'])
+@pytest.mark.parametrize('problem', ['switched off', 'missing', 'other bytes', 'another map'])
 def test_without_the_reader_the_map_works_alone_and_the_run_says_why_once(
         run, motion_files, monkeypatch, tmp_path, caplog, problem):  # noqa: F811
-    path, net = motion_files(motion_file(backbone_sha256='0' * 64))
+    path, _net = motion_files(motion_file(map_head_sha256='0' * 64))
     if problem == 'missing':
         path.unlink()
     elif problem == 'other bytes':
         path.write_bytes(b'something else')
-    reason = {'switched off': 'switched off', 'another backbone': 'the motion reader was trained on another backbone',
+    reason = {'switched off': 'switched off', 'another map': 'the motion reader was trained on another smoke map',
               'missing': 'motion reader not found (motion_reader.pt); it is part of the source tree',
               'other bytes': f'motion reader failed the sha256 check (got {tiny.sha256(b"something else")[:12]}...)'}
     with caplog.at_level('INFO', logger='asg.ml'):
