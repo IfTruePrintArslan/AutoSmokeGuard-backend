@@ -47,8 +47,8 @@ ml_assets/runs/
 # --build-arg FETCH_DBNET=0 contains none.
 ml_assets/dbnet/*
 !ml_assets/dbnet/SOURCE.md
-# The same for the smoke map's backbone (--build-arg FETCH_SMOKE_MAP=0); its head
-# and the licence text do ride along.
+# The same for the smoke map's backbone (--build-arg FETCH_SMOKE_MAP=0); its head,
+# the motion reader and the licence text do ride along.
 ml_assets/smoke_map/*.safetensors*
 
 # Offline training code — invoked only via `python -m mlcore.training.*`;

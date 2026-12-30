@@ -224,7 +224,7 @@ this can never mask a real bug by silently repeating it.
 errors.
 
 **The process-wide inference lock, and why MPS made it necessary.** `mlcore`
-caches one Ultralytics YOLO model, one `SmokeUNet` and one smoke map (or
+caches one Ultralytics YOLO model, one `SmokeUNet` and one smoke map with its motion reader (or
 DB-Net) per (weights, device) pair and shares them process-wide. Those caches are locked for *loading* but
 not for *inference*, and neither torch nor Apple's Metal backend is safe to
 drive from two threads at once. Two concurrent `analyze_media` calls on
@@ -471,7 +471,27 @@ A published vision transformer, DINOv3 ViT-S/16 (Meta, 2025), sees the whole raw
 frame, resized to 896 px on its long side. Ten small heads trained for this project
 turn its features into P(smoke from a vehicle) for every 16×16 patch, and the map is
 their mean (`mlcore/smoke_map.py`; the transformer itself is unchanged and frozen). No
-second network has to confirm its regions. Per frame (`mlcore/smoke_map_source.py`):
+second network has to confirm its regions.
+
+**In a video the map is corrected by what moves** before anything else happens to it: the
+*motion reader*, `mlcore/smoke_motion.py`. Faint exhaust smoke hardly shows in a single
+frame, but it moves, and the road behind it does not. For every sampled frame
+
+- up to five sampled frames before it and five after it are laid onto it. Homographies from
+  tracked corners take out what the camera did, and nothing from behind a cut takes part. The
+  difference of the frame to their median becomes its *motion picture*: grey where nothing
+  changed, with small changes made strong;
+- five small heads trained for this project look at the frame and at its motion picture,
+  both about 512 px on the long side, through the same frozen transformer. Each turns that and
+  the map into a correction for every patch, in logits, and their mean corrects the map.
+
+Without neighbours there is no motion. A frame with fewer than three of them (in a video of up
+to three sampled frames, or between two cuts that lie close together) has a plain grey motion
+picture, so the heads go by the frame and the map alone. A photo and a video with a single
+sampled frame keep their map as it is. `smoke_motion` in `mlcore/config.py` switches the
+reader off.
+
+Per frame (`mlcore/smoke_map_source.py`):
 
 1. **Regions** are 8-connected groups of at least 2 patches with P ≥ 0.2
    (`smoke_map_region_threshold`, `smoke_map_min_blocks`).
@@ -594,7 +614,8 @@ The map runs on every sampled frame on a GPU (mps/cuda) and on every other one o
 CPU, where a vehicle on the skipped frame keeps the previous frame's region if its box
 overlaps a vehicle that had one with IoU ≥ 0.3 (`MLConfig.smoke_map_stride`,
 `ASG_SMOKE_MAP_STRIDE=1|2|auto`), and the regions of the previous frame that belonged to
-no box are taken over as they are.
+no box are taken over as they are. The motion reader corrects the maps there are, and in both
+cases measures the motion on all sampled frames.
 
 **The vehicles** are found by `ml_assets/yolo11s.pt` instead of the default `yolo11n.pt`
 (`smoke_map_yolo_weights`): smoke needs a vehicle box to belong to, and the larger model
@@ -714,27 +735,32 @@ was judged by the others.
   smoke), with a map on every sampled frame, 0.5 finds 75, with 5 false alarms; 0.25 finds
   no more and has 9; 0.75 finds 67, with 2. With a map on every other frame (CPU) these are
   74 with 6, 76 with 9 and 67 with 3.
-- **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a
-  second try. If that fails too, the whole file is analysed again with the next detector,
-  exactly as if there were no map: with that detector's own rule and vehicle detector, and
-  without anything the first pass had found or written. The reason in `smoke_source` names
-  the error and the frame. The progress stands still until the second pass has caught up.
+- **If it fails during a run** (for example a GPU out-of-memory error, in the map or in the
+  motion reader), the frame gets a second try. If that fails too, the whole file is analysed
+  again with the next detector, exactly as if there were no map: with that detector's own rule
+  and vehicle detector, and without anything the first pass had found or written. The reason in
+  `smoke_source` names the error and the frame. The progress stands still until the second pass
+  has caught up.
 
 **Weights.** The backbone (86 MB) is not in the repository: the launcher (phase "ML
 assets — smoke map backbone"), the Docker build (`--build-arg FETCH_SMOKE_MAP=0` to
 skip) or `python tools/fetch_smoke_map.py` download it from a fixed revision on
 Hugging Face into `$ASG_ML_ASSETS/smoke_map/` (default `backend/ml_assets/smoke_map/`).
 The file with the heads (23.5 MB) is committed in `backend/ml_assets/smoke_map/` and is read
-from there when `ASG_ML_ASSETS` points to a folder that has none. Both are used only if their
-sha256 matches the pins in `mlcore/config.py`. The backbone is under the **DINOv3 License**, not
+from there when `ASG_ML_ASSETS` points to a folder that has none. So is the file of the motion
+reader, `motion_reader.pt` (8.3 MB). All three are used only if their sha256 matches the pins in
+`mlcore/config.py`. Without the first two there is no map; without the third the map of a video
+stays uncorrected, with a warning in the log. The backbone is under the **DINOv3 License**, not
 an open-source licence: its text is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main
 points in `THIRD_PARTY_NOTICES.md`.
 
 **Which detector ran.** `analyze_media(...)["smoke_source"]` is `{"status":
 "smoke_map" | "dbnet_confirmed" | "still_image" | "fallback" | "off", "detector",
-"reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"`; the worker
-stores it in the run's `_runtime` stash and the PDF report prints it. When a file is
-missing or refused, the reason ends in `smoke map not used: <why>`. In the same way
+"reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"` and
+`"motion_reader": {"used", "reason"}`, where the reason says why it did not correct the map
+(`a single frame has no motion` in a photo); the worker stores it in the run's `_runtime`
+stash and the PDF report prints it. When a file is missing or refused, the reason ends in
+`smoke map not used: <why>`. In the same way
 `["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id into
 `settings_snapshot.model`, which the report prints. `python -m
 mlcore.smoke_cver` prints the decision; the launcher relays it (`smoke detector: smoke
@@ -752,7 +778,8 @@ failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("
 says nothing then) or on a tenth of them or more (some vehicles may be missing), a file of
 which no frame could be processed. A detector chosen by a setting is no backup. Before a run,
 `GET /api/health/` says whether both files of the map are there and match
-(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), and
+(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`) and that of
+the motion reader (`ml_assets.motion_reader`), and
 `GET /api/settings` whether the next analysis will use it (`runtime.smoke_map`).
 
 ### Helper boxes: smoke of vehicles the detector is unsure about

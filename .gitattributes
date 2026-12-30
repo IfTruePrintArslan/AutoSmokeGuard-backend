@@ -4,7 +4,8 @@
 # Windows runners) the YAML would otherwise arrive with CRLF line endings, fail
 # its checksum, and plate reading would report itself unavailable.
 ml_assets/anpr/** -text
-# The same for the smoke map's head (SMOKE_MAP_HEAD_SHA256) and its licence text.
+# The same for the smoke map's head (SMOKE_MAP_HEAD_SHA256), the motion reader
+# (SMOKE_MOTION_SHA256) and the licence text.
 ml_assets/smoke_map/** -text
 
 mlcore/training/finetune_splits.json linguist-generated=true -diff

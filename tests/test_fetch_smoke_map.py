@@ -165,7 +165,8 @@ def test_pins_and_paths_agree_everywhere():
     assert fetch_smoke_map.DEFAULT_DEST == config.SMOKE_MAP_BACKBONE == dev_runner.SMOKE_MAP_BACKBONE
     source = (BACKEND / 'ml_assets' / 'smoke_map' / 'SOURCE.md').read_text(encoding='utf-8')
     repository, revision = fetch_smoke_map.BACKBONE_URL.removesuffix('/model.safetensors').split('/resolve/')
-    for fact in (repository, revision, config.SMOKE_MAP_BACKBONE_SHA256, config.SMOKE_MAP_HEAD_SHA256):
+    for fact in (repository, revision, config.SMOKE_MAP_BACKBONE_SHA256, config.SMOKE_MAP_HEAD_SHA256,
+                 config.SMOKE_MOTION_SHA256):
         assert fact in source, 'SOURCE.md is about other files'
 
 
@@ -182,13 +183,16 @@ def test_every_component_honours_asg_ml_assets(tmp_path):
 
 
 @pytest.mark.parametrize('has_one', [False, True])
-def test_an_assets_folder_without_a_head_gets_the_committed_one(tmp_path, has_one):
+@pytest.mark.parametrize('name, path, setting', [
+    ('smoke_map_head.pt', 'SMOKE_MAP_HEAD', 'smoke_map_head'),
+    ('motion_reader.pt', 'SMOKE_MOTION_WEIGHTS', 'smoke_motion_weights')])
+def test_an_assets_folder_without_a_head_gets_the_committed_one(tmp_path, has_one, name, path, setting):
     """The download only brings the backbone, so a folder outside the repository has no head at first."""
-    head = tmp_path / 'smoke_map' / 'smoke_map_head.pt'
+    head = tmp_path / 'smoke_map' / name
     if has_one:
         head.parent.mkdir()
         head.write_bytes(b'x')
-    probe = "from mlcore.config import MLConfig, SMOKE_MAP_HEAD\nprint(SMOKE_MAP_HEAD)\nprint(MLConfig().smoke_map_head)"
+    probe = f"from mlcore.config import MLConfig, {path}\nprint({path})\nprint(MLConfig().validate().{setting})"
     env = {**os.environ, 'ASG_ML_ASSETS': str(tmp_path), 'PYTHONPATH': str(BACKEND)}
     done = subprocess.run([sys.executable, '-c', probe], cwd=BACKEND, env=env, capture_output=True, text=True,
                           timeout=300)
@@ -199,7 +203,7 @@ def test_an_assets_folder_without_a_head_gets_the_committed_one(tmp_path, has_on
 @pytest.mark.skipif(shutil.which('git') is None or not (BACKEND / '.git').exists(), reason='not a git checkout')
 @pytest.mark.parametrize('name, ignored', [
     ('dinov3_vits16.safetensors', True), ('dinov3_vits16.safetensors.k3x_9ab2.part', True),
-    ('smoke_map_head.pt', False), ('SOURCE.md', False), ('LICENSE-DINOv3.md', False),
+    ('smoke_map_head.pt', False), ('motion_reader.pt', False), ('SOURCE.md', False), ('LICENSE-DINOv3.md', False),
 ])
 def test_only_the_backbone_is_kept_out_of_git(name, ignored):
     done = subprocess.run(['git', 'check-ignore', '--no-index', '-q', f'ml_assets/smoke_map/{name}'], cwd=BACKEND)

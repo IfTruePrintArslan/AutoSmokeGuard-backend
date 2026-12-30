@@ -1,16 +1,18 @@
 # Smoke map — provenance
 
 The smoke detector for photos and videos (`mlcore/smoke_map.py`): a published
-vision transformer, unchanged, and a small head trained for this project.
+vision transformer, unchanged, and a small head trained for this project. In
+videos a second kind of head corrects it by what moves (`mlcore/smoke_motion.py`).
 
 | File | In git | Size (bytes) | sha256 |
 |---|---|---|---|
 | `dinov3_vits16.safetensors` | no, downloaded at setup | 86,362,376 | `2a1ec16ae28ffa07bc0ead0241ee7df9fc26451fe6f9f839b7b3afa0a906b040` |
 | `smoke_map_head.pt` | yes | 23,481,569 | `ba6e0d672e49cbdc0c581ae7af06e29600d485e2c7fadf47b58be8666572b721` |
+| `motion_reader.pt` | yes | 8,334,289 | `3643c0fb304d8d9d624cc35ba0e1bf9f38eb7fc05353b6ab03913c4e34df4e9b` |
 | `LICENSE-DINOv3.md` | yes | 7,503 | `25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e` |
 
-Both sha256 values of the weights are pinned in `mlcore/config.py`; a file that
-does not match is not loaded.
+The three sha256 values of the weights are pinned in `mlcore/config.py`; a file
+that does not match is not loaded.
 
 ## Backbone
 
@@ -45,8 +47,26 @@ does not match is not loaded.
   It was trained on the backbone's outputs, so the DINOv3 License travels with
   it in this directory.
 
+## Motion reader
+
+- **What it is:** five small heads, one per training fold, that correct the smoke
+  map of a video frame. Each has 1x1 projections of the backbone's features of
+  the frame and of its *motion picture* (the difference to the median of the
+  neighbouring frames laid onto it), a projection of the map's own logits, and a
+  few 3x3 convolution blocks. Its output is a correction per patch in logits; the
+  mean of the five corrects the map. The constants with which the pictures were
+  made stand in the file next to the weights.
+- **Training:** by this project, on frozen DINOv3 features: the backbone above was
+  not changed. Each head went without another fifth of the video clips.
+- **Format:** tensors and plain settings only, read with
+  `torch.load(..., weights_only=True)`. The file names the backbone it was trained
+  on by its sha256 and is refused with another.
+- **Licence:** ours, like the head above (AGPL-3.0, see `LICENSE`). It was trained
+  on the backbone's outputs too, so the DINOv3 License travels with it as well.
+
 ## Without the files
 
-If either file is missing or does not verify, the analysis uses the next smoke
-detector (`mlcore/smoke_cver.py`, then the exhaust-ROI path) and each result
-says why (`smoke_source`).
+Without `motion_reader.pt` the smoke map of a video stays uncorrected. If either
+of the other two weight files is missing or does not verify, the analysis uses the
+next smoke detector (`mlcore/smoke_cver.py`, then the exhaust-ROI path). Each
+result says why (`smoke_source`).

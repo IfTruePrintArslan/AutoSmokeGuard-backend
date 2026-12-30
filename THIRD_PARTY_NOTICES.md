@@ -90,8 +90,9 @@ and therefore relies on AGPL-3.0 compliance.
   `tools/fetch_smoke_map.py` download them at setup and accept them only with
   the pinned size and sha256. The default Docker image contains them, together
   with the licence text.
-- `ml_assets/smoke_map/smoke_map_head.pt` is this project's own model, trained
-  on the outputs of this backbone; the agreement is shipped next to it.
+- `ml_assets/smoke_map/smoke_map_head.pt` and `ml_assets/smoke_map/motion_reader.pt`
+  are this project's own models, trained on the outputs of this backbone; the
+  agreement is shipped next to them.
 - The network is declared in this project's own code after the implementation in
   `timm` (Apache-2.0, <https://github.com/huggingface/pytorch-image-models>);
   `timm` itself is not a dependency.
