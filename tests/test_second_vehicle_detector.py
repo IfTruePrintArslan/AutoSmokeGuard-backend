@@ -212,6 +212,16 @@ def test_a_weak_box_of_the_first_one_that_it_doubles_is_no_helper_box(networks, 
     assert len(result['identified_vehicles']) == 2
 
 
+def test_a_doubled_weak_box_cannot_own_smoke_beside_the_vehicle(networks, monkeypatch, tmp_path, second):
+    """The weak box is the wider of the two: kept, it would be a second vehicle with the smoke the other does not reach."""
+    networks()
+    wide = (120, 100, 290, 180, 0.3, TRUCK_ROW[5])
+    result = run(monkeypatch, tmp_path, second(row((230, 100, 290, 180), 0.6, 'truck')), rows=(wide,),
+                 blobs=((128, 144, 160, 176),))
+    assert [v['bounding_box']['x'] for v in result['vehicles'] if v['smoke'] and v['track_index'] is not None] == []
+    assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 0
+
+
 def test_it_gets_the_frame_of_the_first_one(networks, monkeypatch, tmp_path, second):
     networks()
     seen = {}
