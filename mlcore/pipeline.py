@@ -1032,8 +1032,8 @@ def _analyze_media(
     # - set up for several frames but only one came: redo as a photo;
     # - the probe said one frame but more came: redo without trusting the probe;
     # - no frame at all: nothing ran, and the result says so.
-    # With the smoke map a redo is only needed when its thresholds differ (one_frame
-    # is None when they do not).
+    # With the smoke map a redo is only needed when its thresholds differ or it has a
+    # second vehicle detector for videos (else one_frame is None).
     probe_single = smoke_gate.status == SMOKE_STATUS_STILL and kind != "image"
     unfit = (smoke_gate.one_frame is False and frames_processed == 1
              or smoke_gate.one_frame is True and frames_processed > 1 and gate_mode == _GATE_BY_PROBE)
@@ -1874,7 +1874,10 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool, video: bool) -> _SmokeGate:
         same = (cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
                 and cfg.smoke_map_unowned_min_strength <= 0)
         vehicle_detector, vehicle_detector_reason = _smoke_map_vehicle_detector(cfg)
-        second_wanted = video and bool(cfg.smoke_map_second_weights)
+        # A video of one sampled frame is a photo here too: there is nothing to follow or to count.
+        second_wanted = video and not one_frame and bool(cfg.smoke_map_second_weights)
+        # A video that yields another number of frames than planned is then done again for it as well.
+        same = same and not (video and cfg.smoke_map_second_weights)
         second, second_reason = _second_vehicle_detector(cfg) if second_wanted else (None, "")
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),

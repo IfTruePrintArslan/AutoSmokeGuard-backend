@@ -634,7 +634,8 @@ is the same vehicle as one of them is dropped. Photos and the other smoke source
 If its file is missing or does not verify, does not load, or it fails on a frame, the run goes
 on with the first detector alone and never fails because of it. For a video on the smoke map
 `smoke_source` has `second_vehicle_detector` (the file name, or `null`) and
-`second_vehicle_detector_reason`.
+`second_vehicle_detector_reason`; a video of one sampled frame is treated like a photo and
+has neither.
 
 | File | In git | Size (bytes) | How it gets there | Licence |
 |---|---|---|---|---|

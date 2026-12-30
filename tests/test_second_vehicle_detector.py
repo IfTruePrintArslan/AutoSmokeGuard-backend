@@ -259,6 +259,33 @@ def test_no_other_smoke_source_loads_it(networks, monkeypatch, second, overrides
     assert gate.status != 'smoke_map' and gate.second_detector is None
 
 
+def test_a_video_of_one_sampled_frame_never_loads_it(networks, monkeypatch, tmp_path, second):
+    networks()
+    cfg = second(TRACTOR)
+    _forbid(monkeypatch)
+    result = run(monkeypatch, tmp_path, cfg, frames=1)
+    assert result['smoke_source']['status'] == 'smoke_map' and second.model.calls == []
+    assert 'second_vehicle_detector' not in result['smoke_source']
+
+
+@pytest.mark.parametrize('unowned', [MLConfig.smoke_map_unowned_min_strength, 0.0], ids=['as set', 'same thresholds'])
+def test_a_video_that_turns_out_to_have_one_frame_is_done_again_without_it(networks, monkeypatch, tmp_path, second,
+                                                                           unowned):
+    networks()
+    monkeypatch.setattr(P, '_planned_frames', lambda *a: None)
+    alike = {} if unowned else {
+        'smoke_map_photo_region_threshold': MLConfig.smoke_map_region_threshold,
+        'smoke_map_photo_min_blocks': MLConfig.smoke_map_min_blocks,
+        'smoke_map_photo_score': MLConfig.smoke_map_score,
+        'smoke_map_photo_confirm_threshold': MLConfig.smoke_map_confirm_threshold,
+        'smoke_map_photo_unowned_threshold': 0.0}
+    cfg = second(TRACTOR, smoke_map_unowned_min_strength=unowned, **alike)
+    assert unowned or cfg.validate().smoke_map_regions(True) == cfg.validate().smoke_map_regions(False)
+    result = run(monkeypatch, tmp_path, cfg, frames=1)
+    assert 'second_vehicle_detector' not in result['smoke_source']
+    assert of_type(result, 'vehicle') == []
+
+
 # --------------------------------------------------------------------------- #
 # only where the map has a region, and behind its own vehicles
 # --------------------------------------------------------------------------- #
