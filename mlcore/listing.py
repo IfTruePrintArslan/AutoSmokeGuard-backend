@@ -1,11 +1,9 @@
 """Listing one vehicle once, although the detector boxed it as two.
 
-A detector that suppresses overlapping boxes per class only can put a "car" and
+The detector suppresses overlapping boxes per class, so it can put a "car" and
 a "truck" box on the same pickup in the same frame.  The tracker uses each box
 once per frame, so it follows them as separate tracks, and the vehicle would be
-listed once per track.  :class:`mlcore.detector.VehicleDetector` keeps one of two
-boxes that overlap by ``VEHICLE_DUPLICATE_IOU``; this module sees to what is left,
-such as a vehicle whose two boxes agree less than that on some frame.
+listed once per track.
 
 :func:`duplicate_tracks` finds those tracks *after* the smoke decision.  It only
 decides which tracks are listed together: the alarm, the per-frame smoke, the

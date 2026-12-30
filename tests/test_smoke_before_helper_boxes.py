@@ -186,8 +186,6 @@ def same(got, want):
 ], ids=['switched off', 'switched off with false', 'cuda', 'cpu'])
 def test_the_result_is_the_one_from_before(monkeypatch, tmp_path, clip, device, recorded_on, config):
     monkeypatch.delenv('ASG_SMOKE_HELPER_BOXES', raising=False)
-    # Recorded before the detector kept one of two boxes on one place; a clip has a car boxed twice.
-    monkeypatch.setattr('mlcore.detector.VEHICLE_DUPLICATE_IOU', 2)
     result, files = analyse(monkeypatch, tmp_path, clip, device, **config)
     # Added to the result since the recording:
     assert result.pop('smoke_helper_boxes') == {'used': False, 'failure': None}

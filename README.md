@@ -606,9 +606,7 @@ request (`settings.model`) is used as it is.
 
 **The list and the pictures** (they never change whether there is an alarm):
 
-- *One vehicle, one entry.* The detector can give one vehicle two boxes of two types, as car
-  and as truck: of two boxes of a frame that overlap by 80 % or more (IoU) only the surer one
-  is kept (`mlcore/detector.py`). A vehicle that is still boxed twice, or that the tracker
+- *One vehicle, one entry.* A vehicle that the detector boxed twice, or that the tracker
   lost and found again, is several tracks. `joined_tracks` in `mlcore/listing.py` lists
   them as one, a clean track of a smoking vehicle too, with the best plate reading of
   all and the picture of the strongest frame.
