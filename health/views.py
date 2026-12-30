@@ -19,6 +19,7 @@ all need it, and none of them can carry a JWT.  It leaks nothing beyond
 booleans and a version string.
 """
 import logging
+from pathlib import Path
 
 from django.conf import settings
 from django.db import connections
@@ -71,6 +72,21 @@ def _smoke_map_status():
         return False
 
 
+def _second_vehicle_detector_status():
+    """Whether the second vehicle detector of videos is there and is the pinned file."""
+    try:
+        from mlcore import MLConfig
+        from mlcore.config import SMOKE_MAP_SECOND_SHA256
+        from mlcore.weights import PinnedFile
+
+        path = MLConfig().validate().smoke_map_second_weights
+        return bool(path) and PinnedFile('second vehicle detector', Path(path), SMOKE_MAP_SECOND_SHA256,
+                                         '').status()[0]
+    except Exception:  # noqa: BLE001 - a probe reports, it does not fail
+        logger.warning('Could not ask mlcore for the second vehicle detector.', exc_info=True)
+        return False
+
+
 def _ml_asset_status():
     """Report which model weights are there to be used."""
     asg = getattr(settings, 'ASG', {})
@@ -80,6 +96,7 @@ def _ml_asset_status():
         'yolo': bool(yolo) and yolo.exists(),
         'segmenter': bool(segmenter) and segmenter.exists(),
         'smoke_map': _smoke_map_status(),
+        'second_vehicle_detector': _second_vehicle_detector_status(),
     }
 
 

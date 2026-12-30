@@ -36,7 +36,7 @@ Ten numbered phases, each printed with a tick/cross and how long it took:
 | 1 | Preflight | OS, arch, Python, Node, npm, free disk. Hard-fails with install instructions if Node < 18 or npm is missing | never |
 | 2 | Backend venv | creates `backend/.venv`, upgrades pip, `pip install -r requirements.txt` | the sha256 of `requirements.txt` matches `.venv/.asg_deps_stamp` |
 | 3 | Frontend deps | `npm ci` (or `npm install` with no lockfile) in `frontend/` | the sha256 of `package-lock.json` matches `node_modules/.asg_deps_stamp` |
-| 4 | ML assets | downloads `yolo11n.pt` and `yolo11s.pt`; on the very first run generates the synthetic dataset and trains `smoke_unet.pt` | the files already exist, or `--skip-ml` |
+| 4 | ML assets | downloads `yolo26l_objects365.pt` (the second vehicle detector of videos, a phase of its own, sha256-pinned; a failure only warns), `yolo11n.pt` and `yolo11s.pt`; on the very first run generates the synthetic dataset and trains `smoke_unet.pt` | the files already exist, or `--skip-ml` |
 | 5 | Database | finds or provisions PostgreSQL (see *The database*), `manage.py migrate --noinput`, a one-time import of an old `backend/db.sqlite3`, then `tools/seed.py` | never (all of it is idempotent) |
 | 6 | Sample media | `tools/make_samples.py` | `backend/sample_media/` already has files |
 | 7 | Start servers | Django + Vite as supervised children; output is merged, prefixed `[api]`/`[web]`, colour-coded, and tee'd to `backend/logs/` | `--check` |
