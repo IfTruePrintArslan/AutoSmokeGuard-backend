@@ -20,6 +20,8 @@ HEADS = {
     'plain': {'use': (0, 1, 2), 'hid': 24, 'depth': 2, 'ctx': False},
     'plus': {'use': (2,), 'hid': 16, 'depth': 1, 'ctx': True},
 }
+#: Settings of a head of the motion reader (``mlcore.smoke_motion``), on the ``plain`` backbone.
+MOTION_HEAD = {'hid': 24, 'depth': 2, 'rgb': True, 'motion': True}
 SIDE = 160
 #: height, width: input sizes of a network with that ``SIDE``.  None is resized, because
 #: OpenCV rounds a resized picture differently from one platform to the next.
@@ -76,6 +78,22 @@ def head(kind, seed=2):
     if spec['ctx']:
         shapes |= {'ctx.0.weight': (d,), 'ctx.0.bias': (d,), 'ctx.1.weight': (hid, d), 'ctx.1.bias': (hid,)}
     return _filled(shapes, seed)
+
+
+def motion_head(seed=4):
+    """State dict of a head of the motion reader on the ``plain`` backbone's features."""
+    d, hid = BACKBONES['plain']['dim'], MOTION_HEAD['hid']
+    shapes = {'n.weight': (hid, 2, 3, 3), 'n.bias': (hid,),
+              'out.0.weight': (hid,), 'out.0.bias': (hid,), 'out.1.weight': (1, hid, 1, 1), 'out.1.bias': (1,)}
+    for i in range(3):
+        for part in ('rgb', 'mot'):
+            shapes |= {f'{part}.{i}.0.weight': (d,), f'{part}.{i}.0.bias': (d,),
+                       f'{part}.{i}.1.weight': (hid, d, 1, 1), f'{part}.{i}.1.bias': (hid,)}
+    for i in range(MOTION_HEAD['depth']):
+        shapes |= {f'blocks.{i}.c.weight': (hid, hid, 3, 3), f'blocks.{i}.c.bias': (hid,),
+                   f'blocks.{i}.n.weight': (hid,), f'blocks.{i}.n.bias': (hid,),
+                   f'blocks.{i}.p.weight': (hid, hid, 1, 1), f'blocks.{i}.p.bias': (hid,)}
+    return {**_filled(shapes, seed), 'a': np.array([0.8 + 0.1 * (seed % 4)], np.float32)}
 
 
 def picture(height, width, seed=3):

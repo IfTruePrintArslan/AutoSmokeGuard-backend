@@ -91,10 +91,20 @@ SMOKE_MAP_DIR: Path = ML_ASSETS_DIR / "smoke_map"
 SMOKE_MAP_BACKBONE: Path = SMOKE_MAP_DIR / "dinov3_vits16.safetensors"
 SMOKE_MAP_BACKBONE_SHA256: str = "2a1ec16ae28ffa07bc0ead0241ee7df9fc26451fe6f9f839b7b3afa0a906b040"
 SMOKE_MAP_BACKBONE_SIZE_BYTES: int = 86_362_376
-SMOKE_MAP_HEAD: Path = SMOKE_MAP_DIR / "smoke_map_head.pt"
-if not SMOKE_MAP_HEAD.is_file():    # ASG_ML_ASSETS points elsewhere: nothing downloads the head into that folder
-    SMOKE_MAP_HEAD = BACKEND_ROOT / "ml_assets" / "smoke_map" / SMOKE_MAP_HEAD.name
+
+
+def _committed_with_the_map(name: str) -> Path:
+    """The file in the smoke map's folder; where ``ASG_ML_ASSETS`` points elsewhere, and nothing put it there, ours."""
+    path = SMOKE_MAP_DIR / name
+    return path if path.is_file() else BACKEND_ROOT / "ml_assets" / "smoke_map" / name
+
+
+SMOKE_MAP_HEAD: Path = _committed_with_the_map("smoke_map_head.pt")
 SMOKE_MAP_HEAD_SHA256: str = "ba6e0d672e49cbdc0c581ae7af06e29600d485e2c7fadf47b58be8666572b721"
+#: Motion reader (:mod:`mlcore.smoke_motion`): heads trained for this project that correct the
+#: smoke map of a video.  Committed.  Missing or unverified -> the map works alone.
+SMOKE_MOTION_WEIGHTS: Path = _committed_with_the_map("motion_reader.pt")
+SMOKE_MOTION_SHA256: str = "3643c0fb304d8d9d624cc35ba0e1bf9f38eb7fc05353b6ab03913c4e34df4e9b"
 
 #: Smoke sources (``MLConfig.smoke_source``), best first.  A source whose weights are
 #: missing or do not verify hands over to the next one.
@@ -271,6 +281,11 @@ class MLConfig:
     #: Run the map on every ``N``-th sampled frame of a video; same meaning as
     #: ``dbnet_stride`` below.  ``ASG_SMOKE_MAP_STRIDE`` overrides.
     smoke_map_stride: str = "auto"
+    #: Correct the map of a video by what moves between its sampled frames
+    #: (:mod:`mlcore.smoke_motion`), and the weight file for it, sha256-pinned
+    #: (``SMOKE_MOTION_SHA256``; ``None``: the one of the source tree).  A photo has no motion.
+    smoke_motion: bool = True
+    smoke_motion_weights: str | None = None
     #: Vehicle detector of a run on the smoke map, in place of ``yolo_weights``: a larger one
     #: finds more vehicles, so more smoke has an owner.  The other sources keep
     #: ``yolo_weights``, which they were measured with; so does this one if the file is
@@ -485,6 +500,7 @@ class MLConfig:
             self.smoke_source = SMOKE_SOURCE_MAP
         self.smoke_map_backbone = str(self.smoke_map_backbone or SMOKE_MAP_BACKBONE)
         self.smoke_map_head = str(self.smoke_map_head or SMOKE_MAP_HEAD)
+        self.smoke_motion_weights = str(self.smoke_motion_weights or SMOKE_MOTION_WEIGHTS)
         env_stride = os.environ.get("ASG_SMOKE_MAP_STRIDE", "").strip().lower()
         self.smoke_map_stride = _stride(env_stride if env_stride in {"auto", "1", "2"} else self.smoke_map_stride)
         for name, least in (("smoke_map_region_threshold", 0.01), ("smoke_map_photo_region_threshold", 0.01),
