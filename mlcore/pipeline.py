@@ -1827,8 +1827,9 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool) -> _SmokeGate:
 
         def grid_fn(raw: np.ndarray) -> np.ndarray:
             try:
-                grid = predict_map(net, raw, device)
-                return grid if motion is None else motion.correct(grid)
+                if motion is None:
+                    return predict_map(net, raw, device)
+                return motion.correct(lambda: predict_map(net, raw, device))
             except Exception as exc:  # noqa: BLE001 - whoever asked for the map, the map failed
                 raise _SmokeMapFailed(type(exc).__name__) from exc
 

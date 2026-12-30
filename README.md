@@ -757,10 +757,10 @@ Hugging Face into `$ASG_ML_ASSETS/smoke_map/` (default `backend/ml_assets/smoke_
 The file with the heads (23.5 MB) is committed in `backend/ml_assets/smoke_map/` and is read
 from there when `ASG_ML_ASSETS` points to a folder that has none. So is the file of the motion
 reader, `motion_reader.pt` (8.3 MB). All three are used only if their sha256 matches the pins in
-`mlcore/config.py`. Without the first two there is no map; without the third the map of a video
-stays uncorrected, with a warning in the log. The backbone is under the **DINOv3 License**, not
-an open-source licence: its text is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main
-points in `THIRD_PARTY_NOTICES.md`.
+`mlcore/config.py`. Without the first two there is no map; without the third (in `GET
+/api/health/`: `ml_assets.motion_reader`) the map of a video stays uncorrected, with a warning in
+the log. The backbone is under the **DINOv3 License**, not an open-source licence: its text is in
+`ml_assets/smoke_map/LICENSE-DINOv3.md`, the main points in `THIRD_PARTY_NOTICES.md`.
 
 **Which detector ran.** `analyze_media(...)["smoke_source"]` is `{"status":
 "smoke_map" | "dbnet_confirmed" | "still_image" | "fallback" | "off", "detector",
@@ -786,8 +786,7 @@ failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("
 says nothing then) or on a tenth of them or more (some vehicles may be missing), a file of
 which no frame could be processed. A detector chosen by a setting is no backup. Before a run,
 `GET /api/health/` says whether both files of the map are there and match
-(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`) and that of
-the motion reader (`ml_assets.motion_reader`), and
+(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), and
 `GET /api/settings` whether the next analysis will use it (`runtime.smoke_map`).
 
 ### Helper boxes: smoke of vehicles the detector is unsure about

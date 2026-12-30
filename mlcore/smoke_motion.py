@@ -27,7 +27,8 @@ training code, and the two must give the same numbers.
 
 The app sees a video once, frame by frame.  :class:`VideoMotion` hands a frame on when the five
 after it have been read, and keeps no more than those and the small pictures around it.  They are
-made on a thread of their own, while the networks look at the frame in hand.
+made on a thread of their own, while the networks look at the frame in hand; the backbone looks at
+them, on a GPU, while the processor has other work.
 
 Weights: ``{"meta": {...}, "heads": [state_dict, ...]}``, tensors only, accepted like the smoke
 map's own (:func:`load_motion_reader`).  Without them the map works alone.
@@ -35,6 +36,7 @@ map's own (:func:`load_motion_reader`).  Without them the map works alone.
 
 from __future__ import annotations
 
+import copy
 import io
 import logging
 import threading
@@ -43,7 +45,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from itertools import chain, repeat
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import cv2
 import numpy as np
@@ -105,8 +107,7 @@ class PictureSettings:
 class _Small(NamedTuple):
     """A sampled frame, made small."""
 
-    frame: np.ndarray           # for the heads
-    size: tuple[int, int]       # (width, height) they get it in
+    picture: np.ndarray         # as the heads get it
     bgr: np.ndarray             # to measure the motion on
     grey: np.ndarray
 
@@ -127,12 +128,19 @@ def _shrunk(picture: np.ndarray, side: int) -> np.ndarray:
     return cv2.resize(picture, (max(16, round(w * s)), max(16, round(h * s))), interpolation=cv2.INTER_AREA)
 
 
+def _jpeg(picture: np.ndarray, quality: int) -> np.ndarray:
+    _ok, data = cv2.imencode(".jpg", picture, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
 def _small(raw: np.ndarray, settings: PictureSettings) -> _Small:
     h, w = raw.shape[:2]
     rows, cols = min(settings.shapes, key=lambda shape: abs(np.log(shape[0] / shape[1] * w / h)))
     frame = _shrunk(raw, settings.side)
+    picture = cv2.resize(_jpeg(frame, settings.jpeg[0]), (cols * settings.patch, rows * settings.patch),
+                         interpolation=cv2.INTER_AREA)
     bgr = _shrunk(frame, settings.motion_side)
-    return _Small(frame, (cols * settings.patch, rows * settings.patch), bgr, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+    return _Small(picture, bgr, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
 
 
 def _homography(before: np.ndarray, after: np.ndarray) -> tuple[np.ndarray, float]:
@@ -232,18 +240,13 @@ def _difference(this: _Small, neighbours: Sequence[tuple[_Small, np.ndarray]], b
     return cv2.GaussianBlur(difference, (0, 0), blur)
 
 
-def _jpeg(picture: np.ndarray, quality: int) -> np.ndarray:
-    _ok, data = cv2.imencode(".jpg", picture, [cv2.IMWRITE_JPEG_QUALITY, quality])
-    return cv2.imdecode(data, cv2.IMREAD_COLOR)
-
-
-def _pictures(around: Sequence[_Seen], at: int, settings: PictureSettings) -> tuple[np.ndarray, np.ndarray]:
-    """The frame at position *at* and its motion picture, as the heads get them: ``uint8`` BGR of one size."""
+def _motion_picture(around: Sequence[_Seen], at: int, settings: PictureSettings) -> np.ndarray:
+    """That of the frame at position *at*, as the heads get it: ``uint8`` BGR, like the frame's own."""
     this = around[at].small.result()
     moving = _difference(this, _neighbours(around, at, settings.reach), settings.blur)
     motion = np.clip(128 + 127 * np.tanh(settings.gain * moving / 127), 0, 255).astype(np.uint8)
-    return (cv2.resize(_jpeg(this.frame, settings.jpeg[0]), this.size, interpolation=cv2.INTER_AREA),
-            cv2.resize(_jpeg(motion, settings.jpeg[1]), this.size, interpolation=cv2.INTER_LINEAR))
+    rows, cols = this.picture.shape[:2]
+    return cv2.resize(_jpeg(motion, settings.jpeg[1]), (cols, rows), interpolation=cv2.INTER_LINEAR)
 
 
 # --------------------------------------------------------------------------- #
@@ -280,6 +283,8 @@ class MotionReader:
     def __init__(self, net: SmokeMapNet, saved: Mapping[str, Any], device: torch.device) -> None:
         meta = saved["meta"]
         self.net, self.device = net, device
+        #: Not a second one: the same weights, with room for the rotary angles of another grid than the map's.
+        self.backbone = copy.copy(net.backbone)
         self.settings = PictureSettings.from_meta(meta, net.backbone.patch)
         self.layers = tuple(meta["layers"])
         #: Added to every corrected logit.
@@ -292,24 +297,36 @@ class MotionReader:
         self._keep = sum(float(head.a) for head in self.heads) / len(self.heads)
 
     @torch.inference_mode()
-    def correct(self, grid: np.ndarray, small: np.ndarray, motion: np.ndarray) -> np.ndarray:
+    def look(self, picture: np.ndarray) -> list[torch.Tensor]:
+        """What the backbone makes of a frame or of its motion picture.  A GPU may still be at work on it."""
+        x = torch.from_numpy(picture).to(self.device)[None].permute(0, 3, 1, 2).flip(1).float()      # as the map does
+        x = ((x - self.net.mean) / self.net.std).to(self.backbone.cls_token.dtype)
+        features, _ = self.backbone(x, self.layers)
+        if self.device.type == "mps":
+            torch.mps.Event().record()      # it starts now, not when somebody waits for a result
+        return features
+
+    @torch.inference_mode()
+    def corrected(self, grid: np.ndarray, frame: list[torch.Tensor], motion: list[torch.Tensor]) -> np.ndarray:
         """The smoke map *grid* of a frame after the correction: P(smoke), ``float32``, on the same patches.
 
-        *small*, *motion*: the frame and its motion picture (:meth:`VideoMotion.pictures`).
+        *frame*, *motion*: what :meth:`look` made of the frame and of its motion picture.
         """
         p = np.clip(grid, _EDGE, 1 - _EDGE)
         logits = np.log(p) - np.log(1 - p)
-        rows, cols = (side // self.net.backbone.patch for side in small.shape[:2])
+        rows, cols = frame[0].shape[2:]
         fine = cv2.resize(logits, (4 * cols, 4 * rows), interpolation=cv2.INTER_LINEAR).reshape(rows, 4, cols, 4)
-        seen = torch.from_numpy(np.stack([fine.mean((1, 3)), fine.max((1, 3))])[None]).to(self.device)
-        features, _ = self.net.features(torch.from_numpy(np.stack([small, motion])).to(self.device), self.layers)
-        of_frame, of_motion = [f[:1] for f in features], [f[1:] for f in features]
-        change = torch.stack([head(of_frame, of_motion, seen) for head in self.heads]).mean(0)
+        of_map = torch.from_numpy(np.stack([fine.mean((1, 3)), fine.max((1, 3))])[None]).to(self.device)
+        change = torch.stack([head(frame, motion, of_map) for head in self.heads]).mean(0)
         change = F.interpolate(change[:, None], size=grid.shape, mode="bilinear", align_corners=False)[0, 0]
         out = 1 / (1 + np.exp(-(logits * self._keep + change.cpu().numpy() + self.shift)))
         if not np.isfinite(out).all():   # would read as "no smoke" further on
             raise FloatingPointError("the corrected smoke map is not finite")
         return out
+
+    def correct(self, grid: np.ndarray, small: np.ndarray, motion: np.ndarray) -> np.ndarray:
+        """The same from the two pictures themselves."""
+        return self.corrected(grid, self.look(small), self.look(motion))
 
 
 class VideoMotion:
@@ -318,14 +335,19 @@ class VideoMotion:
     The sampled frames go through :meth:`follow`; :meth:`correct` then corrects the map of the
     frame that was handed out last.  Whatever goes wrong on the way is raised there, where the run
     knows what to do when a map fails, and not in its loop over the frames.
+
+    A GPU works on by itself.  So it gets each picture when the processor is about to be busy: the
+    frame before the run improves it and looks for vehicles, the motion picture before the frame is
+    made ready for the map.
     """
 
     def __init__(self, reader: MotionReader, stride: int = 1) -> None:
-        """*stride*: the map runs on every so-manieth sampled frame."""
+        """*stride*: the map runs on the first of every so many sampled frames."""
         self.reader, self.stride = reader, stride
         self._around: tuple[_Seen, ...] = ()       # the frames around the one in hand ...
         self._at = 0                               # ... and its position among them
-        self._ready: Future | None = None
+        self._frame: Any = None                    # what the reader has made of it so far
+        self._motion: Future | None = None         # its motion picture
 
     def follow(self, frames: Iterable[Frame]) -> Iterator[Frame]:
         """The same *frames*, each as soon as those that its motion needs have been read."""
@@ -346,22 +368,28 @@ class VideoMotion:
                 self._around, self._at = tuple(around), len(around) - len(waiting)
                 # Behind the frame in hand no whole frame is needed any more, and no work piles up.
                 self._around[self._at].small.exception()
-                self._ready = None
+                self._frame = self._motion = None
                 if handed % self.stride == 0:
-                    self._ready = maker.submit(_pictures, self._around, self._at, settings)
+                    self._motion = maker.submit(_motion_picture, self._around, self._at, settings)
+                    try:
+                        self._frame = self._look_at_the_frame()
+                    except Exception:  # noqa: BLE001 - correct() tries again, and there it counts
+                        logger.debug("Motion reader, ahead of the map", exc_info=True)
                 handed += 1
                 yield waiting.popleft()
 
-    def pictures(self) -> tuple[np.ndarray, np.ndarray]:
-        """The frame in hand and its motion picture, for :meth:`MotionReader.correct`."""
-        ready, self._ready = self._ready, None
-        if ready is not None:
-            return ready.result()
-        return _pictures(self._around, self._at, self.reader.settings)      # a second try, or a frame not expected
+    def _look_at_the_frame(self) -> Any:
+        return self.reader.look(self._around[self._at].small.result().picture)
 
-    def correct(self, grid: np.ndarray) -> np.ndarray:
-        """The smoke map *grid* of the frame in hand, corrected."""
-        return self.reader.correct(grid, *self.pictures())
+    def correct(self, predict: Callable[[], np.ndarray]) -> np.ndarray:
+        """The smoke map that *predict* makes of the frame in hand, corrected."""
+        frame, motion, self._frame, self._motion = self._frame, self._motion, None, None
+        if frame is None:       # a second try, for which nothing is left of the first, or a frame not expected
+            frame = self._look_at_the_frame()
+        moving = (motion.result() if motion is not None
+                  else _motion_picture(self._around, self._at, self.reader.settings))
+        seen = self.reader.look(moving)
+        return self.reader.corrected(predict(), frame, seen)
 
 
 # --------------------------------------------------------------------------- #

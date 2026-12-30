@@ -99,15 +99,31 @@ def stream(raw):
     return ((5 * i, 0.2 * i, frame) for i, frame in enumerate(raw))
 
 
-def follower(stride=1):
+class Looking:
+    """A reader without networks: what it makes of a frame are the two pictures it was given."""
+
     settings = PictureSettings.from_meta(CONSTANTS, patch=16)
-    return VideoMotion(SimpleNamespace(settings=settings), stride)
+
+    def look(self, picture):
+        return picture
+
+    def corrected(self, _grid, frame, motion):
+        return frame, motion
+
+
+def follower(stride=1):
+    return VideoMotion(Looking(), stride)
+
+
+def pictures(motion):
+    """The frame in hand and its motion picture."""
+    return motion.correct(lambda: 'its map')
 
 
 def followed(raw, stride=1):
     """The two pictures of every frame the map runs on."""
     motion = follower(stride)
-    return [motion.pictures() for i, _frame in enumerate(motion.follow(stream(raw))) if i % stride == 0]
+    return [pictures(motion) for i, _frame in enumerate(motion.follow(stream(raw))) if i % stride == 0]
 
 
 def assert_same_pictures(got, want):
@@ -198,7 +214,7 @@ def test_only_the_frames_around_the_one_in_hand_are_kept():
 
     motion = follower()
     for frame in motion.follow(source()):
-        motion.pictures()
+        pictures(motion)
         assert len(motion._around) <= 2 * REACH + 1
         del frame
     assert len(most) == 20 and max(most) <= REACH + 1
@@ -222,18 +238,91 @@ def test_each_step_between_two_frames_is_measured_once(monkeypatch):
 
 def test_where_the_map_runs_on_every_other_frame_the_motion_still_uses_them_all(monkeypatch):
     raw, made = pan(9, 180, 320), []
-    original = smoke_motion._pictures
-    monkeypatch.setattr(smoke_motion, '_pictures', lambda *a: made.append(1) or original(*a))
+    original = smoke_motion._motion_picture
+    monkeypatch.setattr(smoke_motion, '_motion_picture', lambda *a: made.append(1) or original(*a))
     assert_same_pictures(followed(raw, stride=2), reference.pictures(raw)[::2])
-    assert len(made) == 5, 'the pictures of the other frames are not made'
+    assert len(made) == 5, 'those of the other frames are not made'
     # asked for all the same (a frame the pipeline counts differently): made then
     motion = follower(stride=2)
-    assert_same_pictures([motion.pictures() for _frame in motion.follow(stream(raw))], reference.pictures(raw))
+    assert_same_pictures([pictures(motion) for _frame in motion.follow(stream(raw))], reference.pictures(raw))
+
+
+class Logging(Looking):
+    """Notes every step, with the number of the frame it knows the picture from; a step in *failing* fails once."""
+
+    def __init__(self, raw, failing=()):
+        self.log, self.failing = [], list(failing)
+        self.known = {f'{kind} {t}': picture for t, pair in enumerate(reference.pictures(raw))
+                      for kind, picture in zip(('frame', 'motion'), pair)}
+
+    def note(self, step):
+        self.log.append(step)
+        if step in self.failing:
+            self.failing.remove(step)
+            raise RuntimeError('out of memory')
+
+    def look(self, picture):
+        self.note(next(name for name, known in self.known.items() if np.array_equal(known, picture)))
+        return picture
+
+    def map(self, t):
+        self.note(f'map {t}')
+        return t
+
+    def corrected(self, grid, frame, motion):
+        self.note(f'correction {grid}')
+        return super().corrected(grid, frame, motion)
+
+
+@pytest.mark.parametrize('stride', [1, 2])
+def test_a_gpu_gets_the_pictures_while_the_processor_has_other_work(stride):
+    """The frame before the vehicles are looked for, its motion before the frame is made ready for the map."""
+    raw = pan(7, 180, 320)
+    reader = Logging(raw)
+    motion = VideoMotion(reader, stride)
+    for t, _frame in enumerate(motion.follow(stream(raw))):
+        reader.note(f'handed out {t}')
+        if t % stride == 0:
+            motion.correct(lambda: reader.map(t))
+    assert reader.log == [f'{step} {t}' for t in range(7) for step in (
+        ('frame', 'handed out', 'motion', 'map', 'correction') if t % stride == 0 else ('handed out',))]
+
+
+def at_the_third_frame(failing):
+    raw = pan(5, 180, 320)
+    reader = Logging(raw, failing)
+    motion = VideoMotion(reader)
+    frames = motion.follow(stream(raw))
+    for _t in range(3):
+        next(frames)
+    return reader, frames, lambda: motion.correct(lambda: reader.map(2)), reference.pictures(raw)[2:3]
+
+
+@pytest.mark.parametrize('failing', ['motion 2', 'map 2', 'correction 2'])
+def test_a_second_try_starts_from_the_beginning(failing):
+    """What was there before the error may be the reason for it."""
+    reader, _frames, corrected, want = at_the_third_frame([failing])
+    with pytest.raises(RuntimeError):
+        corrected()
+    reader.log.clear()
+    assert_same_pictures([corrected()], want)
+    assert reader.log == ['frame 2', 'motion 2', 'map 2', 'correction 2']
+
+
+def test_an_error_before_the_map_is_asked_for_does_not_end_the_loop_over_the_frames():
+    """The frame is looked at again where an error counts as one of the map."""
+    reader, _frames, corrected, want = at_the_third_frame(['frame 2'])
+    assert_same_pictures([corrected()], want)
+    assert reader.log[-5:] == ['frame 2', 'frame 2', 'motion 2', 'map 2', 'correction 2']
+    _reader, _frames, corrected, want = at_the_third_frame(['frame 2', 'frame 2'])
+    with pytest.raises(RuntimeError):
+        corrected()
+    assert_same_pictures([corrected()], want)
 
 
 def test_an_error_is_raised_where_the_map_is_asked_for_and_a_second_try_can_help(monkeypatch):
     """In the loop over the frames it would end the analysis."""
-    raw, original, calls = pan(8, 180, 320), smoke_motion._pictures, []
+    raw, original, calls = pan(8, 180, 320), smoke_motion._motion_picture, []
 
     def fails_once(*args):
         calls.append(1)
@@ -241,13 +330,13 @@ def test_an_error_is_raised_where_the_map_is_asked_for_and_a_second_try_can_help
             raise cv2.error('out of memory')
         return original(*args)
 
-    monkeypatch.setattr(smoke_motion, '_pictures', fails_once)
+    monkeypatch.setattr(smoke_motion, '_motion_picture', fails_once)
     motion, got = follower(), []
     for i, _frame in enumerate(motion.follow(stream(raw))):
         if i == 2:
             with pytest.raises(cv2.error):
-                motion.pictures()
-        got.append(motion.pictures())
+                pictures(motion)
+        got.append(pictures(motion))
     assert_same_pictures(got, reference.pictures(raw))
 
 
@@ -264,7 +353,7 @@ def test_a_step_that_cannot_be_measured_fails_the_frames_that_need_it_and_no_oth
     motion, failed = follower(), []
     for i, _frame in enumerate(motion.follow(stream(raw))):
         try:
-            motion.pictures()
+            pictures(motion)
         except cv2.error:
             failed.append(i)
     assert failed == [0, 1, 2, 3, 4, 5, 6, 7], 'the step is between frames 2 and 3'
@@ -280,7 +369,7 @@ def test_a_run_that_stops_early_leaves_no_thread_behind():
 
 def test_without_a_frame_in_hand_there_are_no_pictures():
     with pytest.raises(LookupError):
-        follower().pictures()
+        pictures(follower())
 
 
 # --------------------------------------------------------------------------- #
@@ -294,8 +383,8 @@ def reference_head(seed):
 
 def by_the_training_code(net, seeds, grid, small, motion, shift=0.0):
     with torch.inference_mode():
-        (fr, fm) = (net.features(torch.from_numpy(p[None]), tiny.BACKBONES['plain']['layers'])[0]
-                    for p in (small, motion))
+        fr, fm = (net.backbone((torch.from_numpy(p[None, ..., ::-1].copy()).permute(0, 3, 1, 2) - net.mean) / net.std,
+                               tiny.BACKBONES['plain']['layers'])[0] for p in (small, motion))
         q = np.mean([reference.corrected(reference_head(seed), fr, fm, grid) for seed in seeds], axis=0) + shift
     return 1 / (1 + np.exp(-q))
 
@@ -325,8 +414,11 @@ def test_a_certain_map_does_not_break_it():
     np.testing.assert_allclose(got, by_the_training_code(net, (4,), grid, small, motion), atol=2e-5)
 
 
-def test_the_map_itself_stays_what_it_was():
-    """Both use one backbone, in turns and on grids of different shapes."""
+def test_the_map_itself_stays_what_it_was(monkeypatch):
+    """Both use one backbone, in turns and on grids of different shapes; the angles of each grid are made once."""
+    made = []
+    original = smoke_map._rotary
+    monkeypatch.setattr(smoke_map, '_rotary', lambda *grid: made.append(grid) or original(*grid))
     net, raw = tiny_net('plain'), pan(4, 180, 320)
     small, motion = followed(raw)[1]
     reader, before = MotionReader(net, motion_file(), CPU), predict_map(net, raw[1], CPU)
@@ -335,6 +427,8 @@ def test_the_map_itself_stays_what_it_was():
     np.testing.assert_array_equal(before, kept)
     np.testing.assert_array_equal(predict_map(net, raw[1], CPU), before)
     np.testing.assert_array_equal(reader.correct(before, small, motion), first)
+    assert made == [(6, 10), (18, 32)]
+    assert reader.backbone.cls_token is net.backbone.cls_token, 'the weights are there once'
 
 
 def test_a_correction_that_is_not_finite_is_an_error_not_a_clean_frame():
@@ -351,9 +445,8 @@ def test_a_video_goes_through_as_a_whole():
     reader = MotionReader(net, motion_file(), CPU)
     motion = VideoMotion(reader)
     for (small, moving), (_index, _time, frame) in zip(reference.pictures(raw), motion.follow(stream(raw))):
-        grid = predict_map(net, frame, CPU)
-        np.testing.assert_allclose(motion.correct(grid), by_the_training_code(net, (4,), grid, small, moving),
-                                   atol=1e-3)
+        want = by_the_training_code(net, (4,), predict_map(net, frame, CPU), small, moving)
+        np.testing.assert_allclose(motion.correct(lambda: predict_map(net, frame, CPU)), want, atol=1e-3)
 
 
 # --------------------------------------------------------------------------- #

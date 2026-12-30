@@ -66,8 +66,11 @@ class ScriptedReader:
     def __init__(self, answer=lambda grid: grid):
         self.answer, self.asked = answer, []
 
-    def correct(self, grid, small, motion):
-        self.asked.append((grid, small, motion))
+    def look(self, picture):
+        return picture
+
+    def corrected(self, grid, frame, motion):
+        self.asked.append((grid, frame, motion))
         return self.answer(grid)
 
 
@@ -238,7 +241,7 @@ class Failing(ScriptedReader):
         self.frame = ScriptedNetworks.index(raw)
         return ScriptedNetworks.grid(raw)
 
-    def correct(self, grid, small, motion):
+    def corrected(self, grid, _frame, _motion):
         self.asked.append(self.frame)
         if self.frame == self.bad and self.asked.count(self.bad) <= self.times:
             raise RuntimeError('MPS backend out of memory')
@@ -268,7 +271,8 @@ def test_after_two_failures_the_file_is_analysed_without_the_map(run, networks, 
     assert names[0] == names[1]
 
 
-@pytest.mark.parametrize('step, times, source', [('_pictures', 1, 'smoke_map'), ('_pictures', 2, 'dbnet_confirmed'),
+@pytest.mark.parametrize('step, times, source', [('_motion_picture', 1, 'smoke_map'),
+                                                 ('_motion_picture', 2, 'dbnet_confirmed'),
                                                  ('_homography', 1, 'dbnet_confirmed')])
 def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, step, times, source):
     """It happens on another thread, before the map is asked for.  A step between two frames is measured once."""
@@ -280,7 +284,7 @@ def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, ste
             raise MemoryError
         return original(*args)
 
-    # The fourth pictures are those of frame 3, on the run's own thread the second time.
+    # The fourth picture is that of frame 3, on the run's own thread the second time.
     monkeypatch.setattr(smoke_motion, step, fails)
     result = run([SMOKING] * 8, ScriptedReader())
     assert result['smoke_source']['status'] == source and result['total_smoke'] == 8
