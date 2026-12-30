@@ -693,22 +693,25 @@ new videos are still missed**: of the 12 missed ones 7 show only faint smoke, an
 vehicle is only partly in view. The 95 % interval of the 28 of 40 is 55 to 82 %, that of the
 0 of 87 is 0 to 4 %. The clips are 5 to 10 seconds long and ran on mps, with a map on every
 sampled frame. The test ran with a window of 60 sampled frames and, for a vehicle, the 12
-strongest frames at 25 or 30 frames a second, not with the rule for videos described above.
+strongest frames at 25 or 30 frames a second. That is neither the rule of the second test below
+nor the rule for videos described above, which is newer than both.
 
-**A second test, on harder clips.** On the evening of the same day the rule for videos
-described above and the one before it (a window of 60 sampled frames, 12 strongest frames) ran
+**A second test, on harder clips.** On the evening of the same day the rule for videos merged
+on 29 December (a minimum strength of 0.85 for a vehicle and 0.77 for smoke without one; the
+rule before the one described above) and the one before it (a window of 60 sampled frames, 12
+strongest frames) ran
 once over 200 other clips from public video collections, graded in the same way. They hold far
 more than ordinary traffic: tractor pulls, mower races, engines filmed from close up. In 29 of
 the 80 smoky ones the smoke shows for less than half of the clip.
 
-| | This rule | Before |
+| | Rule of 29 December | Before it |
 |---|---|---|
 | Clips with a smoking vehicle: alarm, and in the right place | 45 of 80 (56 %) | 40 of 80 (50 %) |
 | Smoky clips with any alarm | 63 of 80 | 56 of 80 |
 | Clean clips with a false alarm | 2 of 120 | 0 of 120 |
 | Alarms on the smoky clips that are right | 49 of 71 | 42 of 62 |
 
-The new rule gains five clips and loses none. The 95 % interval of the 45 of 80 is 45 to 67 %.
+The rule of 29 December gains five clips and loses none. The 95 % interval of the 45 of 80 is 45 to 67 %.
 **Smoke that shows for at least half of the clip raises an alarm in 47 of 51 clips, but only in
 35 of them on the right thing.** Where the smoke is short, 16 of 29 clips have an alarm, 10 of
 them the right one. In the 18 clips whose alarm does not count, the smoke of a mower, tractor,
