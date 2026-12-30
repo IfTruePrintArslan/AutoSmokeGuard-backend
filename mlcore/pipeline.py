@@ -348,6 +348,8 @@ MIN_SMOKE_TRACK_FRACTION = 0.30
 
 #: The ``frame_sample_rate`` at which the smoke map's counts of frames (window, strongest frames, puff) were measured.
 SMOKE_MAP_SAMPLE_RATE = 5
+#: Why a part of the smoke map's work that is extra does not run on the processor alone (``smoke_extras_on_cpu``).
+SMOKE_EXTRAS_LEFT_OUT = "left out on a machine without a GPU (smoke_extras_on_cpu)"
 
 #: Annotated frames written to ``frames/``.
 MAX_ANNOTATED_FRAMES = 12
@@ -1992,6 +1994,9 @@ def _planned_frames(probe: Mapping[str, Any], cfg: MLConfig) -> int | None:
 def _second_vehicle_detector(cfg: MLConfig) -> tuple[SecondVehicleDetector | None, str]:
     """The second vehicle detector, loaded, or ``(None, why not)``.  Never raises."""
     try:
+        if not cfg.smoke_extras_on_cpu and cfg.torch_device().type == "cpu":
+            logger.info("Second vehicle detector %s.", SMOKE_EXTRAS_LEFT_OUT)
+            return None, SMOKE_EXTRAS_LEFT_OUT
         detector = SecondVehicleDetector(cfg)
         reason = detector.load()
     except Exception as exc:  # noqa: BLE001 - the map and the first detector run on

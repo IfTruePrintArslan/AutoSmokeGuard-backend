@@ -291,6 +291,9 @@ class MLConfig:
     #: threshold on, and those under it are helper boxes.
     smoke_map_second_weights: str | None = None
     smoke_map_second_conf: float = 0.25
+    #: On a machine without a GPU the second vehicle detector is left out, because it halves the speed of
+    #: a video there; ``True``: it runs there too.  ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
+    smoke_extras_on_cpu: bool = False
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
     # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``
     # and the two for photos, ``..._photo_confirm_threshold`` and ``..._photo_unowned_threshold``),
@@ -547,6 +550,11 @@ class MLConfig:
         if not self.smoke_helper_boxes:
             logger.warning("Unknown smoke_helper_boxes %r; using 'auto'.", helper_boxes)
             self.smoke_helper_boxes = "auto"
+        env_extras = os.environ.get("ASG_SMOKE_EXTRAS_ON_CPU", "").strip().lower()
+        if env_extras in _TRUTHY | _FALSEY:
+            self.smoke_extras_on_cpu = env_extras in _TRUTHY
+        elif env_extras:
+            logger.warning("Ignoring ASG_SMOKE_EXTRAS_ON_CPU=%r: not true or false.", env_extras)
         self.smoke_helper_min_conf = float(min(max(self.smoke_helper_min_conf, 0.01), self.conf_threshold))
         self.smoke_helper_confirm_min_prob = float(min(max(self.smoke_helper_confirm_min_prob, 0.01), 0.99))
         return self

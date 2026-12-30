@@ -632,6 +632,11 @@ the smaller box inside the other) or as a surer one of its own is left out. The 
 vehicles like any: tracked, given smoke, listed, their plates read, counted. A helper box that
 is the same vehicle as one of them is dropped. Photos and the other smoke sources do not use it.
 
+**Without a GPU it is left out**, because a video there is read about half as fast with it
+(2.15 instead of 2.8 sampled frames a second on the machine it was timed on, against a
+requirement of 5): `smoke_source` then has `second_vehicle_detector` `null` with the reason.
+`smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs it there too.
+
 If its file is missing or does not verify, does not load, or it fails on a frame, the run goes
 on with the first detector alone and never fails because of it. For a video on the smoke map
 `smoke_source` has `second_vehicle_detector` (the file name, or `null`) and
@@ -1005,6 +1010,7 @@ above).
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `smoke_map` | the smoke detector to start with; one that cannot run hands over to the next. `smoke_map`: photos and videos; `cver`: videos use DB-Net regions confirmed by the SmokeUNet, stills the exhaust-ROI path; `unet`: the exhaust-ROI path for everything |
 | `ASG_SMOKE_MAP_STRIDE` | `auto` | run the smoke map on every (`1`) or every other (`2`) sampled frame of a video; `auto` = 1 on mps/cuda, 2 on CPU |
+| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the second vehicle detector of videos is left out; `1`/`true` runs it there too, at about half the speed |
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_SMOKE_HELPER_BOXES` | unset → `auto` | Helper boxes in the smoke step: `auto` = on with the smoke map, on the DB-Net path on mps only; `on`/`off` (or `true`/`false`) replaces that rule |

@@ -68,7 +68,9 @@ def second(monkeypatch, tmp_path):
     def make(*rows, broken_from=None, model=None, **overrides):
         make.model = model or Second(*rows, broken_from=broken_from)
         monkeypatch.setattr(D.SecondVehicleDetector, '_ensure_model', lambda self: make.model)
-        return config(**{'smoke_map_second_weights': str(weights), 'smoke_map_stride': '1', **overrides})
+        # These tests run on the processor, where it is left out unless asked for.
+        return config(**{'smoke_map_second_weights': str(weights), 'smoke_map_stride': '1', 'smoke_extras_on_cpu': True,
+                         **overrides})
 
     make.weights = weights
     return make
@@ -556,6 +558,46 @@ def test_boxes_that_cannot_be_read_do_not_fail_the_run_either(networks, monkeypa
 
     result = run(monkeypatch, tmp_path, second(model=Garbled()))
     assert result['total_smoke'] > 0 and result['smoke_source']['second_vehicle_detector'] is None
+
+
+# --------------------------------------------------------------------------- #
+# a machine without a GPU
+# --------------------------------------------------------------------------- #
+LEFT_OUT = 'left out on a machine without a GPU (smoke_extras_on_cpu)'
+
+
+def test_on_the_processor_alone_it_is_left_out(networks, monkeypatch, tmp_path, second, caplog):
+    networks()
+    alone = without_it(monkeypatch, tmp_path, second)
+    cfg = second(TRACTOR, smoke_extras_on_cpu=MLConfig.smoke_extras_on_cpu)
+    _forbid(monkeypatch)
+    caplog.clear()
+    with caplog.at_level('INFO', logger='asg.ml'):
+        result = run(monkeypatch, tmp_path, cfg)
+    assert result['vehicles'] == alone['vehicles'] and second.model.calls == []
+    source = result['smoke_source']
+    assert (source['second_vehicle_detector'], source['second_vehicle_detector_reason']) == (None, LEFT_OUT)
+    assert [r.levelname for r in caplog.records if 'Second vehicle detector' in r.getMessage()] == ['INFO']
+    assert f'second vehicle detector (videos): not used ({LEFT_OUT})' in smoke_cver.status_lines(cfg)
+
+
+@pytest.mark.parametrize('device', ['mps', 'cuda:0'])
+def test_a_gpu_has_it_without_the_setting(monkeypatch, second, device):
+    import torch
+
+    cfg = second(TRACTOR, smoke_extras_on_cpu=False).validate()
+    monkeypatch.setattr(MLConfig, 'torch_device', lambda self: torch.device(device))
+    detector, reason = P._second_vehicle_detector(cfg)
+    assert detector is not None and reason == ''
+
+
+def test_the_setting_is_off_and_the_environment_overrides_it(monkeypatch):
+    assert MLConfig().validate().smoke_extras_on_cpu is False
+    for text, value in (('1', True), ('true', True), ('off', False), ('0', False)):
+        monkeypatch.setenv('ASG_SMOKE_EXTRAS_ON_CPU', text)
+        assert MLConfig(smoke_extras_on_cpu=not value).validate().smoke_extras_on_cpu is value
+    monkeypatch.setenv('ASG_SMOKE_EXTRAS_ON_CPU', 'sometimes')
+    assert MLConfig(smoke_extras_on_cpu=True).validate().smoke_extras_on_cpu is True
 
 
 # --------------------------------------------------------------------------- #
