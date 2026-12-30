@@ -509,11 +509,6 @@ class _FrameAnalyzer:
                 use_helpers, lowest = False, None
         if lowest is None:
             detections = self.detector.detect(working)
-        if getattr(self, "second", None) is not None:
-            found = self._second_vehicles(working, detections, seq)
-            detections = [*detections, *found]
-            weaker = [w for w in weaker if not any(_same_vehicle(w["bbox"], d["bbox"]) for d in found)]
-
         if cver is not None:
             # Region source: the smoke map (mlcore.smoke_map_source) or, for videos,
             # DB-Net regions confirmed by SmokeUNet (mlcore.smoke_cver).
@@ -618,7 +613,16 @@ class _FrameAnalyzer:
 
     def _ask_source(self, cver: Any, raw: np.ndarray, working: np.ndarray, detections: list[dict[str, Any]],
                     weaker: list[dict[str, Any]], seq: int) -> dict[int, dict[str, Any]]:
-        """Everything the region source does on one frame; can be repeated."""
+        """Everything the region source does on one frame; can be repeated.
+
+        On a frame whose map has a region, the second vehicle detector's boxes first join *detections*, and
+        the helper boxes of *weaker* that double one of them leave it (both lists are changed in place).  On
+        a second try it finds those it added already, so it adds nothing twice.
+        """
+        if getattr(self, "second", None) is not None and cver.has_regions(raw, working, seq):
+            found = self._second_vehicles(working, detections, seq)
+            detections.extend(found)
+            weaker[:] = [w for w in weaker if not any(_same_vehicle(w["bbox"], d["bbox"]) for d in found)]
         smoke = cver.analyze(raw, working, detections, smoke_blob_floor(working.shape), index=seq)
         helpers: list[dict[str, Any]] = []
         if getattr(self, "helper_boxes", False) and getattr(self, "helper_failure", None) is None:

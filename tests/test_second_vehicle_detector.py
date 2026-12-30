@@ -54,7 +54,7 @@ class Second:
         self.calls.append({'conf': conf, **kwargs})
         if self.broken_from is not None and len(self.calls) > self.broken_from:
             raise RuntimeError('out of memory')
-        return ScriptedYolo([r for r in self.rows if r[5] in kwargs['classes']]).predict(frame, conf)
+        return ScriptedYolo([r for r in self.rows if r[5] in kwargs.get('classes', ())]).predict(frame, conf)
 
 
 @pytest.fixture
@@ -68,7 +68,7 @@ def second(monkeypatch, tmp_path):
     def make(*rows, broken_from=None, model=None, **overrides):
         make.model = model or Second(*rows, broken_from=broken_from)
         monkeypatch.setattr(D.SecondVehicleDetector, '_ensure_model', lambda self: make.model)
-        return config(**{'smoke_map_second_weights': str(weights), **overrides})
+        return config(**{'smoke_map_second_weights': str(weights), 'smoke_map_stride': '1', **overrides})
 
     make.weights = weights
     return make
@@ -188,7 +188,7 @@ def test_its_vehicles_follow_the_first_ones_and_are_vehicles_like_them(networks,
     source = result['smoke_source']
     assert source['second_vehicle_detector'] == NAME and source['second_vehicle_detector_reason'] == ''
     assert result['vehicle_detector'] == {'model': 'yolo11n', 'reason': ''}
-    assert len(second.model.calls) == 8, 'every sampled frame, also those the map skips'
+    assert len(second.model.calls) == 8
 
 
 def test_a_weak_box_of_the_first_one_that_it_doubles_is_no_helper_box(networks, monkeypatch, tmp_path, second):
@@ -245,6 +245,97 @@ def test_no_other_smoke_source_loads_it(networks, monkeypatch, second, overrides
     _forbid(monkeypatch)
     gate = P._smoke_gate(cfg, 'video')
     assert gate.status != 'smoke_map' and gate.second_detector is None
+
+
+# --------------------------------------------------------------------------- #
+# only where the map has a region
+# --------------------------------------------------------------------------- #
+class Watches(Second):
+    """Notes the scripted frame of every question."""
+
+    def __init__(self, *rows):
+        super().__init__(*rows)
+        self.frames = []
+
+    def predict(self, image, conf, **kwargs):
+        self.frames.append(ScriptedNetworks.index(image))
+        return super().predict(image, conf, **kwargs)
+
+
+ONE_PATCH = (224, 176, 240, 192)        # below the two touching patches a region takes
+
+
+def clip_of(monkeypatch, tmp_path, cfg, blobs, rows=(CAR_ROW,)):
+    clip = scripted_clip(monkeypatch, tmp_path, [(list(rows), list(found)) for found in blobs])
+    return P.analyze_media(clip, tmp_path / 'out', cfg)
+
+
+def frames_with(result, vehicle_type, smoking=False):
+    return [v['frame_number'] for v in of_type(result, vehicle_type) if v['smoke'] or not smoking]
+
+
+def test_it_is_asked_only_on_frames_with_a_region(networks, monkeypatch, tmp_path, second):
+    networks()
+    model = Watches(TRACTOR)
+    blobs = [[], [TRUCK_SMOKE], [ONE_PATCH], [TRUCK_SMOKE], [], [TRUCK_SMOKE], [TRUCK_SMOKE], []]
+    result = clip_of(monkeypatch, tmp_path, second(model=model), blobs)
+    assert model.frames == [1, 3, 5, 6]
+    assert frames_with(result, 'vehicle') == [1, 3, 5, 6]
+    assert frames_with(result, 'car') == list(range(8))
+
+
+def test_what_it_finds_gets_the_smoke_of_that_same_frame(networks, monkeypatch, tmp_path, second):
+    """Also on a frame on which the first detector has nothing at all."""
+    networks()
+    blobs = [[TRUCK_SMOKE]] * 6
+    result = clip_of(monkeypatch, tmp_path, second(TRACTOR), blobs, rows=())
+    assert frames_with(result, 'vehicle', smoking=True) == list(range(6))
+    assert result['smoke_persistence']['confirmed_vehicles'] == 1
+    assert [v['vehicle_type'] for v in result['vehicles']] == ['vehicle'] * 6, 'no smoke without a vehicle'
+
+
+@pytest.mark.parametrize('rows', [(CAR_ROW,), ()], ids=['a vehicle', 'none'])
+def test_the_map_still_runs_once_a_frame(networks, monkeypatch, tmp_path, second, rows):
+    seen = []
+
+    def grid(raw):
+        seen.append(ScriptedNetworks.index(raw))
+        return ScriptedNetworks.grid(raw)
+
+    networks(grid=grid)
+    clip_of(monkeypatch, tmp_path, second(TRACTOR), [[TRUCK_SMOKE], [], [TRUCK_SMOKE]] * 2, rows=rows)
+    assert seen == list(range(6))
+
+
+def test_with_a_map_on_every_other_frame_only_those_are_asked(networks, monkeypatch, tmp_path, second):
+    networks()
+    model = Watches(TRACTOR)
+    result = clip_of(monkeypatch, tmp_path, second(model=model, smoke_map_stride='2'), [[TRUCK_SMOKE]] * 8)
+    assert model.frames == [0, 2, 4, 6] == frames_with(result, 'vehicle')
+
+
+def test_a_map_that_needs_a_second_try_adds_each_vehicle_once(networks, monkeypatch, tmp_path, second):
+    calls = []
+
+    def grid(raw):
+        calls.append(1)
+        if len(calls) == 3:
+            raise RuntimeError('out of memory')
+        return ScriptedNetworks.grid(raw)
+
+    networks(grid=grid)
+    result = clip_of(monkeypatch, tmp_path, second(TRACTOR), [[TRUCK_SMOKE]] * 5)
+    assert result['smoke_source']['status'] == 'smoke_map'
+    assert frames_with(result, 'vehicle') == list(range(5))
+
+
+@pytest.mark.parametrize('device, precision', [('cpu', None), ('mps', 16), ('cuda:0', 16)])
+def test_half_precision_on_a_gpu_only(second, device, precision):
+    made = finder(second, row((0, 0, 50, 50), 0.66, 'car'))
+    made.device = device
+    assert made.find(frame(), []) and made.warmup()
+    assert [call.get('quantize') for call in second.model.calls] == [precision] * 2
+    assert [call['imgsz'] for call in second.model.calls] == [640] * 2
 
 
 # --------------------------------------------------------------------------- #

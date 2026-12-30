@@ -150,6 +150,8 @@ class MapSource(RegionSource):
         self.free_on_every_frame = self._collects_free and config.smoke_map_unowned_every_frame
         #: From which P(smoke) on touching patches are one plume (:meth:`plume_regions`); 0: nobody asks.
         self._part_threshold = 0.0 if one_frame else config.smoke_map_part_threshold
+        #: The frame :meth:`has_regions` looked at, its map and regions, until the step that needs them.
+        self._looked: tuple[np.ndarray, np.ndarray, list[dict[str, Any]]] | None = None
         #: Numbers for the regions of the run.
         self._numbers = count()
         #: Set when the vehicle threshold is above the default: a box from this confidence on is not listed
@@ -158,7 +160,24 @@ class MapSource(RegionSource):
                              if self._collects_free and not self.free_on_every_frame
                              and config.conf_threshold > MAX_VEHICLE_THRESHOLD else None)
 
+    def has_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> bool:
+        """Whether the map of this video frame has a region: somewhere smoke that could be a vehicle's.
+
+        Call before :meth:`analyze`; the map runs here then, and the steps that follow use it.
+        ``False`` on a frame the map skips (stride 2).
+        """
+        self._looked = None
+        if self.stride > 1 and index % self.stride:
+            return False
+        regions = self._regions(raw, working)
+        self._looked = (raw, self._grid, regions)
+        return bool(regions)
+
     def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
+        looked, self._looked = self._looked, None
+        if looked is not None and looked[0] is raw:
+            self._grid, self.regions = looked[1], looked[2]
+            return self.regions
         regions = super()._regions(raw, working)
         for region in regions:
             region["number"] = next(self._numbers)
