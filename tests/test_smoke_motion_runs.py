@@ -6,6 +6,7 @@ Only the networks are scripted (``ScriptedNetworks``, and ``ScriptedReader`` for
 the pictures the reader is asked with are made by the run itself, from a clip that moves.
 What the reader does with them is in ``test_smoke_motion.py``.
 """
+import concurrent.futures.thread as pools
 from types import SimpleNamespace
 
 import numpy as np
@@ -389,6 +390,20 @@ def test_an_error_in_the_pictures_counts_as_one_of_the_map(run, monkeypatch, ste
     assert settled(threads, 0) == 0, 'the pass that failed is over'
     assert result['smoke_source']['status'] == source and result['total_smoke'] == 8
     assert ('(MemoryError)' in result['smoke_source']['reason']) == (source != 'smoke_map')
+
+
+@pytest.mark.parametrize('device', ['mps', 'cpu'])
+def test_a_server_that_ends_meanwhile_gets_the_whole_result(run, monkeypatch, device):
+    """Its thread for the analyses is waited for, but no pool takes work any more: the video was one without smoke."""
+    clip = [smoke_of(0.9 - i / 50) for i in range(12)]
+    fine = run(clip, ScriptedReader(), 'fine', device=device, grid=map_of)
+
+    def ends(percent, _stage):
+        if percent > 40:
+            monkeypatch.setattr(pools, '_shutdown', True)
+
+    result = run(clip, ScriptedReader(), device=device, grid=map_of, progress=ends)
+    assert pools._shutdown and findings(result) == findings(fine) and result['total_smoke'] == 12
 
 
 class Cancelled(BaseException):

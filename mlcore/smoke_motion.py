@@ -437,9 +437,9 @@ class VideoMotion:
         with ThreadPoolExecutor(1, thread_name_prefix="asg-motion") as self._maker:
             for frame in chain(frames, repeat(None)):          # None: the video is over
                 if frame is not None:
-                    around.append(_Seen(self._maker.submit(_small, frame[2], settings)))
+                    around.append(_Seen(self._do(_small, frame[2], settings)))
                     if self.early:
-                        fitted.append((frame[0], self._maker.submit(self.reader.net.fit, frame[2])))
+                        fitted.append((frame[0], self._do(self.reader.net.fit, frame[2])))
                     waiting.append(frame)
                     if len(waiting) <= settings.reach:
                         continue
@@ -453,6 +453,21 @@ class VideoMotion:
                     self._next = fitted[0] if fitted else None
                 self._number = waiting[0][0]
                 yield waiting.popleft()
+
+    def _do(self, work: Callable[..., Any], *args: Any) -> Future:
+        """*work* on the other thread, or at once where that takes none.
+
+        When the server ends, Python waits for the thread that analyses a video, but no pool accepts work any more.
+        """
+        try:
+            return self._maker.submit(work, *args)
+        except RuntimeError:
+            done: Future = Future()
+            try:
+                done.set_result(work(*args))
+            except Exception as exc:  # noqa: BLE001 - raised where the result is asked for, as from the thread
+                done.set_exception(exc)
+            return done
 
     def _start(self, number: int, picture: Future) -> None:
         """Start the map of the frame with this *number*, if that is not done yet."""
@@ -481,7 +496,7 @@ class VideoMotion:
 
     def _read(self, grid: np.ndarray) -> np.ndarray:
         settings = self.reader.settings
-        motion = self._maker.submit(_motion_picture, self._around, self._at, settings)
+        motion = self._do(_motion_picture, self._around, self._at, settings)
         # Meanwhile a GPU can look at the frame itself.
         frame = self.reader.look(_frame_picture(self._around[self._at].small.result(), settings), "frame")
         return self.reader.corrected(grid, frame, self.reader.look(motion.result(), "motion"))

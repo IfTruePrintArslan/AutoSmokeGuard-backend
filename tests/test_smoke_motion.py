@@ -10,6 +10,7 @@ The file is accepted like those of the smoke map: only with the pinned bytes, ne
 code from it, and with a reason instead of an error.  Whole runs are in
 ``test_smoke_motion_runs.py``.
 """
+import concurrent.futures.thread as pools
 import threading
 import time
 import weakref
@@ -432,6 +433,41 @@ def test_a_step_that_could_not_be_measured_is_measured_again(monkeypatch):
         got.append(pictures(motion))
     assert_same_pictures(got, reference.pictures(raw))
     assert len(calls) == 8
+
+
+@pytest.mark.parametrize('ends_at', [0, 3, 11])
+def test_a_video_under_analysis_while_the_program_ends_is_finished(monkeypatch, ends_at):
+    """No pool takes work any more then, although the thread that analyses the video still runs to its end."""
+    raw, motion, got = pan(12, 180, 320), VideoMotion(Looking()), []
+
+    def frames():
+        if ends_at == 0:
+            monkeypatch.setattr(pools, '_shutdown', True)         # before the first frame has been read
+        yield from stream(raw)
+
+    for t, _frame in enumerate(motion.follow(frames())):
+        if t == ends_at:
+            monkeypatch.setattr(pools, '_shutdown', True)
+        got.append(pictures(motion))
+    assert_same_pictures(got, reference.pictures(raw))
+    assert settled(threads, 0) == 0
+
+
+def test_an_error_while_the_program_ends_is_still_one_of_its_own_frame(monkeypatch):
+    """Not one of the loop over the frames, where it would end the analysis."""
+    raw, original = pan(8, 180, 320), smoke_motion._small
+    monkeypatch.setattr(pools, '_shutdown', True)
+    monkeypatch.setattr(smoke_motion, '_small', lambda picture, settings: (
+        original(picture, settings) if picture is not raw[7] else 1 / 0))
+    motion, want, came = VideoMotion(Looking()), reference.pictures(raw[:2]), 0
+    for t, _frame in enumerate(motion.follow(stream(raw))):
+        came += 1
+        if t < 2:
+            assert pictures(motion)[0].tobytes() == want[t][0].tobytes(), 'whose motion needs none of the last frame'
+        else:
+            with pytest.raises(ZeroDivisionError):
+                pictures(motion)
+    assert came == 8
 
 
 def test_a_run_that_stops_early_leaves_no_thread_behind():
