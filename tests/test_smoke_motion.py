@@ -223,6 +223,15 @@ def test_only_the_frames_around_the_one_in_hand_are_kept():
     assert len(most) == 20 and max(most) <= REACH + 1
 
 
+def test_the_thread_never_falls_behind_the_frame_in_hand(monkeypatch):
+    """Not even where no map is read, so that nobody waits for it: a frame it has yet to make small is a whole one."""
+    original = smoke_motion._small
+    monkeypatch.setattr(smoke_motion, '_small', lambda *args: time.sleep(0.01) or original(*args))
+    motion = VideoMotion(Looking())
+    for _frame in motion.follow(stream(pan(12, 180, 320))):
+        assert motion._around[motion._at].small.done()
+
+
 def settled(count, limit):
     """*count()* once it is down to *limit*: a thread that has just finished may hold on for a moment."""
     end = time.monotonic() + 2
