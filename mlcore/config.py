@@ -295,8 +295,8 @@ class MLConfig:
     #: machine without a GPU ``smoke_extras_on_cpu`` below has to be on as well.
     smoke_motion: bool = True
     smoke_motion_weights: str | None = None
-    #: It takes time, so it reads only the frames whose map has a patch of at least this P(smoke).
-    #: The others keep their map, which has no region.  0: it reads every frame.
+    #: It takes time, so it reads only the frames whose map has a patch of at least this P(smoke), at most
+    #: ``smoke_map_region_threshold``.  The others keep their map, which has no region.  0: it reads every frame.
     smoke_motion_min_map: float = 0.03
     #: Vehicle detector of a run on the smoke map, in place of ``yolo_weights``: a larger one
     #: finds more vehicles, so more smoke has an owner.  The other sources keep
@@ -545,8 +545,9 @@ class MLConfig:
                             ("smoke_motion_unowned_min_strength", 0.0), ("smoke_motion_min_map", 0.0),
                             ("smoke_map_part_threshold", 0.0)):
             setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
-        # Above the region threshold a region would be in no part.
+        # Above the region threshold a region would be in no part, and the motion reader would not see its map.
         self.smoke_map_part_threshold = min(self.smoke_map_part_threshold, self.smoke_map_region_threshold)
+        self.smoke_motion_min_map = min(self.smoke_motion_min_map, self.smoke_map_region_threshold)
         if self.smoke_map_yolo_weights is None:
             default = self.yolo_weights == str(DEFAULT_YOLO_WEIGHTS)
             self.smoke_map_yolo_weights = str(SMOKE_MAP_YOLO_WEIGHTS) if default else ""

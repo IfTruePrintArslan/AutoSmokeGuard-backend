@@ -498,6 +498,11 @@ sampled frame keep their map as it is. `smoke_motion` in `mlcore/config.py` swit
 reader off. On a machine without a GPU it is left out unless `smoke_extras_on_cpu` is set, like
 the second vehicle detector (below).
 
+The reader learnt from every fifth frame of videos with 25 to 30 frames a second, as the default
+`frame_sample_rate` of 5 samples them; other sample rates are not tested with it. A video of two
+to five sampled frames is outside what it has seen as well. With it up to seven whole frames wait
+in memory instead of two, 174 MB for a 4K video.
+
 A corrected map is surer of what it shows than a plain one. So in a run with the reader, and
 only there, smoke must reach other strengths than those given below for the plain map:
 `smoke_motion_min_strength` for a vehicle, in place of `smoke_map_min_strength`, and

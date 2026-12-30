@@ -154,10 +154,14 @@ def test_every_map_is_corrected_with_the_pictures_of_its_own_frame(run, device, 
         np.testing.assert_array_equal(grid, ScriptedNetworks.grid(run.raw[i]))
 
 
-@pytest.mark.parametrize('limit, read', [({}, [1, 3, 5, 7]), ({'smoke_motion_min_map': 0.02}, range(8)),
-                                         ({'smoke_motion_min_map': 0}, range(8))])
+@pytest.mark.parametrize('limit, read', [
+    ({}, [1, 3, 5, 7]), ({'smoke_motion_min_map': 0.02}, range(8)), ({'smoke_motion_min_map': 0}, range(8)),
+    ({'smoke_motion_min_map': 0.9, 'smoke_map_region_threshold': 0.03}, [1, 3, 5, 7])])
 def test_a_map_that_shows_next_to_nothing_is_not_read(run, maps, limit, read):
-    """Just below the limit it stays as it is, just above it is corrected with the pictures of all frames around."""
+    """Just below the limit it stays as it is, just above it is corrected with the pictures of all frames around.
+
+    No limit keeps the reader from a map that has a region.
+    """
     reader = ScriptedReader(lambda grid: 19 * grid)
     result = run([smoke_of(0.0301 if i % 2 else 0.0299) for i in range(8)], reader, grid=map_of, **limit)
     assert len(maps) == 8
@@ -314,10 +318,19 @@ def test_a_line_of_zero_for_smoke_without_a_vehicle_switches_it_off_where_it_cou
     assert run(clip, ScriptedReader(), 'on', smoke_map_unowned_min_strength=0)['total_smoke'] == 8
 
 
-@pytest.mark.parametrize('name', ['smoke_motion_min_strength', 'smoke_motion_unowned_min_strength',
-                                  'smoke_motion_min_map'])
+@pytest.mark.parametrize('name', ['smoke_motion_min_strength', 'smoke_motion_unowned_min_strength'])
 def test_the_settings_stay_probabilities(name):
     assert [getattr(MLConfig(**{name: value}).validate(), name) for value in (-1, 0, 0.4, 7)] == [0, 0, 0.4, 0.999]
+
+
+def test_the_limit_of_the_reader_stays_under_that_of_a_region():
+    def limit(**settings):
+        return MLConfig(**settings).validate().smoke_motion_min_map
+
+    assert limit() == 0.03 and [limit(smoke_motion_min_map=value) for value in (-1, 0, 0.1)] == [0, 0, 0.1]
+    assert limit(smoke_motion_min_map=0.5) == MLConfig().smoke_map_region_threshold == 0.2
+    assert limit(smoke_motion_min_map=0.5, smoke_map_region_threshold=0.6) == 0.5
+    assert limit(smoke_map_region_threshold=0) == 0.01, 'the lowest there is for a region'
 
 
 # --------------------------------------------------------------------------- #
