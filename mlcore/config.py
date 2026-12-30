@@ -344,8 +344,8 @@ class MLConfig:
     #: The same two where the motion reader corrects the map (``smoke_motion``).  A corrected map is
     #: surer of what it shows, so these take the place of ``smoke_map_min_strength`` and
     #: ``smoke_map_unowned_min_strength`` in such a run, and only there.
-    smoke_motion_min_strength: float = 0.88
-    smoke_motion_unowned_min_strength: float = 0.88
+    smoke_motion_min_strength: float = 0.80
+    smoke_motion_unowned_min_strength: float = 0.80
     #: Whether it counts on every frame, or only on frames without a vehicle in view.
     smoke_map_unowned_every_frame: bool = True
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
