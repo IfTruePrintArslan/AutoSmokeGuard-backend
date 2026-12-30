@@ -104,7 +104,7 @@ class Looking:
 
     settings = PictureSettings.from_meta(CONSTANTS, patch=16)
 
-    def look(self, picture):
+    def look(self, picture, _part):
         return picture
 
     def corrected(self, _grid, frame, motion):
@@ -252,8 +252,8 @@ class Logging(Looking):
 
     def __init__(self, raw, failing=()):
         self.log, self.failing = [], list(failing)
-        self.known = {f'{kind} {t}': picture for t, pair in enumerate(reference.pictures(raw))
-                      for kind, picture in zip(('frame', 'motion'), pair)}
+        self.known = {(part, t): picture for t, pair in enumerate(reference.pictures(raw))
+                      for part, picture in zip(('frame', 'motion'), pair)}
 
     def note(self, step):
         self.log.append(step)
@@ -261,8 +261,9 @@ class Logging(Looking):
             self.failing.remove(step)
             raise RuntimeError('out of memory')
 
-    def look(self, picture):
-        self.note(next(name for name, known in self.known.items() if np.array_equal(known, picture)))
+    def look(self, picture, part):
+        self.note(f'{part} ' + str(next(t for (its, t), known in self.known.items()
+                                        if its == part and np.array_equal(known, picture))))
         return picture
 
     def map(self, t):
@@ -433,7 +434,7 @@ def test_the_map_itself_stays_what_it_was(monkeypatch):
 
 def test_a_correction_that_is_not_finite_is_an_error_not_a_clean_frame():
     reader = MotionReader(tiny_net('plain'), motion_file(), CPU)
-    reader.heads[0].out[1].bias.fill_(float('nan'))
+    reader.heads.map[1].fill_(float('nan'))
     small, motion = followed(pan(4, 180, 320))[1]
     with pytest.raises(FloatingPointError):
         reader.correct(np.full((6, 10), 0.1, np.float32), small, motion)
@@ -477,7 +478,7 @@ def test_the_loader_returns_one_reader_for_one_map(motion_files):
     path, net = motion_files(motion_file((4, 5)))
     assert motion_reader_status(path) == (True, '')
     reader, reason = load_motion_reader(path, net, CPU)
-    assert reason == '' and len(reader.heads) == 2 and not any(head.training for head in reader.heads)
+    assert reason == '' and reader.heads.count == 2
     assert reader.net is net, 'the backbone is not loaded a second time'
     assert load_motion_reader(path, net, CPU)[0] is reader
     smoke_map.clear_cache()

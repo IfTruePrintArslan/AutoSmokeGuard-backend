@@ -254,7 +254,7 @@ def _motion_picture(around: Sequence[_Seen], at: int, settings: PictureSettings)
 # --------------------------------------------------------------------------- #
 
 class MotionHead(nn.Module):
-    """A correction per patch, in logits, from the features of both pictures and from the map."""
+    """One head as it was trained: which tensors it has, and their shapes.  :class:`_JoinedHeads` does its work."""
 
     def __init__(self, dim: int, layers: int, hid: int, depth: int) -> None:
         super().__init__()
@@ -267,14 +267,68 @@ class MotionHead(nn.Module):
         #: What the map's own logits are multiplied by before the correction is added.
         self.a = nn.Parameter(torch.ones(1))
 
-    def forward(self, frame: list[torch.Tensor], motion: list[torch.Tensor], logits: torch.Tensor) -> torch.Tensor:
-        """*frame*, *motion*: features of the backbone's layers; *logits*: mean and maximum of the map per patch."""
-        x = sum(project(f) for project, f in zip(self.rgb, frame, strict=True))
-        x = x + sum(project(f) for project, f in zip(self.mot, motion, strict=True))
-        x = x + self.n(logits / 4)
-        for block in self.blocks:
-            x = block(x)
-        return self.out(x)[:, 0]
+
+class _JoinedHeads:
+    """The heads as one network, with a group of channels for each.
+
+    One after the other they would be many small jobs for a GPU.  All of them get the same features,
+    so these are normalised once; what a head scales and shifts them by afterwards is folded into
+    its projection.
+    """
+
+    def __init__(self, heads: Sequence[MotionHead]) -> None:
+        def folded(norm: nn.LayerNorm, conv: nn.Conv2d) -> tuple[torch.Tensor, torch.Tensor]:
+            """Weight and bias of ``conv(norm(x))`` for an ``x`` that is normalised already."""
+            weight = conv.weight.flatten(1)
+            return weight * norm.weight, conv.bias + weight @ norm.bias
+
+        def projection(parts: Iterable[nn.ModuleList]) -> tuple[torch.Tensor, torch.Tensor]:
+            """One for all heads, on the features of the backbone's layers side by side."""
+            each = [list(zip(*(folded(*layer) for layer in part))) for part in parts]
+            return (torch.cat([torch.cat(weights, dim=1) for weights, _biases in each]),
+                    torch.cat([sum(biases) for _weights, biases in each]))
+
+        self.count = len(heads)
+        self.projections = {"frame": projection(head.rgb for head in heads),
+                            "motion": projection(head.mot for head in heads)}
+        self.map = torch.cat([head.n.weight for head in heads]), torch.cat([head.n.bias for head in heads])
+        self.blocks = []
+        for same in zip(*(head.blocks for head in heads)):
+            conv = torch.cat([block.c.weight for block in same]), torch.cat([block.c.bias for block in same])
+            scale = torch.stack([block.n.weight for block in same])[:, None]
+            shift = torch.stack([block.n.bias for block in same])[:, None]
+            weight = torch.stack([block.p.weight.flatten(1).T for block in same])
+            bias = torch.stack([block.p.bias for block in same])[:, None]
+            self.blocks.append((conv, scale, shift, weight, bias))
+        weights, biases = zip(*(folded(*head.out) for head in heads))
+        self.out = torch.stack(weights).transpose(1, 2), torch.stack(biases)[:, None]
+
+    def project(self, part: str, features: Sequence[torch.Tensor]) -> torch.Tensor:
+        """The first step, for which the map is not needed yet: ``[1, channels, rows, cols]``.
+
+        *part*: whether the *features* are those of a ``"frame"`` or of its ``"motion"`` picture.
+        """
+        x = torch.cat([F.layer_norm(f.permute(0, 2, 3, 1), f.shape[1:2]) for f in features], dim=-1)
+        return F.linear(x, *self.projections[part]).permute(0, 3, 1, 2)
+
+    def __call__(self, frame: torch.Tensor, motion: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        """The correction by each head, in logits: ``[heads, rows, cols]``.
+
+        *frame*, *motion*: the projected pictures; *logits*: mean and maximum of the map per patch.
+        """
+        rows, cols = logits.shape[2:]
+
+        def by_head(x: torch.Tensor) -> torch.Tensor:
+            """``[heads, patches, channels of a head]``, normalised."""
+            x = x.reshape(self.count, -1, rows * cols).transpose(1, 2)
+            return F.layer_norm(x, x.shape[2:])
+
+        x = frame + motion + F.conv2d(logits / 4, *self.map, padding=1)
+        for conv, scale, shift, weight, bias in self.blocks:
+            y = F.gelu(by_head(F.conv2d(x, *conv, padding=1, groups=self.count)) * scale + shift)
+            x = x + torch.baddbmm(bias, y, weight).transpose(1, 2).reshape(x.shape)
+        weight, bias = self.out
+        return torch.baddbmm(bias, by_head(x), weight).reshape(self.count, rows, cols)
 
 
 class MotionReader:
@@ -289,36 +343,40 @@ class MotionReader:
         self.layers = tuple(meta["layers"])
         #: Added to every corrected logit.
         self.shift = float(meta["shift"])
-        self.heads: list[MotionHead] = []
+        heads = []
         for state in saved["heads"]:
             head = MotionHead(net.backbone.dim, len(self.layers), meta["head"]["hid"], meta["head"]["depth"])
             head.load_state_dict(state, strict=True)
-            self.heads.append(head.eval().requires_grad_(False).to(device))
-        self._keep = sum(float(head.a) for head in self.heads) / len(self.heads)
+            heads.append(head.requires_grad_(False).to(device))
+        self.heads = _JoinedHeads(heads)
+        self._keep = sum(float(head.a) for head in heads) / len(heads)
 
     @torch.inference_mode()
-    def look(self, picture: np.ndarray) -> list[torch.Tensor]:
-        """What the backbone makes of a frame or of its motion picture.  A GPU may still be at work on it."""
+    def look(self, picture: np.ndarray, part: str) -> torch.Tensor:
+        """What the heads get to see of a *picture* (*part*: ``"frame"`` or ``"motion"``).
+
+        A GPU may still be at work on it when this returns.
+        """
         x = torch.from_numpy(picture).to(self.device)[None].permute(0, 3, 1, 2).flip(1).float()      # as the map does
         x = ((x - self.net.mean) / self.net.std).to(self.backbone.cls_token.dtype)
-        features, _ = self.backbone(x, self.layers)
+        seen = self.heads.project(part, self.backbone(x, self.layers)[0])
         if self.device.type == "mps":
             torch.mps.Event().record()      # it starts now, not when somebody waits for a result
-        return features
+        return seen
 
     @torch.inference_mode()
-    def corrected(self, grid: np.ndarray, frame: list[torch.Tensor], motion: list[torch.Tensor]) -> np.ndarray:
+    def corrected(self, grid: np.ndarray, frame: torch.Tensor, motion: torch.Tensor) -> np.ndarray:
         """The smoke map *grid* of a frame after the correction: P(smoke), ``float32``, on the same patches.
 
         *frame*, *motion*: what :meth:`look` made of the frame and of its motion picture.
         """
         p = np.clip(grid, _EDGE, 1 - _EDGE)
         logits = np.log(p) - np.log(1 - p)
-        rows, cols = frame[0].shape[2:]
+        rows, cols = frame.shape[2:]
         fine = cv2.resize(logits, (4 * cols, 4 * rows), interpolation=cv2.INTER_LINEAR).reshape(rows, 4, cols, 4)
         of_map = torch.from_numpy(np.stack([fine.mean((1, 3)), fine.max((1, 3))])[None]).to(self.device)
-        change = torch.stack([head(frame, motion, of_map) for head in self.heads]).mean(0)
-        change = F.interpolate(change[:, None], size=grid.shape, mode="bilinear", align_corners=False)[0, 0]
+        change = self.heads(frame, motion, of_map).mean(0)
+        change = F.interpolate(change[None, None], size=grid.shape, mode="bilinear", align_corners=False)[0, 0]
         out = 1 / (1 + np.exp(-(logits * self._keep + change.cpu().numpy() + self.shift)))
         if not np.isfinite(out).all():   # would read as "no smoke" further on
             raise FloatingPointError("the corrected smoke map is not finite")
@@ -326,7 +384,7 @@ class MotionReader:
 
     def correct(self, grid: np.ndarray, small: np.ndarray, motion: np.ndarray) -> np.ndarray:
         """The same from the two pictures themselves."""
-        return self.corrected(grid, self.look(small), self.look(motion))
+        return self.corrected(grid, self.look(small, "frame"), self.look(motion, "motion"))
 
 
 class VideoMotion:
@@ -379,7 +437,7 @@ class VideoMotion:
                 yield waiting.popleft()
 
     def _look_at_the_frame(self) -> Any:
-        return self.reader.look(self._around[self._at].small.result().picture)
+        return self.reader.look(self._around[self._at].small.result().picture, "frame")
 
     def correct(self, predict: Callable[[], np.ndarray]) -> np.ndarray:
         """The smoke map that *predict* makes of the frame in hand, corrected."""
@@ -388,7 +446,7 @@ class VideoMotion:
             frame = self._look_at_the_frame()
         moving = (motion.result() if motion is not None
                   else _motion_picture(self._around, self._at, self.reader.settings))
-        seen = self.reader.look(moving)
+        seen = self.reader.look(moving, "motion")
         return self.reader.corrected(predict(), frame, seen)
 
 

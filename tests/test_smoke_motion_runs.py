@@ -66,7 +66,7 @@ class ScriptedReader:
     def __init__(self, answer=lambda grid: grid):
         self.answer, self.asked = answer, []
 
-    def look(self, picture):
+    def look(self, picture, _part):
         return picture
 
     def corrected(self, grid, frame, motion):
