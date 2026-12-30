@@ -487,7 +487,9 @@ frame, but it moves, and the road behind it does not. For a sampled frame
 
 It does so where there is a trace to go by: a map without a patch of P ≥ 0.03
 (`smoke_motion_min_map`; 0: every map is read) stays as it is, far from having a region. Its
-frame costs hardly any time then, and still is a neighbour of the frames around it.
+frame costs hardly any time then, and still is a neighbour of the frames around it. The price:
+smoke that shows in the motion alone is missed there. How often that happens depends on the
+weights of the reader, so the limit has to be checked again when they are exchanged.
 
 Without neighbours there is no motion. A frame with fewer than three of them (in a video of up
 to three sampled frames, or between two cuts that lie close together) has a plain grey motion
@@ -738,6 +740,13 @@ was judged by the others.
   clips, 4.4 to 6.6). The requirement is 5. 4:3 videos are the slowest because the map covers
   more patches there: 4.8 to 5.5 on the GPU, so the speed check of `mlcore.selftest` can fail
   on them when the machine is busy.
+  These numbers are older than the motion reader, which takes about 65 ms on the GPU for a map
+  that it reads. Runs with it win time back on every frame, because the next map is made while
+  the processor measures the smoke of one frame, reads the next one and improves it. Three 1080p
+  clips, while other programs used the machine too: 172 ms a sampled frame with the reader and
+  198 without it where no map had a trace of smoke, 195 and 193 where 21 of 46 had one, 245 and
+  213 (4.1 and 4.7 a second) where all 28 had. On the CPU nothing is won back, and a map that it
+  reads took 190 ms more: about 95 ms for every sampled frame of a clip where it reads them all.
 - **Sensitivity.** The admin's `smoke_mask_threshold` (0.5 by default) and the slider of
   the upload page, which sets it for one run (0.25 to 0.75), move the strength that smoke
   must have: with and without a vehicle, in videos and in photos. The logits are added
