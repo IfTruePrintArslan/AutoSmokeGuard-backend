@@ -112,7 +112,7 @@ def test_types_go_by_the_class_names_of_the_model(second):
     rows = [row((8 * i, 0, 8 * i + 6, 6), 0.9 - i / 100, name) for i, name in enumerate(TYPES)]
     rows += [row((0, 100, 50, 150), 0.99, name) for name in ('person', 'carriage', 'bicycle')]
     made = finder(second, *rows)
-    got = made.find(frame(), [])
+    got, _below = made.find(frame(), [])
     assert [d['vehicle_type'] for d in got] == list(TYPES.values())
     (call,) = second.model.calls
     assert sorted(call['classes']) == sorted(NUMBER[name] for name in TYPES) and call['imgsz'] == 640
@@ -126,7 +126,7 @@ def test_known_vehicles_are_not_taken_again(second):
         row((60, 0, 160, 100), 0.8, 'truck'),       # IoU 0.25, 40 % inside: another vehicle
         row((10, 10, 40, 40), 0.7, 'car'),          # wholly inside the known box
     )
-    assert [d['vehicle_type'] for d in made.find(frame(), known)] == ['truck']
+    assert [d['vehicle_type'] for d in made.find(frame(), known)[0]] == ['truck']
 
 
 @pytest.mark.parametrize('other, taken', [
@@ -138,28 +138,40 @@ def test_known_vehicles_are_not_taken_again(second):
 ])
 def test_the_limits_are_those_of_the_same_vehicle(second, other, taken):
     made = finder(second, row(other, 0.9, 'car'))
-    assert bool(made.find(frame(), [box(0, 0, 100, 100)])) is taken
+    assert bool(made.find(frame(), [box(0, 0, 100, 100)])[0]) is taken
 
 
 def test_ninety_percent_inside_is_the_same_vehicle_and_less_is_not(second):
     known = [box(0, 0, 100, 100)]
-    assert finder(second, row((91, 0, 101, 100), 0.9, 'car')).find(frame(), known) == []
-    assert len(finder(second, row((92, 0, 112, 100), 0.9, 'car')).find(frame(), known)) == 1
+    assert finder(second, row((91, 0, 101, 100), 0.9, 'car')).find(frame(), known) == ([], [])
+    assert len(finder(second, row((92, 0, 112, 100), 0.9, 'car')).find(frame(), known)[0]) == 1
 
 
 def test_of_two_of_its_own_boxes_on_one_vehicle_the_surer_stays(second):
     made = finder(second, row((200, 100, 300, 200), 0.4, 'car'), row((202, 100, 302, 200), 0.8, 'machinery vehicle'),
                   row((20, 20, 80, 80), 0.6, 'bus'))
-    assert [(d['vehicle_type'], d['confidence']) for d in made.find(frame(), [])] == [('vehicle', 0.8), ('bus', 0.6)]
+    assert [(d['vehicle_type'], d['confidence']) for d in made.find(frame(), [])[0]] == [('vehicle', 0.8), ('bus', 0.6)]
 
 
-@pytest.mark.parametrize('threshold, asked', [(0.15, 0.25), (0.35, 0.25), (0.5, 0.4), (0.75, 0.65)])
-def test_the_threshold_follows_a_raised_slider_and_never_drops_below_its_own(second, threshold, asked):
+@pytest.mark.parametrize('threshold, listed, below', [
+    (0.15, [0.66, 0.3], []),            # up to the default threshold: from its own limit on
+    (0.35, [0.66, 0.3], []),
+    (0.5, [0.66], [0.3]),               # above it: listed from the user's threshold on
+    (0.75, [], [0.66, 0.3]),
+])
+def test_above_the_default_threshold_the_rest_are_helper_boxes(second, threshold, listed, below):
     made = finder(second, row((0, 0, 50, 50), 0.66, 'car'), row((100, 0, 150, 50), 0.3, 'car'),
-                  conf_threshold=threshold)
+                  row((200, 0, 250, 50), 0.2, 'car'), conf_threshold=threshold)
     got = made.find(frame(), [])
-    assert second.model.calls[0]['conf'] == pytest.approx(asked)
-    assert len(got) == (2 if asked < 0.3 else 1)
+    assert second.model.calls[0]['conf'] == pytest.approx(0.25)
+    assert [[d['confidence'] for d in part] for part in got] == [listed, below]
+
+
+def test_its_helper_boxes_leave_out_the_vehicles_of_the_first_one(second):
+    made = finder(second, row((0, 0, 100, 100), 0.6, 'car'), row((200, 0, 300, 100), 0.6, 'bus'),
+                  row((0, 140, 100, 240), 0.6, 'truck'), conf_threshold=0.75)
+    listed, below = made.find(frame(), [box(0, 0, 100, 100)], [box(200, 0, 100, 100)])
+    assert listed == [] and [d['vehicle_type'] for d in below] == ['truck']
 
 
 # --------------------------------------------------------------------------- #
@@ -406,9 +418,48 @@ def test_it_is_asked_in_full_precision_on_every_device(second, device):
     """In half precision a practice clip's smoke went to another vehicle than the smoking one."""
     made = finder(second, row((0, 0, 50, 50), 0.66, 'car'))
     made.device = device
-    assert made.find(frame(), [])
+    assert made.find(frame(), [])[0]
     (call,) = second.model.calls
     assert 'quantize' not in call and 'half' not in call and call['imgsz'] == 640
+
+
+# --------------------------------------------------------------------------- #
+# a raised vehicle threshold
+# --------------------------------------------------------------------------- #
+def test_at_a_raised_threshold_its_box_under_it_is_listed_if_it_smokes(networks, monkeypatch, tmp_path, second):
+    networks()
+    cfg = second(TRACTOR, row((10, 150, 100, 230), 0.66, 'bus'), conf_threshold=0.75)
+    result = run(monkeypatch, tmp_path, cfg)
+    assert frames_with(result, 'vehicle', smoking=True) == list(range(8))
+    assert of_type(result, 'bus') == [] and len(result['identified_vehicles']) == 2
+    assert result['smoke_persistence']['helper_boxes']['confirmed_vehicles'] == 1
+
+
+def test_a_second_try_adds_its_helper_box_once(networks, monkeypatch, tmp_path, second):
+    from mlcore.smoke_map_source import MapSource
+
+    networks()
+    planes, seen = MapSource.plume_regions, []
+
+    def fails_once(self, boxes):
+        seen.append(len(boxes))
+        if len(seen) == 2:
+            raise RuntimeError('out of memory')
+        return planes(self, boxes)
+
+    monkeypatch.setattr(MapSource, 'plume_regions', fails_once)
+    result = run(monkeypatch, tmp_path, second(TRACTOR, conf_threshold=0.75), frames=4)
+    assert result['smoke_source']['status'] == 'smoke_map'
+    assert seen == [2] * 5
+    assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 4
+
+
+def test_its_helper_box_is_followed_too(networks, monkeypatch, tmp_path, second):
+    networks()
+    blobs = ([[TRUCK_SMOKE]] + [[]] * 9) * 4
+    result = clip_of(monkeypatch, tmp_path, second(TRACTOR, conf_threshold=0.75), blobs, rows=())
+    assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 40
+    assert result['total_smoke'] == 0
 
 
 # --------------------------------------------------------------------------- #

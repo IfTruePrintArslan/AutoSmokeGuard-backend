@@ -287,7 +287,8 @@ class MLConfig:
     smoke_map_yolo_weights: str | None = None
     #: Second vehicle detector of a video on the smoke map, for the vehicles the first has no class for.
     #: ``None``: ``yolo26l_objects365.pt`` in ``ml_assets``; ``""``: none.  It is asked for boxes from
-    #: ``smoke_map_second_conf`` on, or from 0.10 below ``conf_threshold`` if that is more.
+    #: ``smoke_map_second_conf`` on.  At a ``conf_threshold`` above 0.35 its boxes are listed from the
+    #: threshold on, and those under it are helper boxes.
     smoke_map_second_weights: str | None = None
     smoke_map_second_conf: float = 0.25
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four

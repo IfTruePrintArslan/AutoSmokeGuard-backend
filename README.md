@@ -614,8 +614,9 @@ and, once it has added a vehicle of its own, on the two sampled frames after tha
 it follows the vehicle until two frames in a row are without it. So a tractor or a machine is
 counted over the frames it is seen on, not only over those with smoke. It sees the same picture
 as the first detector, at 640 pixels, and is asked for boxes from confidence 0.25
-(`smoke_map_second_conf`), or from 0.10 below the vehicle threshold if that is more, of these
-classes only:
+(`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35 its boxes are
+listed from that threshold on, and those under it are helper boxes like the first detector's:
+never listed unless they smoke. Of these classes only:
 
 | Its class | Listed as |
 |---|---|

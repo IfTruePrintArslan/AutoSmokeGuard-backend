@@ -621,18 +621,19 @@ class _FrameAnalyzer:
         SECOND_FOLLOW_FRAMES sampled frames after one on which it added a vehicle.  Without the latter a
         vehicle that only it sees would be there on frames with smoke alone: all its rows would have smoke
         and follow one another.  Its boxes join *detections*, and the helper boxes of *weaker* that double
-        one of them leave it (both lists are changed in place).  On a second try it finds those it added
-        already, so it adds nothing twice.
+        one of them leave it; at a vehicle threshold above the default, its boxes under it join *weaker* (both
+        lists are changed in place).  On a second try it finds those it added already, so it adds nothing twice.
         """
         if getattr(self, "second", None) is not None:
             region = cver.has_regions(raw, working, seq)        # the map of the frame is made first
             last = getattr(self, "_second_own", None)
             if region or last is not None and seq - last <= SECOND_FOLLOW_FRAMES:
-                found = self._second_vehicles(working, detections, seq)
-                if found:
+                found, below = self._second_vehicles(working, detections, weaker, seq)
+                if found or below:
                     self._second_own = seq
                 detections.extend(found)
                 weaker[:] = [w for w in weaker if not any(_same_vehicle(w["bbox"], d["bbox"]) for d in found)]
+                weaker.extend(below)
         smoke = cver.analyze(raw, working, detections, smoke_blob_floor(working.shape), index=seq)
         helpers: list[dict[str, Any]] = []
         if getattr(self, "helper_boxes", False) and getattr(self, "helper_failure", None) is None:
@@ -649,11 +650,11 @@ class _FrameAnalyzer:
         self.plume_regions = cver.plume_regions([*detections, *helpers])
         return smoke
 
-    def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]],
-                         seq: int) -> list[dict[str, Any]]:
+    def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]], weaker: list[dict[str, Any]],
+                         seq: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """What the second detector adds; after a failure it is not asked again in this run."""
         try:
-            found = self.second.find(working, detections)
+            found = self.second.find(working, detections, weaker)
         except Exception:  # noqa: BLE001 - it must never fail a run
             logger.debug("Second vehicle detector", exc_info=True)
             found = None
@@ -663,7 +664,7 @@ class _FrameAnalyzer:
         self.second_failure = (f"it failed on sampled frame {seq + 1}; that frame and the rest used the first "
                                "detector alone")
         logger.warning("Second vehicle detector given up: %s.", self.second_failure)
-        return []
+        return [], []
 
     def stop_helpers(self, exc: Exception) -> None:
         """An error in the helper step: the run goes on without helper boxes and their confirmation threshold."""
