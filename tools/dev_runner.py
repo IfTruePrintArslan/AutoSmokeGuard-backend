@@ -69,10 +69,11 @@ except ImportError:                                   # pragma: no cover
 # The downloaders of the smoke detectors' weights (standard library only as
 # well); the Docker build runs the same files as scripts.
 try:
-    from tools import fetch_dbnet, fetch_smoke_map
+    from tools import fetch_dbnet, fetch_smoke_map, fetch_vehicle_detector
 except ImportError:                                   # pragma: no cover
     import fetch_dbnet
     import fetch_smoke_map
+    import fetch_vehicle_detector
 
 # ---------------------------------------------------------------------------
 # Locations.  dev_runner.py lives at <repo>/backend/tools/dev_runner.py, so the
@@ -158,6 +159,7 @@ PLATE_STATUS_PREFIX = 'plate reading:'
 # detector the pipeline will actually use.
 SMOKE_MAP_BACKBONE = fetch_smoke_map.DEFAULT_DEST
 DBNET_WEIGHTS = fetch_dbnet.DEFAULT_DEST
+SECOND_DETECTOR_WEIGHTS = fetch_vehicle_detector.DEFAULT_DEST
 SMOKE_STATUS_MODULE = 'mlcore.smoke_cver'
 #: How the names of the environment settings mlcore reads begin (mlcore/config.py).
 MLCORE_ENV = ('ASG_ML_', 'ASG_SMOKE_', 'ASG_DBNET_', 'ASG_FORCE_CPU')
@@ -1299,6 +1301,8 @@ class Launcher:
         if self.wants_frontend:
             plan.append(('Frontend dependencies', self.phase_frontend_deps))
         if self.wants_backend:
+            plan.append(('ML assets — second vehicle detector',
+                         self.phase_second_detector))
             plan.append(('ML assets — detector weights + smoke model',
                          self.phase_ml_assets))
             plan.append(('ML assets — smoke map backbone',
@@ -1720,6 +1724,17 @@ class Launcher:
     # Neither ever fails the launch: without a verified file the pipeline uses
     # the next detector and records why.
     # ------------------------------------------------------------------
+    def phase_second_detector(self, step):
+        """Fetch the second vehicle detector of videos if needed."""
+        if self.args.skip_ml:
+            step.skip('--skip-ml')
+            return
+        problem = self._fetch_weights(
+            'Second vehicle detector', fetch_vehicle_detector,
+            self._ml_asset('', SECOND_DETECTOR_WEIGHTS), 'the Ultralytics assets on GitHub (AGPL-3.0)',
+            fetch_vehicle_detector.WEIGHTS_URL)
+        step.done('not downloaded' if problem else 'second vehicle detector ready')
+
     def phase_smoke_map(self, step):
         """Fetch the smoke map's backbone if needed."""
         if self.args.skip_ml:
@@ -2889,6 +2904,7 @@ class Launcher:
             ('2 deps', self._sim([vpy, '-m', 'pip', 'install', '-r', REQUIREMENTS])),
             ('3 npm', self._sim([prof.npm_display(), 'ci'])
                 + '   (cwd: %s)' % prof.display(FRONTEND_DIR)),
+            ('4 yolo2', 'GET %s   (sha256-pinned; only if missing)' % fetch_vehicle_detector.WEIGHTS_URL),
             ('4 yolo', 'GET ' + YOLO_URL),
             ('4 yolo', 'GET %s   (sha256-pinned; both only if missing)' % YOLO_MAP_URL),
             ('4 synth', self._sim([vpy, '-m', SYNTH_MODULE])),
