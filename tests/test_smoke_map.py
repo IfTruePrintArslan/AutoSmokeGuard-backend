@@ -116,6 +116,7 @@ def test_input_size_long_side_fixed_both_sides_whole_patches(height, width, expe
     assert net.input_size(height, width) == expected
     fitted = net.fit(np.zeros((height, width, 3), np.uint8))
     assert fitted.shape == (*expected, 3)
+    assert net.fit(fitted) is fitted, 'a map that is started early gets a picture of this size'
 
 
 @pytest.mark.parametrize('height, width, how', [
