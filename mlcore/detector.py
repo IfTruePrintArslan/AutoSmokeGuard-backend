@@ -40,6 +40,11 @@ HELPER_DUPLICATE_IOU = 0.5
 #: height.  A vehicle wholly inside another's box cannot be told from a part of it.
 HELPER_CONTAINED_SHARE = 0.9
 
+#: Two boxes of a frame that overlap this much (IoU) are one vehicle, whatever their types, and
+#: only the surer one is kept.  The model suppresses doubles per type, so it can give one vehicle
+#: as a car and as a truck; its smoke was then divided between two tracks.
+VEHICLE_DUPLICATE_IOU = 0.8
+
 #: Fraction of the vehicle box height, measured from the bottom, that can
 #: plausibly contain a tailpipe.
 EXHAUST_BAND_FRACTION = 0.45
@@ -270,8 +275,13 @@ class VehicleDetector:
                 },
             ))
 
-        scored.sort(key=lambda item: item[1]["confidence"], reverse=True)
-        return scored
+        # By the raw score, so the order is also that of the reported confidences.
+        scored.sort(key=lambda item: item[0], reverse=True)
+        kept: list[tuple[float, dict[str, Any]]] = []
+        for item in scored:
+            if all(iou(item[1]["bbox"], other[1]["bbox"]) < VEHICLE_DUPLICATE_IOU for other in kept):
+                kept.append(item)
+        return kept
 
     # -- geometry ---------------------------------------------------------- #
 
