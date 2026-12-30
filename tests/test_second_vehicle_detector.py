@@ -54,7 +54,7 @@ class Second:
         self.calls.append({'conf': conf, **kwargs})
         if self.broken_from is not None and len(self.calls) > self.broken_from:
             raise RuntimeError('out of memory')
-        return ScriptedYolo([r for r in self.rows if r[5] in kwargs.get('classes', ())]).predict(frame, conf)
+        return ScriptedYolo([r for r in self.rows if r[5] in kwargs['classes']]).predict(frame, conf)
 
 
 @pytest.fixture
@@ -329,13 +329,14 @@ def test_a_map_that_needs_a_second_try_adds_each_vehicle_once(networks, monkeypa
     assert frames_with(result, 'vehicle') == list(range(5))
 
 
-@pytest.mark.parametrize('device, precision', [('cpu', None), ('mps', 16), ('cuda:0', 16)])
-def test_half_precision_on_a_gpu_only(second, device, precision):
+@pytest.mark.parametrize('device', ['cpu', 'mps', 'cuda:0'])
+def test_it_is_asked_in_full_precision_on_every_device(second, device):
+    """In half precision a practice clip's smoke went to another vehicle than the smoking one."""
     made = finder(second, row((0, 0, 50, 50), 0.66, 'car'))
     made.device = device
-    assert made.find(frame(), []) and made.warmup()
-    assert [call.get('quantize') for call in second.model.calls] == [precision] * 2
-    assert [call['imgsz'] for call in second.model.calls] == [640] * 2
+    assert made.find(frame(), [])
+    (call,) = second.model.calls
+    assert 'quantize' not in call and 'half' not in call and call['imgsz'] == 640
 
 
 # --------------------------------------------------------------------------- #

@@ -186,8 +186,7 @@ class VehicleDetector:
             return False
         try:
             blank = np.zeros((size, size, 3), dtype=np.uint8)
-            # With the options of a real question: ultralytics sets a predictor up anew when some of them change.
-            model.predict(blank, verbose=False, device=self.device, conf=0.99, **self._classes()[1])
+            model.predict(blank, verbose=False, device=self.device, conf=0.99)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("YOLO warmup failed: %s", exc)
@@ -370,9 +369,8 @@ class SecondVehicleDetector(VehicleDetector):
         return "" if self.classes else f"{path.name} has none of the vehicle classes"
 
     def _classes(self) -> tuple[dict[int, str], dict[str, Any]]:
-        # On a GPU in half precision (ultralytics' ``quantize=16``): faster, the scores within .002.
-        precision = {} if self.device == "cpu" else {"quantize": 16}
-        return self.classes, {"imgsz": SECOND_IMGSZ, **precision}
+        # Full precision: in half precision, though faster, smoke moved to another vehicle on a practice clip.
+        return self.classes, {"imgsz": SECOND_IMGSZ}
 
     def find(self, frame_bgr: np.ndarray, known: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
         """The vehicles of this frame that are not among *known*, surest first; ``None``: the model failed.

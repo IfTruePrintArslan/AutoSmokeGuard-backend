@@ -610,7 +610,7 @@ their smoke then goes to a neighbour. So a video on the smoke map is also read b
 `yolo26l-objv1-150.pt`, trained on Objects365 (`smoke_map_second_weights`, kept as
 `ml_assets/yolo26l_objects365.pt`; `""` switches it off). Its boxes only decide whose smoke it
 is, so it is asked only on frames whose map has a region (with a map on every other frame, on
-those): the same picture as the first detector's, at 640 pixels, in half precision on a GPU, and is asked for boxes from confidence 0.25
+those): the same picture as the first detector's, at 640 pixels, and is asked for boxes from confidence 0.25
 (`smoke_map_second_conf`), or from 0.10 below the vehicle threshold if that is more, of these
 classes only:
 
