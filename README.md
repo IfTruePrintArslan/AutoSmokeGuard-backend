@@ -645,6 +645,13 @@ belongs to no box can count as well. It is then **one finding of the type `unide
   without a vehicle box count, and a box from 0.35 on is one also when a stricter vehicle
   threshold keeps it out of the list.
 
+A shaking camera, or several cars that drive through smoke that hangs at one place, can give
+every region an owner although no vehicle has it often enough for an alarm. So where the
+motion reader corrects the map, and nothing else in the video has raised an alarm, the regions
+are followed over time once more whoever owns them, and what is far stronger than the other
+lines ask is the same finding (`smoke_motion_any_owner_min_strength`, 0.95; 0 switches it
+off).
+
 The finding is a row in `vehicles` with the box around the smoke, without a detector
 confidence, a crop or a plate reading; in a video it is one such row for every sampled
 frame with a region of it. All its regions on a frame are drawn and measured together, like
