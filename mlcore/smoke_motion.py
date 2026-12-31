@@ -18,12 +18,13 @@ What a sampled frame goes through (the numbers stand in ``meta`` of the weights 
 4. The difference becomes a picture: grey (128) where nothing changed, small changes made
    strong, large ones levelled off.
 5. Both pictures go through JPEG once, as those of the training did, and to the size with the
-   nearest of five shapes.
+   nearest of five shapes.  The squarer ones are smaller than in the training: a pass through the
+   backbone takes no longer for them than for a 16:9 one.
 6. Both go through the backbone.  Every head turns their features and the map into a correction
    per patch, in logits; the mean of the heads corrects the map.
 
-The heads know only pictures made exactly like this.  ``tests/smoke_motion_reference.py`` is the
-training code, and the two must give the same numbers.
+But for that size the heads know only pictures made exactly like this.
+``tests/smoke_motion_reference.py`` is the training code, and the two must give the same numbers.
 
 The app sees a video once, frame by frame.  :class:`VideoMotion` hands a frame on when the five
 after it have been read, and keeps no more than those and the small pictures around it.
@@ -60,7 +61,7 @@ import torch.nn.functional as F
 
 from . import smoke_map
 from .config import SMOKE_MOTION_SHA256
-from .smoke_map import SmokeMapNet, _ChannelNorm, _ConvBlock
+from .smoke_map import SmokeMapNet, _ChannelNorm, _ConvBlock, grid_within
 from .weights import PinnedFile
 
 logger = logging.getLogger("asg.ml")
@@ -82,6 +83,9 @@ _SMALL_CHANGE = 1.5
 #: How much a look changed the map is the mean over so many patches, those on which the map itself is highest: there
 #: is the smoke that decides.  Chosen on the same clips.
 _HIGHEST_PATCHES = 6
+#: The most patches either picture of a frame has: those of a 16:9 one (18 x 32), a little rounded up.  A 4:3 one
+#: had a third more in the training (24 x 32).
+_PICTURE_PATCHES = 600
 _NO_PATH = "no motion reader weights path configured"
 
 _LOCK = threading.Lock()
@@ -114,6 +118,11 @@ class PictureSettings:
     def from_meta(cls, meta: Mapping[str, Any], patch: int) -> "PictureSettings":
         return cls(patch=patch, **{field.name: meta[field.name] for field in fields(cls) if field.name != "patch"})
 
+    def grid(self, h: int, w: int) -> tuple[int, int]:
+        """The patch grid of both pictures of an ``h x w`` frame: the nearest shape, or a smaller one like it."""
+        rows, cols = min(self.shapes, key=lambda shape: abs(np.log(shape[0] / shape[1] * w / h)))
+        return (rows, cols) if rows * cols <= _PICTURE_PATCHES else grid_within(_PICTURE_PATCHES, rows, cols)
+
 
 class _Small(NamedTuple):
     """A sampled frame, made small."""
@@ -134,8 +143,7 @@ def _shrunk(picture: np.ndarray, side: int) -> np.ndarray:
 
 
 def _small(raw: np.ndarray, settings: PictureSettings) -> _Small:
-    h, w = raw.shape[:2]
-    rows, cols = min(settings.shapes, key=lambda shape: abs(np.log(shape[0] / shape[1] * w / h)))
+    rows, cols = settings.grid(*raw.shape[:2])
     frame = _shrunk(raw, settings.side)
     bgr = _shrunk(frame, settings.motion_side)
     return _Small(frame, (cols * settings.patch, rows * settings.patch), bgr, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
@@ -611,7 +619,7 @@ def load_motion_reader(path: str | Path | None, net: SmokeMapNet, device: torch.
             if reason:
                 return None, reason
             reader = MotionReader(net, saved, device)
-            rows, cols = reader.settings.shapes[0]
+            rows, cols = reader.settings.grid(480, 854)
             blank = np.zeros((rows * reader.settings.patch, cols * reader.settings.patch, 3), np.uint8)
             reader.correct(np.zeros((rows, cols), np.float32), blank, blank)   # warm-up
         except Exception as exc:  # noqa: BLE001 - the map can work alone

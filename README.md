@@ -487,8 +487,10 @@ frame, but it moves, and the road behind it does not. For a sampled frame
   difference of the frame to their median becomes its *motion picture*: grey where nothing
   changed, with small changes made strong;
 - five small heads trained for this project look at the frame and at its motion picture,
-  both about 512 px on the long side, through the same frozen transformer. Each turns that and
-  the map into a correction for every patch, in logits, and their mean corrects the map.
+  both about 512 px on the long side, through the same frozen transformer. A video that is
+  nearer to 4:3 than to 16:9 gets smaller ones, for the same reason as its map: 448 px in 4:3.
+  Each head turns that and the map into a correction for every patch, in logits, and their mean
+  corrects the map.
 
 It does so where there is a trace to go by: a map without a patch of P ≥ 0.03
 (`smoke_motion_min_map`; 0: every map is read) stays as it is, far from having a region. Its

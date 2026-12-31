@@ -3,8 +3,9 @@ The training code of the motion reader, for the tests of ``mlcore/smoke_motion.p
 
 The heads learnt from pictures that were made exactly like this, so the app has to make the
 same ones.  This version takes the list of all sampled frames of a clip at once and sorts
-whole stacks of pictures: too slow for the app, but short enough to be read.  Only names and
-the layout of the lines were changed.  Where the two differ, the app is wrong.
+whole stacks of pictures: too slow for the app, but short enough to be read.  Only names, the
+layout of the lines and one list of numbers were changed: ``FEWER``.  Where the two differ, the
+app is wrong.
 """
 import cv2
 import numpy as np
@@ -12,7 +13,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+#: The patch grids of the training.
 SHAPES = [(18, 32), (24, 32), (32, 18), (32, 24), (32, 32)]
+#: The app takes these in their place, so that a squarer video costs no more than a wide one: at most 600 patches.
+FEWER = [(18, 32), (21, 28), (32, 18), (28, 21), (24, 24)]
 
 
 def small(f, work=480):
@@ -95,7 +99,7 @@ def pictures(raw):
     """``(frame, motion)`` of every frame of a clip, as the network gets them."""
     shape = raw[0].shape[:2]
     fr = [small(im, 512) for im in raw]
-    rows, cols = min(SHAPES, key=lambda q: abs(np.log(q[0] / q[1] * shape[1] / shape[0])))
+    rows, cols = min(FEWER, key=lambda q: abs(np.log(q[0] / q[1] * shape[1] / shape[0])))
     hw = (cols * 16, rows * 16)
     return [(cv2.resize(jpeg(f, 92), hw, interpolation=cv2.INTER_AREA),
              cv2.resize(jpeg(motion(d), 95), hw, interpolation=cv2.INTER_LINEAR))

@@ -190,9 +190,11 @@ def test_the_pictures_are_those_of_the_training(clip, length):
 
 
 @pytest.mark.parametrize('height, width, size', [
-    (360, 640, (288, 512)), (1080, 1920, (288, 512)), (270, 640, (288, 512)), (480, 640, (384, 512)),
-    (640, 360, (512, 288)), (640, 480, (512, 384)), (600, 600, (512, 512)), (240, 320, (384, 512))])
+    (360, 640, (288, 512)), (1080, 1920, (288, 512)), (270, 640, (288, 512)), (320, 640, (288, 512)),
+    (640, 360, (512, 288)), (480, 640, (336, 448)), (240, 320, (336, 448)), (576, 720, (336, 448)),
+    (640, 480, (448, 336)), (600, 600, (384, 384))])
 def test_every_shape_of_video_gets_the_nearest_grid(height, width, size):
+    """Of those of the training; a squarer one than 16:9 is made smaller, to at most 600 patches."""
     raw = [cv2.resize(frame, (width, height)) for frame in pan(5, 180, 320)]
     got = followed(raw)
     assert {picture.shape for pair in got for picture in pair} == {(*size, 3)}
