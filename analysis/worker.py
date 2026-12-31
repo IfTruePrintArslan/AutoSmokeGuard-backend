@@ -2171,8 +2171,8 @@ def _bootstrap():
 
         try:
             from mlcore import warmup
-            # Warm-up populates the same shared model caches and runs a real
-            # forward pass, so it takes the same lock a job would.
+            # Warm-up populates the same shared model caches and runs real
+            # forward passes, so it takes the same lock a job would.
             with _INFERENCE_LOCK:
                 info = warmup()
             logger.info('ML runtime warm: %s', info)

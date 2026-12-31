@@ -423,6 +423,12 @@ class MotionReader:
         """The corrected map alone, from the two pictures themselves."""
         return self.corrected(grid, self.look(small, "frame"), self.look(motion, "motion"))[0]
 
+    def warm_up(self, grid: np.ndarray, h: int, w: int) -> None:
+        """Correct *grid* once, from blank pictures as large as those of an ``h x w`` frame."""
+        rows, cols = self.settings.grid(h, w)
+        blank = np.zeros((rows * self.settings.patch, cols * self.settings.patch, 3), np.uint8)
+        self.correct(grid, blank, blank)
+
 
 class ReaderFailed(Exception):
     """The motion reader failed on a map that was there.  ``__cause__`` is the error itself."""
@@ -619,9 +625,7 @@ def load_motion_reader(path: str | Path | None, net: SmokeMapNet, device: torch.
             if reason:
                 return None, reason
             reader = MotionReader(net, saved, device)
-            rows, cols = reader.settings.grid(480, 854)
-            blank = np.zeros((rows * reader.settings.patch, cols * reader.settings.patch, 3), np.uint8)
-            reader.correct(np.zeros((rows, cols), np.float32), blank, blank)   # warm-up
+            reader.warm_up(np.zeros(reader.settings.grid(480, 854), np.float32), 480, 854)
         except Exception as exc:  # noqa: BLE001 - the map can work alone
             logger.info("The motion reader could not be loaded.", exc_info=True)
             return None, f"motion reader could not be loaded ({type(exc).__name__})"

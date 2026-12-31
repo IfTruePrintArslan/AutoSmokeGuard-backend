@@ -2629,9 +2629,39 @@ def _mask_box(detection: Mapping[str, Any], mask_u8: np.ndarray, frame: np.ndarr
         return None
 
 
-def warmup(config: MLConfig | None = None) -> dict[str, Any]:
-    """Preload the detector and segmenter so the first request is not slow.
+#: Height and width of the usual videos: lying, standing, and 4:3.
+_USUAL_SHAPES = ((1080, 1920), (1920, 1080), (960, 1280))
 
+
+def _warm_up_for_videos(cfg: MLConfig, gate: _SmokeGate, detector: VehicleDetector) -> None:
+    """On a GPU, send a blank frame of every usual shape through the networks of a video on the smoke map.
+
+    The first frame of a new shape costs a GPU 150 to 350 ms, once per process, because the networks are set
+    up for that shape.  A processor has no such set-up, and would take seconds.
+    """
+    device = cfg.torch_device()
+    if gate.status != SMOKE_STATUS_MAP or device.type == "cpu":
+        return
+    from .smoke_map import load_smoke_map, predict_map  # noqa: PLC0415
+
+    net, _reason = load_smoke_map(cfg.smoke_map_backbone, cfg.smoke_map_head, device)       # the one of the gate
+    for h, w in _USUAL_SHAPES:
+        blank = np.zeros((h, w, 3), np.uint8)
+        try:
+            detector.detect(blank)
+            if gate.second_detector is not None:
+                gate.second_detector.look(blank)
+            grid = predict_map(net, blank, device, video=True)
+            if gate.motion is not None:
+                gate.motion.reader.warm_up(grid, h, w)
+        except Exception as exc:  # noqa: BLE001 - a run deals with its own errors
+            logger.warning("Warmup for frames of %d x %d failed: %s", w, h, exc)
+
+
+def warmup(config: MLConfig | None = None) -> dict[str, Any]:
+    """Load the networks and run each of them, so that the first request is not slow.
+
+    On a GPU those of a video see a frame of every usual shape (:func:`_warm_up_for_videos`).
     Call this once from the worker's startup hook.
 
     Args:
@@ -2647,9 +2677,11 @@ def warmup(config: MLConfig | None = None) -> dict[str, Any]:
     segmenter = SmokeSegmenter(cfg)
     segmenter_ready = segmenter.warmup()
     smoke_gate = _smoke_gate(cfg, "video")  # loads and warms the smoke map, or DB-Net in its place
-    detector_ready = (smoke_gate.vehicle_detector or VehicleDetector(cfg)).warmup()
+    detector = smoke_gate.vehicle_detector or VehicleDetector(cfg)
+    detector_ready = detector.warmup()
     if smoke_gate.second_detector is not None:
         smoke_gate.second_detector.warmup()
+    _warm_up_for_videos(cfg, smoke_gate, detector)
 
     info = {
         "device": device_string(cfg.torch_device()),
