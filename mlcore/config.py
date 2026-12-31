@@ -372,7 +372,8 @@ class MLConfig:
     #: Smoke whose owner changes from frame to frame: behind the motion reader only, and only in a video in
     #: which nothing else raised an alarm, the regions of the map are joined over time whoever owns them, and
     #: what has this strength is reported like smoke without a vehicle, with its hits and run
-    #: (:mod:`mlcore.smoke_unowned`).  Moved by ``mask_threshold`` like the two above.  0: off.
+    #: (:mod:`mlcore.smoke_unowned`).  Moved by ``mask_threshold`` like the two above.  0: off.  Chosen with
+    #: the reader's file as those two were: another one needs another line.
     smoke_motion_any_owner_min_strength: float = 0.95
     #: Whether it counts on every frame, or only on frames without a vehicle in view.
     smoke_map_unowned_every_frame: bool = True

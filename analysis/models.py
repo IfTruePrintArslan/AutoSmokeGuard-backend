@@ -146,7 +146,7 @@ TERMINAL_REPORT_STATUSES = frozenset(
     {REPORT_READY, REPORT_FAILED, REPORT_SKIPPED},
 )
 
-#: Smoke that belongs to no vehicle the detector found (mlcore's
+#: Smoke that could not be assigned to a vehicle the detector found (mlcore's
 #: ``UNIDENTIFIED_VEHICLE_TYPE``): one ``DetectedVehicle`` row in a photo, one for each
 #: frame with it in a video.  Such a row carries a smoke region but is no detected
 #: vehicle: no count or average of vehicles includes it.

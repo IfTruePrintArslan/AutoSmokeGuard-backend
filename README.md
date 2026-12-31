@@ -526,7 +526,8 @@ A corrected map is surer of what it shows than a plain one. So in a run with the
 only there, smoke must reach other strengths than those given below for the plain map: 0.84 for
 a vehicle (`smoke_motion_min_strength`, in place of `smoke_map_min_strength`) and 0.87 without
 one (`smoke_motion_unowned_min_strength`, in place of `smoke_map_unowned_min_strength`). They
-were chosen together with the reader's weights. `smoke_persistence` in the result has the values
+were chosen together with the reader's weights, as was the 0.95 of smoke whose owner changes
+(`smoke_motion_any_owner_min_strength`, under "Smoke without a vehicle"). `smoke_persistence` in the result has the values
 that were used.
 
 Per frame (`mlcore/smoke_map_source.py`):
@@ -650,7 +651,8 @@ every region an owner although no vehicle has it often enough for an alarm. So w
 motion reader corrects the map, and nothing else in the video has raised an alarm, the regions
 are followed over time once more whoever owns them, and what is far stronger than the other
 lines ask is the same finding (`smoke_motion_any_owner_min_strength`, 0.95; 0 switches it
-off).
+off). The older switches (`smoke_motion_unowned_min_strength` or `smoke_map_unowned_min_strength`
+at 0, `smoke_map_unowned_every_frame` off) do not switch this rule off; only its own setting does.
 
 The finding is a row in `vehicles` with the box around the smoke, without a detector
 confidence, a crop or a plate reading; in a video it is one such row for every sampled
