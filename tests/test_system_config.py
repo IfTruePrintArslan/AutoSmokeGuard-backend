@@ -31,7 +31,7 @@ CONTRACT_KEYS = {
 }
 RUNTIME_KEYS = {
     'device', 'detector_model', 'segmenter_mode', 'yolo_weights_present',
-    'segmenter_weights_present', 'smoke_map', 'worker_threads', 'model_metrics',
+    'segmenter_weights_present', 'smoke_map', 'smoke_detector', 'worker_threads', 'model_metrics',
 }
 
 
@@ -342,6 +342,24 @@ class TestRuntimeBlock:
         assert runtime['device'] == 'unknown'
         assert runtime['segmenter_mode'] == 'unknown'
         assert runtime['smoke_map'] is False
+
+
+@pytest.mark.parametrize('smoke_map, segmenter, dbnet, name', [
+    (True, True, True, 'Smoke map (DINOv3)'),
+    (False, True, True, 'Backup: DB-Net with SmokeUNet (videos), SmokeUNet (photos)'),
+    (False, True, False, 'Backup: SmokeUNet'),
+    (False, False, True, 'Backup: simple image filter'),
+])
+def test_the_runtime_names_the_active_smoke_detector(monkeypatch, tmp_path, smoke_map, segmenter, dbnet, name):
+    from system_config.serializers import _active_smoke_detector
+
+    weights = tmp_path / 'dbnet.pt'
+    if dbnet:
+        weights.write_bytes(b'x')
+    monkeypatch.setenv('ASG_DBNET_WEIGHTS', str(weights))
+    monkeypatch.delenv('ASG_SMOKE_SOURCE', raising=False)
+
+    assert _active_smoke_detector(smoke_map, segmenter) == name
 
 
 # ---------------------------------------------------------------------------

@@ -1764,7 +1764,7 @@ class TestSmokeDetectorInPdf:
 
 @pytest.mark.parametrize('motion, name', [
     (None, 'Smoke map (DINOv3)'),                       # an analysis from before the motion reader
-    ({'used': True, 'reason': '', 'frames': 8, 'frames_read': 3}, 'Smoke map (DINOv3), with motion'),
+    ({'used': True, 'reason': '', 'frames': 8, 'frames_read': 3}, 'Smoke map (DINOv3), with the motion reader'),
     ({'used': False, 'reason': 'a single frame has no motion'}, 'Smoke map (DINOv3)'),
     ('text', 'Smoke map (DINOv3)')])
 def test_the_smoke_map_is_named_with_the_motion_reader_and_explained_the_same(motion, name):
@@ -1774,6 +1774,35 @@ def test_the_smoke_map_is_named_with_the_motion_reader_and_explained_the_same(mo
     assert report_pdf._smoke_detector_name(analysis, 'unet') == name
     text = report_pdf._disclaimer_section(analysis)[-1].text
     assert 'severity score (0-1) says how large the smoke is' in text and 'confidence multiplied by' not in text
+
+
+_SECOND = 'yolo26l_objects365.pt'
+
+
+@pytest.mark.parametrize('source, note', [
+    ({'second_vehicle_detector': _SECOND, 'second_vehicle_detector_reason': ''},
+     'YOLO26-L trained on Objects365 (Ultralytics), adds vehicles the first detector missed'),
+    ({'second_vehicle_detector': None,
+      'second_vehicle_detector_reason': 'left out on a machine without a GPU (smoke_extras_on_cpu)'},
+     'Not used: this machine has no graphics processor (GPU).'),
+    ({'second_vehicle_detector': None, 'second_vehicle_detector_reason': 'it failed on sampled frame 3; more'},
+     'Stopped during the video because it failed; the first detector did the rest.'),
+    ({'second_vehicle_detector': None, 'second_vehicle_detector_reason': 'yolo26l_objects365.pt not found'},
+     'Not used: it was not available.'),
+    ({}, None),                                          # a photo, or an analysis from before
+    ('text', None)])
+def test_the_second_vehicle_detector_is_named_or_its_absence_explained(source, note):
+    analysis = SimpleNamespace(settings_snapshot={'_runtime': {'smoke_source': source}})
+    assert report_pdf._second_vehicle_detector_note(analysis) == note
+
+
+@pytest.mark.django_db
+def test_a_smoke_map_report_names_what_ran_and_not_the_backup(auth_client):
+    text = _smoke_source_text(auth_client.user, 'video', {
+        'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '',
+        'second_vehicle_detector': _SECOND, 'second_vehicle_detector_reason': ''})
+    assert _in_pdf('Second vehicle detector YOLO26-L trained on Objects365', text)
+    assert not _in_pdf('Segmenter mode', text)
 
 
 @pytest.mark.django_db
