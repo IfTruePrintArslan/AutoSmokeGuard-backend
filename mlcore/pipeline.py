@@ -371,7 +371,9 @@ SMOKE_EXTRAS_LEFT_OUT = "left out on a machine without a GPU (smoke_extras_on_cp
 
 #: Annotated frames written to ``frames/``.
 MAX_ANNOTATED_FRAMES = 12
-#: Threads that draw and write them.  Each has one drawn frame in memory at a time.
+#: Threads that draw and write them.  Each has one drawn frame in memory at a time, and needs several times as much
+#: while it draws: with twelve pictures the peak of a run is 1,312 MB in 4K and 632 MB in 1080p, instead of 936 and
+#: 587 MB with one after the other.
 ANNOTATING_THREADS = 3
 # Artifacts are written *during* the scan (so no video frame is retained after
 # it has been processed), which means the caps must be simple running budgets
