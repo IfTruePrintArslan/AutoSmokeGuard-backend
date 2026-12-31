@@ -17,6 +17,7 @@ import os
 import time
 import traceback
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -65,6 +66,7 @@ from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, l
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperTrack, HelperVehicles, resolve_helper_boxes
 from .smoke_unowned import FreeFrame, UnownedSmoke
+from .threads import submit
 from .tracking import (
     TRACK_IOU_THRESHOLD,
     PersistenceRule,
@@ -369,6 +371,8 @@ SMOKE_EXTRAS_LEFT_OUT = "left out on a machine without a GPU (smoke_extras_on_cp
 
 #: Annotated frames written to ``frames/``.
 MAX_ANNOTATED_FRAMES = 12
+#: Threads that draw and write them.  Each has one drawn frame in memory at a time.
+ANNOTATING_THREADS = 3
 # Artifacts are written *during* the scan (so no video frame is retained after
 # it has been processed), which means the caps must be simple running budgets
 # rather than a global ranking.  Smoking vehicles get their own, larger budget
@@ -1276,52 +1280,23 @@ def _analyze_media(
     elif transient or discarded_regions:
         best_frames.sort(key=lambda item: (_frame_interest(item[4]), -item[1]), reverse=True)
 
-    annotated_paths: list[str] = []
-    preview_path: str | None = None
-    for _interest, frame_index, frame_timestamp, frame_bgr, drawable in best_frames:
-        try:
-            if on_map:
-                annotated = draw_findings(
-                    frame_bgr,
-                    findings(drawable, names),
-                    stamp=f"frame {frame_index}  |  t={frame_timestamp:.2f}s" if kind == "video" else None,
-                    mask_threshold=cfg.mask_threshold,
-                )
-            else:
-                annotated = draw(
-                    frame_bgr,
-                    drawable,
-                    frame_number=frame_index,
-                    timestamp=frame_timestamp if kind == "video" else None,
-                    mask_threshold=cfg.mask_threshold,
-                )
-        except Exception as exc:  # noqa: BLE001 - a failed overlay must not lose the run
-            logger.warning("Annotation failed for frame %s: %s", frame_index, exc)
-            continue
-        target = out_root / "frames" / f"frame_{frame_index:06d}.jpg"
-        try:
-            save_frame(annotated, target)
-        except OSError as exc:
-            logger.warning("Could not write annotated frame %s: %s", target, exc)
-            del annotated
-            continue
-        rel = _relative(target, out_root)
-        annotated_paths.append(rel)
-        # `best_frames` is sorted worst-severity-first, so the first frame
-        # written is the highest-severity one; with no smoke anywhere the sort
-        # key degrades to "most vehicles", the required fallback.  Keyed on
-        # "nothing written yet" rather than on rank so that a frame that fails
-        # to encode hands the preview to the next best one instead of leaving
-        # a run with detections and no preview at all.
-        if preview_path is None:
-            preview_path = rel
-            try:
-                preview_target = out_root / "preview.jpg"
-                save_frame(annotated, preview_target)
-                preview_path = _relative(preview_target, out_root)
-            except OSError as exc:
-                logger.warning("Could not write preview: %s", exc)
-        del annotated
+    def annotated(frame_index: int, seconds: float, frame: np.ndarray, drawable: list[dict[str, Any]]) -> np.ndarray:
+        if on_map:
+            return draw_findings(
+                frame,
+                findings(drawable, names),
+                stamp=f"frame {frame_index}  |  t={seconds:.2f}s" if kind == "video" else None,
+                mask_threshold=cfg.mask_threshold,
+            )
+        return draw(
+            frame,
+            drawable,
+            frame_number=frame_index,
+            timestamp=seconds if kind == "video" else None,
+            mask_threshold=cfg.mask_threshold,
+        )
+
+    annotated_paths, preview_path = _write_annotated(best_frames, annotated, out_root)
 
     elapsed = time.time() - started
     helper_failure = getattr(analyzer, "helper_failure", None)
@@ -2526,6 +2501,61 @@ class _ArtifactBudget:
         self.masks = 0
         self.smoke_crops = 0
         self.clean_crops = 0
+
+
+def _write_annotated(best_frames: Sequence[tuple[Any, ...]], annotated: Callable[..., np.ndarray],
+                     out_root: Path) -> tuple[list[str], str | None]:
+    """Draw each of *best_frames* with *annotated* and write it: ``(annotated_frames, preview_path)``.
+
+    On a few threads, because OpenCV does nearly all of it and the frames do not depend on each other.  The
+    files, their order and the warnings are those of one frame after the other.
+    """
+    def write(entry: tuple[Any, ...], before: Sequence[Future]) -> tuple[str | None, str | None, tuple[Any, ...]]:
+        """The path of the frame, that of the preview if it is the one for it, and what the log has to say.
+
+        That has the text of an error: the error itself would hold on to the picture.
+        """
+        _interest, frame_index, *shown = entry
+        try:
+            picture = annotated(frame_index, *shown)
+        except Exception as exc:  # noqa: BLE001 - a failed overlay must not lose the run
+            return None, None, ("Annotation failed for frame %s: %s", frame_index, str(exc))
+        target = out_root / "frames" / f"frame_{frame_index:06d}.jpg"
+        try:
+            save_frame(picture, target)
+        except OSError as exc:
+            return None, None, ("Could not write annotated frame %s: %s", target, str(exc))
+        rel = _relative(target, out_root)
+        # `best_frames` is sorted worst-severity-first, so the first frame
+        # written is the highest-severity one; with no smoke anywhere the sort
+        # key degrades to "most vehicles", the required fallback.  Keyed on
+        # "none before it was written" rather than on rank so that a frame that
+        # fails to encode hands the preview to the next best one instead of
+        # leaving a run with detections and no preview at all.  The frames before
+        # it were begun earlier, so waiting for them here cannot block the pool.
+        if any(earlier.result()[0] for earlier in before):
+            return rel, None, ()
+        preview_target = out_root / "preview.jpg"
+        try:
+            save_frame(picture, preview_target)
+        except OSError as exc:
+            return rel, rel, ("Could not write preview: %s", str(exc))
+        return rel, _relative(preview_target, out_root), ()
+
+    jobs: list[Future] = []
+    with ThreadPoolExecutor(ANNOTATING_THREADS, thread_name_prefix="asg-annotate") as pool:
+        for entry in best_frames:
+            jobs.append(submit(pool, write, entry, tuple(jobs)))
+    paths: list[str] = []
+    preview_path: str | None = None
+    for job in jobs:
+        rel, preview, problem = job.result()
+        if problem:
+            logger.warning(*problem)
+        if rel is not None:
+            paths.append(rel)
+        preview_path = preview_path or preview
+    return paths, preview_path
 
 
 def _write_vehicle_artifacts(

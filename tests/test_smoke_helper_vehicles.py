@@ -13,6 +13,7 @@ Frames, detections and smoke are scripted; no model runs here.
 """
 import random
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -68,7 +69,7 @@ def crops_and_masks(folder):
 
 
 def drawings(monkeypatch):
-    """``(frame number, [box of every smoking vehicle drawn])`` per annotated frame, best first."""
+    """``(frame number, [box of every smoking vehicle drawn])`` per annotated frame, in any order."""
     drawn, real = [], P.draw
 
     def spy(frame, vehicles, **kwargs):
@@ -77,6 +78,11 @@ def drawings(monkeypatch):
 
     monkeypatch.setattr(P, 'draw', spy)
     return drawn
+
+
+def on_the_preview(result, drawn):
+    """The box of every smoking vehicle on the first picture."""
+    return dict(drawn)[int(Path(result['annotated_frames'][0]).stem.split('_')[1])]
 
 
 # --------------------------------------------------------------------------- #
@@ -319,7 +325,7 @@ def test_every_result_agrees_with_itself(monkeypatch, tmp_path, seed):
     assert crops_and_masks(tmp_path / 'on') == referenced(on)
     boxes = {(v['frame_number'], tuple(v['bounding_box'].values())) for v in rows if v['smoke']}
     assert all((frame, box) in boxes for frame, smoking in drawn for box in smoking)
-    assert (on['total_smoke'] == 0) or drawn[0][1], 'the preview shows reported smoke'
+    assert (on['total_smoke'] == 0) or on_the_preview(on, drawn), 'the preview shows reported smoke'
 
 
 # --------------------------------------------------------------------------- #
@@ -424,7 +430,7 @@ def test_the_pictures_show_the_reported_smoke(monkeypatch, tmp_path, noise):
     result = run(monkeypatch, tmp_path, script)
     assert verdict(result) == [(1, 6, 6)] and result['preview_path'] == 'preview.jpg'
     shown = [frame for frame, smoking in drawn if smoking]
-    assert shown and drawn[0][1], 'the preview is the first picture drawn'
+    assert shown and on_the_preview(result, drawn)
     assert all(smoking in ([], [(200, 130, 90, 80)]) for _frame, smoking in drawn)
     assert set(shown) <= set(range(30, 36))
 

@@ -64,6 +64,7 @@ import torch.nn.functional as F
 from . import smoke_map
 from .config import SMOKE_MOTION_SHA256
 from .smoke_map import SmokeMapNet, _ChannelNorm, _ConvBlock, grid_within
+from .threads import submit
 from .weights import PinnedFile
 
 logger = logging.getLogger("asg.ml")
@@ -513,19 +514,8 @@ class VideoMotion:
                 yield waiting.popleft()
 
     def _do(self, work: Callable[..., Any], *args: Any) -> Future:
-        """*work* on the other thread, or at once where that takes none.
-
-        When the server ends, Python waits for the thread that analyses a video, but no pool accepts work any more.
-        """
-        try:
-            return self._maker.submit(work, *args)
-        except RuntimeError:
-            done: Future = Future()
-            try:
-                done.set_result(work(*args))
-            except Exception as exc:  # noqa: BLE001 - raised where the result is asked for, as from the thread
-                done.set_exception(exc)
-            return done
+        """*work* on the other thread, or at once where that takes none."""
+        return submit(self._maker, work, *args)
 
     def _start(self, number: int, picture: Future) -> None:
         """Start the map of the frame with this *number*, if that is not done yet."""
