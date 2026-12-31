@@ -706,9 +706,10 @@ class _FrameAnalyzer:
 
         A vehicle that drives has left its box by then.  Were both listed, the old box would take its
         track and the vehicle begin another one, every other frame: no track would be long enough for an
-        alarm.  So a box that the tracker could link to a vehicle of this frame is left out, unless the
-        look added it although it overlapped one as much there: then it is another vehicle close by.
-        The same goes for its helper boxes and those of this frame.
+        alarm.  So a box that the tracker could link to a vehicle of this frame is left out, unless it
+        overlapped another vehicle as much where the detector looked, one of the first detector or of its own:
+        then these are two vehicles close together.  The same goes for its helper boxes and those of this frame,
+        except that for them only the first detector's boxes count as neighbours.
 
         The price: a vehicle that only this detector knows is seen on every other frame.  One that moves
         by more than about a quarter of its width per sampled frame can fall into several short tracks,
@@ -725,7 +726,8 @@ class _FrameAnalyzer:
                 found, below = self.second.compare(seen, detections, weaker)
                 if looks:
                     self._second_empty = 0 if found or below else self._second_empty + 1
-                    beside = [dict(d["bbox"]) for d in found if _links_to_one(d, detections)]
+                    beside = [dict(d["bbox"]) for d in found
+                              if _links_to_one(d, [*detections, *(o for o in found if o is not d)])]
                     beside += [dict(d["bbox"]) for d in below if _links_to_one(d, [*detections, *weaker])]
                     self._second_look = seq, seen, beside
                 else:
@@ -1117,17 +1119,15 @@ def _analyze_media(
         del raw_frame, working, vehicles, shown, lone
 
     # One frame is judged differently from several: DB-Net confirmation is multi-frame
-    # evidence, and the smoke map can have other thresholds for a single look.  So the
-    # source must fit the number of frames the video actually yielded, whatever the
+    # evidence, and the smoke map has other thresholds and another size for a single look.
+    # So the source must fit the number of frames the video actually yielded, whatever the
     # probe said:
     # - set up for several frames but only one came: redo as a photo;
     # - the probe said one frame but more came: redo without trusting the probe;
     # - no frame at all: nothing ran, and the result says so.
-    # With the smoke map a redo is only needed when its thresholds differ or it has a
-    # second vehicle detector for videos (else one_frame is None).
     probe_single = smoke_gate.status == SMOKE_STATUS_STILL and kind != "image"
-    unfit = (smoke_gate.one_frame is False and frames_processed == 1
-             or smoke_gate.one_frame is True and frames_processed > 1 and gate_mode == _GATE_BY_PROBE)
+    unfit = (not smoke_gate.one_frame and frames_processed == 1
+             or smoke_gate.one_frame and frames_processed > 1 and gate_mode == _GATE_BY_PROBE)
     if smoke_gate.ready and unfit:
         discard_pass()
         raise _SingleFrameRerun if frames_processed == 1 else _MultiFrameRerun
@@ -1817,8 +1817,8 @@ class _SmokeGate:
     detector: str | None = None
     #: The run uses helper boxes; never on the shipped path.
     helper_boxes: bool = False
-    #: Set up for a single frame (``True``) or for several (``False``); ``None``: the same for both.
-    one_frame: bool | None = False
+    #: Set up for a single frame (``True``) or for several (``False``).
+    one_frame: bool = False
     #: The smoke map's analyser for this media.  Made with the gate, so that an error in
     #: it picks the next source instead of ending the analysis.
     source: Any = None
@@ -1872,7 +1872,7 @@ def _smoke_gate(cfg: MLConfig, kind: str, planned_frames: int | None = None,
     if cfg.smoke_source == SMOKE_SOURCE_MAP:
         if "smoke_map" not in failures:
             gate = _smoke_map_gate(cfg, kind == "image" or (planned_frames is not None and planned_frames <= 1),
-                                   kind != "image", failures)
+                                   failures)
             if gate.ready:
                 return gate
             why = gate.reason
@@ -1923,8 +1923,12 @@ def _room_for_helpers(cfg: MLConfig) -> bool:
     return cfg.smoke_helper_min_conf < cfg.conf_threshold
 
 
-def _smoke_map_gate(cfg: MLConfig, one_frame: bool, video: bool, failures: _Failures) -> _SmokeGate:
-    """The smoke map if its weights verify and load, else a gate that is not ready and says why."""
+def _smoke_map_gate(cfg: MLConfig, one_frame: bool, failures: _Failures) -> _SmokeGate:
+    """The smoke map if its weights verify and load, else a gate that is not ready and says why.
+
+    A video of one sampled frame is a photo here (*one_frame*): there is nothing to follow or to count, so it is
+    judged by a photo's thresholds, and those go with the full size of the map.
+    """
     try:
         from .smoke_cver import resolve_stride  # noqa: PLC0415
         from .smoke_map import load_smoke_map, predict_map  # noqa: PLC0415
@@ -1943,25 +1947,19 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool, video: bool, failures: _Fail
         def grid_fn(raw: np.ndarray) -> np.ndarray:
             try:
                 if motion is None:
-                    return predict_map(net, raw, device, video=video)
-                return motion.correct(lambda: predict_map(net, raw, device, video=video))
+                    return predict_map(net, raw, device, video=not one_frame)
+                return motion.correct(lambda: predict_map(net, raw, device, video=True))
             except ReaderFailed as exc:
                 raise _MotionReaderFailed(type(exc.__cause__).__name__) from exc
             except Exception as exc:  # noqa: BLE001 - whoever asked for the map, the map failed
                 raise _SmokeMapFailed(type(exc).__name__) from exc
 
-        # Smoke without a vehicle is judged on one look in a photo and over time in a video, and only a video of
-        # several frames has motion and a second vehicle detector.  The size of the map goes by *video* alone.
-        same = (cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
-                and cfg.smoke_map_unowned_min_strength <= 0
-                and not (video and (cfg.smoke_motion or cfg.smoke_map_second_weights)))
         vehicle_detector, vehicle_detector_reason = _smoke_map_vehicle_detector(cfg)
-        # A video of one sampled frame is a photo here too: there is nothing to follow or to count.
-        second_wanted = video and not one_frame and bool(cfg.smoke_map_second_weights)
+        second_wanted = not one_frame and bool(cfg.smoke_map_second_weights)
         second, second_reason = _second_vehicle_detector(cfg) if second_wanted else (None, "")
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
-                          one_frame=None if same else one_frame,
+                          one_frame=one_frame,
                           source=MapSource(cfg, grid_fn, stride, one_frame, corrected=motion is not None),
                           motion=motion, motion_reason=motion_reason,
                           vehicle_detector=vehicle_detector,
@@ -2659,8 +2657,9 @@ def _mask_box(detection: Mapping[str, Any], mask_u8: np.ndarray, frame: np.ndarr
         return None
 
 
-#: Height and width of the usual videos: lying, standing, and 4:3.
-_USUAL_SHAPES = ((1080, 1920), (1920, 1080), (960, 1280))
+#: Height and width of the usual videos: lying, standing (1080p and 720p, whose maps are not equally wide), and
+#: 4:3.  The map's own warm-up has the size of lying 720p.
+_USUAL_SHAPES = ((1080, 1920), (1920, 1080), (1280, 720), (960, 1280))
 
 
 def _warm_up_for_videos(cfg: MLConfig, gate: _SmokeGate, detector: VehicleDetector) -> None:
@@ -2684,8 +2683,11 @@ def _warm_up_for_videos(cfg: MLConfig, gate: _SmokeGate, detector: VehicleDetect
             grid = predict_map(net, blank, device, video=True)
             if gate.motion is not None:
                 gate.motion.reader.warm_up(grid, h, w)
+            continue
         except Exception as exc:  # noqa: BLE001 - a run deals with its own errors
             logger.warning("Warmup for frames of %d x %d failed: %s", w, h, exc)
+        # Only here: inside the handler the error still holds on to the tensors of the failed run.
+        empty_device_cache(device)
 
 
 def warmup(config: MLConfig | None = None) -> dict[str, Any]:

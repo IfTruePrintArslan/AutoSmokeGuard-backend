@@ -5,6 +5,9 @@ A GPU sets a network up for each new shape, once per process, and the first vide
 it.  The networks are scripted; the detectors around them and the reader's pictures are real.
 What else the warm-up loads is tested next to each network.
 """
+import sys
+from functools import partial
+
 import numpy as np
 import pytest
 
@@ -15,13 +18,14 @@ from mlcore.smoke_motion import MotionReader
 
 from .test_second_vehicle_detector import NAMES, second  # noqa: F401  (fixture)
 from .test_smoke_before_helper_boxes import scripted_clip
+from .test_smoke_map import tiny_net
 from .test_smoke_map_gate import NOT_FOUND, networks, no_environment_override  # noqa: F401  (fixtures)
 from .test_smoke_motion import stream
 from .test_smoke_motion_runs import ScriptedReader
 
-SHAPES = [(1080, 1920), (1920, 1080), (960, 1280)]
+SHAPES = [(1080, 1920), (1920, 1080), (1280, 720), (960, 1280)]
 #: The patches of the reader's pictures for them.
-PATCHES = [(18, 32), (32, 18), (21, 28)]
+PATCHES = [(18, 32), (32, 18), (32, 18), (21, 28)]
 SQUARE = (640, 640)
 ALL = {'first', 'second', 'map', 'reader'}
 
@@ -75,6 +79,8 @@ def warm(networks, monkeypatch, second):  # noqa: F811
     def make(loaded=ALL, device='mps', broken=None):
         make.asked = asked = Networks(broken)
         networks(None if 'map' in loaded else NOT_FOUND, device=device)
+        make.emptied = emptied = []
+        monkeypatch.setattr(P, 'empty_device_cache', lambda device: emptied.append((device.type, sys.exc_info()[0])))
         monkeypatch.setattr(P.SmokeSegmenter, 'warmup', lambda self: True, raising=False)
         monkeypatch.setattr(P.SmokeSegmenter, 'mode', 'unet', raising=False)
         monkeypatch.setattr(smoke_map, 'predict_map', asked.map)
@@ -123,7 +129,7 @@ def test_only_what_is_loaded_takes_part(warm, failed, missing):
     warm(ALL - missing)
     assert not failed()
     for name in ALL:
-        assert warm.asked.shapes(name)[-3:] == [] if name in missing else len(warm.asked.shapes(name)) >= 3, name
+        assert len(warm.asked.shapes(name)) == (0 if name in missing else 4 + (name in ('first', 'second'))), name
 
 
 def test_a_processor_and_a_run_without_the_map_get_nothing_more(warm):
@@ -136,15 +142,26 @@ def test_a_processor_and_a_run_without_the_map_get_nothing_more(warm):
     assert [(name, shape) for name, shape, _options in warm.asked.calls] == [('first', SQUARE)]
 
 
+def test_no_usual_video_has_a_map_of_another_size():
+    """Standing 720p has one of its own, narrower than that of 1080p.  The map's own warm-up adds 480 x 854."""
+    size = partial(tiny_net('plain', side=896).input_size, video=True)
+    assert size(1280, 720) == (896, 496) != size(1920, 1080)
+    assert {size(*shape) for shape in ((720, 1280), (854, 480), (480, 640))} <= {
+        size(*shape) for shape in [*SHAPES, (480, 854)]}
+
+
 @pytest.mark.parametrize('broken', sorted(ALL))
 def test_an_error_there_is_logged_and_switches_nothing_off(warm, failed, broken):
+    """After one the memory is given back, as in a run, and not while the error still holds on to the tensors.  The
+    detectors deal with their own errors."""
     good = warm()
     everything = warm.asked.calls
-    assert not failed()
+    assert not failed() and not warm.emptied
     said = warm(broken=broken)
     assert {**said, 'elapsed_seconds': 0} == {**good, 'elapsed_seconds': 0}
-    (error,) = failed()
-    assert error.endswith(': out of memory')
+    errors = failed()
+    assert len(errors) == 2 and all(error.endswith(': out of memory') for error in errors), 'on both standing shapes'
+    assert warm.emptied == ([('mps', None)] * 2 if broken in ('map', 'reader') else [])
     # Without its map the reader has nothing to correct on that frame.
     left_out = [call for call in everything if call[0] == 'reader' and broken == 'map' and call[1][0] > call[1][1]]
     assert sorted(warm.asked.calls + left_out) == sorted(everything)

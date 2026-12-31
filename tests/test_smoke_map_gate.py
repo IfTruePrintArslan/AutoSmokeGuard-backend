@@ -3,10 +3,10 @@ Which smoke source a run uses, and whole runs on the smoke map.
 
 ``_smoke_gate`` decides once per run: the smoke map if its two files verify and load,
 else exactly what the app did before the map existed (DB-Net for videos, the shipped
-exhaust-ROI path for photos), and the result says why.  Photos and one-frame videos may
-have other thresholds than videos; a run whose frame count was guessed wrong is done
-again only when that would change something.  What happens when the map fails in the middle
-of a run is in ``test_smoke_map_failure.py``.
+exhaust-ROI path for photos), and the result says why.  Photos and one-frame videos have
+thresholds and a size of the map of their own; a run whose frame count was guessed wrong is
+done again.  What happens when the map fails in the middle of a run is in
+``test_smoke_map_failure.py``.
 
 Whole runs: only the networks are scripted (``ScriptedNetworks``); the frame analyzer,
 the source, trackers, persistence rule, helper boxes and files are real.
@@ -27,6 +27,7 @@ from mlcore.selftest import CheckResult, _check_smoke_source, smoke_source_line
 from . import tiny_smoke_map as tiny
 from .test_cver_rules import ScriptedSegmenter
 from .test_smoke_before_helper_boxes import CAR, TRUCK, ScriptedNetworks, scripted_clip
+from .test_smoke_map import tiny_net
 
 NOT_FOUND = 'smoke map backbone not found (dinov3_vits16.safetensors); fetch it with: python tools/fetch_smoke_map.py'
 DBNET_NOT_FOUND = 'DB-Net weights not found (Coarse2fine.pth); fetch them with: python tools/fetch_dbnet.py'
@@ -293,16 +294,18 @@ def test_a_photo_on_the_map(photo_networks, monkeypatch, tmp_path):
     assert files(tmp_path / 'out') == written(result)
 
 
-def test_the_frames_of_a_video_and_only_those_are_read_as_such(photo_networks, monkeypatch, tmp_path):
-    """Their maps may be smaller.  With a single sampled frame it is a video all the same."""
-    frame, seen = ([CAR_ROW], [CAR_SMOKE]), []
-    monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device, video: (
-        seen.append(video) or ScriptedNetworks.grid(raw)))
-    assert run_photo(tmp_path, frame)['total_smoke'] == 1 and seen == [False]
-    for length, maps in ((1, 1), (4, 2)):
-        seen.clear()
-        assert run_video(monkeypatch, tmp_path, [frame] * length, f'video {length}')['total_smoke'] == length
-        assert seen == [True] * maps
+@pytest.mark.parametrize('planned', [1, 8, None], ids=['one frame expected', 'eight', 'unknown'])
+def test_a_video_of_one_sampled_frame_has_the_map_of_a_photo(photo_networks, monkeypatch, tmp_path, planned):
+    """It is judged by the thresholds of a photo, and they go with the full size.  In a longer 4:3 video
+    it is smaller."""
+    net, frame, sizes = tiny_net('plain', side=896), ([CAR_ROW], [CAR_SMOKE]), []
+    monkeypatch.setattr(smoke_map, 'predict_map', lambda _net, raw, _device, video: (
+        sizes.append(net.fit(raw, video).shape[:2]) or ScriptedNetworks.grid(raw)))
+    monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: planned)
+    assert run_photo(tmp_path, frame)['total_smoke'] == 1 and sizes == [(672, 896)]
+    assert run_video(monkeypatch, tmp_path, [frame], 'one')['total_smoke'] == 1 and sizes[-1] == (672, 896)
+    assert run_video(monkeypatch, tmp_path, [frame] * 4, 'four')['total_smoke'] == 4
+    assert sizes[-2:] == [(576, 784)] * 2
 
 
 @pytest.mark.parametrize('boxed', [True, False])
@@ -372,25 +375,18 @@ def test_a_photo_and_a_one_frame_video_use_the_photo_thresholds(photo_networks, 
     assert run_video(monkeypatch, tmp_path, [frame] * 6, 'd', **STRICT_PHOTOS)['total_smoke'] == 6
 
 
-@pytest.mark.parametrize('promised, yielded', [(8, 1), (1, 8), (None, 1), (None, 8)])
-def test_a_wrong_frame_count_is_harmless_when_photos_and_videos_are_judged_alike(networks, monkeypatch, tmp_path,
-                                                                                 passes, promised, yielded):
+@pytest.mark.parametrize('promised, yielded, runs', [(8, 1, [8, 1]), (1, 8, [1, None]), (None, 1, [None, 1]),
+                                                     (None, 8, [None]), (1, 1, [1])])
+def test_a_wrong_frame_count_is_put_right_also_with_the_thresholds_of_photos_and_videos_alike(
+        networks, monkeypatch, tmp_path, passes, promised, yielded, runs):
+    """Because the map of a photo can be larger."""
     networks()
     monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: promised)
     result = run_video(monkeypatch, tmp_path, [([CAR_ROW], [CAR_SMOKE])] * yielded, **ALIKE)
-    assert passes == [promised], 'one pass is enough'
+    assert passes == runs
     assert result['frames_processed'] == yielded == result['total_smoke']
     assert result['smoke_source']['status'] == 'smoke_map'
-
-
-@pytest.mark.parametrize('name, value', [
-    ('region_threshold', 0.31), ('min_blocks', 3), ('score', 'top5'), ('confirm_threshold', 0.41),
-    ('unowned_threshold', 0.6)])
-def test_one_setting_apart_is_enough_for_a_second_pass(networks, monkeypatch, tmp_path, passes, name, value):
-    networks()
-    monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: 8)
-    run_video(monkeypatch, tmp_path, [([CAR_ROW], [CAR_SMOKE])], **{**ALIKE, f'smoke_map_photo_{name}': value})
-    assert passes == [8, 1]
+    assert files(tmp_path / 'out') == written(result)
 
 
 @pytest.mark.parametrize('promised, yielded, runs, smoke', [

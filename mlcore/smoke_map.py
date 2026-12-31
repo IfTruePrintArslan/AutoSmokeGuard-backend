@@ -31,7 +31,8 @@ Input convention (as in training): the raw decoded frame, not the enhanced worki
 frame, resized so that its long side is ``side`` px with both sides rounded to a
 multiple of the patch -- never padded -- then RGB with ImageNet mean/std.  A frame of
 a video that would have more than :data:`VIDEO_PATCHES` patches that way, because it is
-squarer than 16:9, is made smaller.  A photo never is: its thresholds go with the full size.
+squarer than 16:9, is made smaller.  A photo never is, nor the only sampled frame of a
+video: the thresholds for a single look go with the full size.
 """
 
 from __future__ import annotations
@@ -467,7 +468,8 @@ def load_smoke_map(
 
 
 def predict_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device, video: bool = False) -> np.ndarray:
-    """P(smoke) per patch of the resized raw BGR photo, or frame of a *video*: ``float32``, ``(rows, cols)``."""
+    """P(smoke) per patch of the resized raw BGR photo, or frame of a *video* that has several: ``float32``,
+    ``(rows, cols)``."""
     return finish_map(start_map(net, net.fit(raw_bgr, video), device))
 
 

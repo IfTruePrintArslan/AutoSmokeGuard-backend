@@ -492,6 +492,37 @@ def test_its_own_vehicle_close_to_another_stays_when_its_box_serves_again(networ
     assert {v['track_index'] for v in of_type(result, 'vehicle')} == {1}
 
 
+def test_two_of_its_own_close_together_stay_where_the_first_one_finds_the_other(networks, monkeypatch, tmp_path,
+                                                                                second):
+    """Standing, with an overlap of 0.4.  On the frames after a look the first detector finds the car, and the
+    smoking truck beside it was left out there: on every other frame alone it is no alarm."""
+    networks()
+    beside = (CAR_ROW[0] + 38, CAR_ROW[1], CAR_ROW[2] + 38, CAR_ROW[3])
+    model = Watches(row(CAR_ROW[:4], 0.8, 'truck'), row(beside, 0.6, 'car'))
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([(*beside, 0.9, CAR)] if n % 2 else [], [(16, 96, 48, 128)]) for n in range(8)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model))
+    assert model.frames == [0, 2, 4, 6]
+    assert frames_with(result, 'truck', smoking=True) == frames_with(result, 'car') == list(range(8))
+    assert frames_with(result, 'car', smoking=True) == [] and len(result['identified_vehicles']) == 2
+    assert result['total_smoke'] == 8 and result['smoke_persistence']['confirmed_vehicles'] == 1
+
+
+def test_a_moving_car_that_is_a_weak_box_of_the_first_one_where_it_looks_is_one_vehicle(networks, monkeypatch, tmp_path,
+                                                                                        second):
+    """Its own weak box is no neighbour.  Taken for one, its box would serve again where the car has left it, and the
+    car fall into seven tracks without an alarm."""
+    networks()
+    model = Sees(lambda n: [row(driving(n, 21), 0.8, 'car')])
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([(*driving(n, 21), 0.9 if n % 2 else 0.3, CAR)], [smoke_of(driving(n, 21))]) for n in range(8)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model))
+    assert model.frames == [0, 2, 4, 6]
+    assert [(v['frame_number'], v['confidence'], v['track_index']) for v in result['vehicles'] if v['smoke']] == [
+        (n, 0.9 if n % 2 else 0.8, 0) for n in range(8)]
+    assert result['total_vehicles'] == 8 and result['smoke_persistence']['confirmed_vehicles'] == 1
+
+
 def test_a_moving_vehicle_that_the_first_one_finds_a_frame_later_is_listed_once(networks, monkeypatch, tmp_path,
                                                                                 second):
     """Its box that is left out there is no reason to follow it: on 3 nothing asks for the second detector."""
