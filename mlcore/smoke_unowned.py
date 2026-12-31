@@ -29,6 +29,15 @@ Rule
 However many chains pass, they are **one finding** of the type ``UNIDENTIFIED_VEHICLE_TYPE``, as
 in a photo, with one row for every sampled frame on which one of them has a region.  If several
 have one there, they are measured and drawn together, and the row has the strength of the strongest.
+
+Smoke whose owner changes
+-------------------------
+A shaking camera can move the boxes so far between two sampled frames that every frame starts a
+new vehicle, and several cars can drive through smoke that hangs at one place.  Every region then
+has an owner, but no vehicle has it often enough.  So behind the motion reader, and only when
+nothing else raised an alarm, chains of **all** regions are judged, whoever owns them
+(:class:`AnyOwnerSmoke`): joined, counted and reported as above, with a much higher line of their
+own (``smoke_motion_any_owner_min_strength``).  There is none on the plain map.
 """
 
 from __future__ import annotations
@@ -42,7 +51,7 @@ import numpy as np
 from .pictures import smoke_interest
 from .tracking import PersistenceRule, Track, mean_strength, track_is_persistent
 
-__all__ = ["FreeFrame", "FreeRegion", "RegionChains", "UnownedSmoke", "box_around"]
+__all__ = ["AnyOwnerSmoke", "FreeFrame", "FreeRegion", "RegionChains", "UnownedSmoke", "box_around"]
 
 #: Sampled frames without a region a chain may bridge.
 MAX_GAP = 2
@@ -281,6 +290,43 @@ class UnownedSmoke:
         """The picture of *row*, if it was kept."""
         kept = self._pictures.get(row.step)
         return None if kept is None else kept.image
+
+
+class AnyOwnerSmoke(UnownedSmoke):
+    """:class:`UnownedSmoke` for all regions of every frame, whoever owns them.
+
+    It is fed on every frame with smoke, also in the many videos in which a vehicle smokes, so it
+    must cost next to nothing: it keeps few pictures and chooses them by the regions' sizes and
+    strengths, which it has, and not by their severity, which would have to be measured.
+    """
+
+    stopped = False
+
+    def stop(self) -> None:
+        """Forget everything: another alarm is certain, so this finding will not be asked for."""
+        self.stopped = True
+        self.chains, self._pictures = [], {}
+
+    def _drop_pictures(self, step: int) -> None:
+        """Keep *max_pictures*: that with the strongest region, and those with the largest ones.
+
+        Of the chains that can still pass, and those that pass so far come first.
+        """
+        worth: dict[int, tuple[bool, float, float]] = {}          # step -> passes, size, strength
+        for at, picture in self._pictures.items():
+            alive = [(self._passes(self.chains[k]), region)
+                     for region, k in zip(picture.frame.regions, picture.chains) if self._can_pass(self.chains[k], step)]
+            if alive:
+                passes = any(passing for passing, _region in alive)
+                regions = [region for passing, region in alive if passing or not passes]
+                size = sum((r.box[2] - r.box[0]) * (r.box[3] - r.box[1]) for r in regions)
+                worth[at] = passes, size, max(r.strength for r in regions)
+        stay = sorted(worth, key=lambda at: (worth[at][0], worth[at][1], -at), reverse=True)
+        if len(stay) > self.max_pictures:
+            strongest = max(worth, key=lambda at: (worth[at][0], worth[at][2], -at))
+            stay.remove(strongest)
+            stay = [strongest, *stay[:self.max_pictures - 1]]
+        self._pictures = {at: self._pictures[at] for at in stay}
 
 
 def _compare(a: Box, b: Box) -> tuple[float, float]:

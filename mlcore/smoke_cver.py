@@ -326,6 +326,10 @@ class RegionSource:
         """Regions of a video frame without a vehicle (:mod:`mlcore.smoke_unowned`); ``None``: not collected."""
         return None
 
+    def all_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> Any:
+        """All regions of a video frame whoever owns them (:mod:`mlcore.smoke_unowned`); ``None``: not collected."""
+        return None
+
     def plume_regions(self, boxes: Sequence[Mapping[str, Any]]) -> Any:
         """All regions of a video frame with the *boxes* they touch (:mod:`mlcore.plumes`); ``None``: not collected."""
         return None

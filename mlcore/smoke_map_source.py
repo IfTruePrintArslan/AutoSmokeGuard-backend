@@ -148,6 +148,9 @@ class MapSource(RegionSource):
         #: (index of the frame, its regions).
         self._collects_free = not one_frame and config.smoke_map_lines(corrected)[1] > 0
         self._free: tuple[int, FreeFrame | None] = (-1, None)
+        #: The same for :meth:`all_regions`, which only the corrected map of a video has a use for.
+        self._collects_all = corrected and not one_frame and config.smoke_motion_any_owner_min_strength > 0
+        self._all: tuple[int, FreeFrame | None] = (-1, None)
         #: Whether :meth:`free_regions` is asked on frames with a vehicle in view as well.
         self.free_on_every_frame = self._collects_free and config.smoke_map_unowned_every_frame
         #: From which P(smoke) on touching patches are one plume (:meth:`plume_regions`); 0: nobody asks.
@@ -272,6 +275,21 @@ class MapSource(RegionSource):
             self.unowned = self._regions(raw, working)
         self._free = (index, self._free_frame(self.unowned, working.shape[:2]) if self.unowned else None)
         return self._free[1]
+
+    def all_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> FreeFrame | None:
+        """All regions of a video frame, whoever owns them; ``None``: there are none, or nobody asks.
+
+        Call after everything else on the frame.  A skipped frame (stride 2) takes over the regions of the
+        frame before, as :meth:`free_regions` does.
+        """
+        if not self._collects_all:
+            return None
+        if self.stride > 1 and index % self.stride:
+            at, frame = self._all
+            return frame if at == index - 1 else None
+        regions = self._regions(raw, working) if self.regions is None else self.regions
+        self._all = (index, self._free_frame(regions, working.shape[:2]) if regions else None)
+        return self._all[1]
 
     def plume_regions(self, boxes: Sequence[Mapping[str, Any]]) -> list[PlumeRegion] | None:
         """All regions of a video frame, for :mod:`mlcore.plumes`; ``None``: it has none, or the map did not run.

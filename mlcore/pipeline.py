@@ -65,7 +65,7 @@ from .plumes import BoxTrack, HandOver, PlumeRegion, Plumes, handed_over
 from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, load_image, media_kind, probe_video
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperTrack, HelperVehicles, resolve_helper_boxes
-from .smoke_unowned import FreeFrame, UnownedSmoke
+from .smoke_unowned import AnyOwnerSmoke, FreeFrame, UnownedSmoke
 from .threads import submit
 from .tracking import (
     TRACK_IOU_THRESHOLD,
@@ -76,6 +76,7 @@ from .tracking import (
     iou,
     mean_strength,
     persistent_tracks,
+    track_is_persistent,
 )
 
 logger = logging.getLogger("asg.ml")
@@ -366,6 +367,8 @@ MIN_SMOKE_TRACK_FRACTION = 0.30
 
 #: The ``frame_sample_rate`` at which the smoke map's counts of frames (window, strongest frames, puff) were measured.
 SMOKE_MAP_SAMPLE_RATE = 5
+#: Pictures kept for the finding of smoke whose owner changes: few, because it is collected in every video.
+ANY_OWNER_PICTURES = 4
 #: Why a part of the smoke map's work that is extra does not run on the processor alone (``smoke_extras_on_cpu``).
 SMOKE_EXTRAS_LEFT_OUT = "left out on a machine without a GPU (smoke_extras_on_cpu)"
 
@@ -510,6 +513,8 @@ class _FrameAnalyzer:
         #: The last frame's smoke for mlcore.smoke_unowned: videos on the smoke map only; with
         #: ``smoke_map_unowned_every_frame`` off only on a frame without a vehicle in view.
         self.free_regions: FreeFrame | None = None
+        #: All regions of the last frame whoever owns them, for the same module: videos behind the motion reader only.
+        self.all_regions: FreeFrame | None = None
         #: All regions of the last frame for mlcore.plumes: videos on the smoke map only.  ``None``: no region,
         #: or the map did not run on it.
         self.plume_regions: list[PlumeRegion] | None = None
@@ -617,6 +622,7 @@ class _FrameAnalyzer:
         self.helper_vehicles = []
         self.unidentified = None
         self.free_regions = None
+        self.all_regions = None
         self.plume_regions = None
 
     def _source_smoke(self, cver: Any, raw: np.ndarray, working: np.ndarray, detections: list[dict[str, Any]],
@@ -696,6 +702,7 @@ class _FrameAnalyzer:
         else:
             self.free_regions = cver.free_regions(raw, working, seq)
         self.plume_regions = cver.plume_regions([*detections, *helpers])
+        self.all_regions = cver.all_regions(raw, working, seq)      # last: the others decide whether the map runs
         return smoke
 
     def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]], weaker: list[dict[str, Any]],
@@ -994,6 +1001,9 @@ def _analyze_media(
                        if smoke_gate.helper_boxes else None)
     # Smoke that no box owns, kept apart in the same way.
     unowned = _unowned_smoke(cfg, smoke_gate, media_meta["fps"])
+    # And the smoke whoever owns it, asked for only when nothing else raised an alarm.
+    any_owner = _any_owner_smoke(cfg, smoke_gate, media_meta["fps"])
+    vehicle_rule = _persistence_rule(cfg, smoke_gate)
     # Whose the smoke is that several vehicles got a part of; see mlcore.plumes.
     plumes = (Plumes(cfg.smoke_map_min_hits, smoke_gate.stride or 1)
               if on_map and cfg.smoke_map_part_threshold > 0 else None)
@@ -1109,6 +1119,16 @@ def _analyze_media(
             except Exception:  # noqa: BLE001 - the vehicles of the run are not affected
                 logger.warning("Smoke without a vehicle is not looked for any more in this video.", exc_info=True)
                 unowned = None
+
+        if any_owner is not None and not any_owner.stopped:
+            try:
+                if any(_alarm_for_good(track, vehicle_rule) for track in tracker.tracks):
+                    any_owner.stop()
+                elif getattr(analyzer, "all_regions", None):
+                    any_owner.add(step, int(frame_index), float(timestamp), analyzer.all_regions, working)
+            except Exception:  # noqa: BLE001 - costs this finding only
+                logger.warning("Smoke whose owner changes is not looked for any more in this video.", exc_info=True)
+                any_owner = None
 
         if plumes is not None and getattr(analyzer, "plume_regions", None):
             try:
@@ -1246,6 +1266,13 @@ def _analyze_media(
         # Next to a vehicle that smokes it is nearly always the smoke of that vehicle.
         if unowned is not None and not confirmed and not helper_tracks:
             unidentified, unowned_frames = _report_unowned(unowned, out_root)
+    unowned_rows = len(unidentified)
+    # Only when nothing else raised an alarm: the smoke whoever owns it on each frame.
+    other_alarm = bool(confirmed or helper_tracks or unidentified)
+    any_owner_rows = 0
+    if any_owner is not None and not single_frame and not other_alarm:
+        unidentified, unowned_frames = _report_unowned(any_owner, out_root)
+        any_owner_rows = len(unidentified)
     if unidentified:
         all_vehicles = sorted(all_vehicles + unidentified, key=lambda r: r["frame_number"])
         smoke_regions = smoke_regions + [r["smoke"] for r in unidentified]
@@ -1336,8 +1363,11 @@ def _analyze_media(
             **({"helper_boxes": helper_vehicles.report(cfg.smoke_helper_min_conf, helper_tracks, helper_failure)}
                if helper_vehicles is not None else {}),
             # Only in a run that looks for smoke without a vehicle (mlcore.smoke_unowned).
-            **({"unidentified": unowned.report(len(unidentified))}
+            **({"unidentified": unowned.report(unowned_rows)}
                if unowned is not None and not single_frame else {}),
+            # Only in a run behind the motion reader that has this rule.
+            **(_any_owner_entry(any_owner, any_owner_rows, other_alarm)
+               if any_owner is not None and not single_frame else {}),
         },
         # One entry per listed vehicle, and whether/why plates were read.
         # See _read_plates for the shapes and _list_duplicates_once for the merge.
@@ -2032,12 +2062,47 @@ def _unowned_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> Unowne
     line = cfg.smoke_map_lines(gate.motion is not None)[1]
     if gate.status != SMOKE_STATUS_MAP or line <= 0:
         return None
+    return UnownedSmoke(_unowned_rule(cfg, gate, fps, line), MAX_ANNOTATED_FRAMES)
+
+
+def _unowned_rule(cfg: MLConfig, gate: _SmokeGate, fps: float | None, line: float) -> PersistenceRule:
+    """What a chain of regions needs, with the strength *line*."""
     # Its strength is taken over more frames where they lie closer, and over as many maps at every stride as a
     # vehicle's; UnownedSmoke asks no window.
-    rule = _persistence_rule(cfg, gate)._replace(
+    return _persistence_rule(cfg, gate)._replace(
         min_strength=line, strength_frames=(cfg.smoke_map_strength_frames * (gate.stride or 1)
                                             * frames_per_third(fps, cfg.frame_sample_rate)))
-    return UnownedSmoke(rule, MAX_ANNOTATED_FRAMES)
+
+
+def _any_owner_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> AnyOwnerSmoke | None:
+    """The collector of smoke whoever owns it; ``None``: not looked for, as on a map without the motion reader."""
+    line = cfg.moved_by_sensitivity(cfg.smoke_motion_any_owner_min_strength)
+    if gate.status != SMOKE_STATUS_MAP or gate.motion is None or line <= 0:
+        return None
+    return AnyOwnerSmoke(_unowned_rule(cfg, gate, fps, line), min(ANY_OWNER_PICTURES, MAX_ANNOTATED_FRAMES))
+
+
+def _alarm_for_good(track: Track, rule: PersistenceRule) -> bool:
+    """Whether the vehicle of *track* is confirmed whatever its later rows are.
+
+    It has the counts of a puff, which later rows cannot take away as they can a share, and as many
+    strengths as the mean is taken over, which further ones can only raise.
+    """
+    return (track.hits >= rule.puff_hits > 0 and track.longest_run >= rule.puff_run
+            and len(track.strengths) >= rule.strength_frames and track_is_persistent(track, *rule))
+
+
+def _any_owner_entry(any_owner: AnyOwnerSmoke, rows: int, other_alarm: bool) -> dict[str, Any]:
+    """``smoke_persistence``'s ``any_owner``; ``{}`` if it cannot be made.
+
+    Next to another alarm the rule is not asked and no strength is stated (the collector may have stopped).
+    """
+    try:
+        entry = any_owner.report(rows)
+        return {"any_owner": {**entry, "strength": None} if other_alarm else entry}
+    except Exception:  # noqa: BLE001 - costs this entry only
+        logger.warning("Smoke whose owner changes could not be summed up.", exc_info=True)
+        return {}
 
 
 def _report_unowned(unowned: UnownedSmoke, out_root: Path) -> tuple[list[dict[str, Any]], list[tuple[Any, ...]]]:
