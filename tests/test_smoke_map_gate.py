@@ -71,7 +71,7 @@ def networks(monkeypatch):
         monkeypatch.setattr(smoke_map, 'load_smoke_map', lambda *a: (
             (None, smoke_map_problem) if smoke_map_problem else ('map', '')))
         monkeypatch.setattr(dbnet, 'load_dbnet', lambda *a: (None, dbnet_problem) if dbnet_problem else ('dbnet', ''))
-        monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device: grid(raw))
+        monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device, video: grid(raw))
         monkeypatch.setattr(smoke_map, 'start_map', lambda net, raw, device: raw)
         monkeypatch.setattr(smoke_map, 'finish_map', grid)
         monkeypatch.setattr(dbnet, 'predict_grid', lambda net, raw, device: (dbnet_grid or grid)(raw))
@@ -291,6 +291,18 @@ def test_a_photo_on_the_map(photo_networks, monkeypatch, tmp_path):
     assert result['smoke_persistence']['applied'] is False
     assert {e['track_index']: e['vehicle_type'] for e in result['identified_vehicles']} == {0: 'car', 1: 'vehicle'}
     assert files(tmp_path / 'out') == written(result)
+
+
+def test_the_frames_of_a_video_and_only_those_are_read_as_such(photo_networks, monkeypatch, tmp_path):
+    """Their maps may be smaller.  With a single sampled frame it is a video all the same."""
+    frame, seen = ([CAR_ROW], [CAR_SMOKE]), []
+    monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device, video: (
+        seen.append(video) or ScriptedNetworks.grid(raw)))
+    assert run_photo(tmp_path, frame)['total_smoke'] == 1 and seen == [False]
+    for length, maps in ((1, 1), (4, 2)):
+        seen.clear()
+        assert run_video(monkeypatch, tmp_path, [frame] * length, f'video {length}')['total_smoke'] == length
+        assert seen == [True] * maps
 
 
 @pytest.mark.parametrize('boxed', [True, False])

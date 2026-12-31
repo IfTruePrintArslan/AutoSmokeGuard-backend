@@ -378,7 +378,7 @@ def early(monkeypatch):
     the order of things.
     """
     raw, reader = pan(4, 180, 320), Looking()
-    reader.net = SimpleNamespace(fit=lambda picture: f'frame {number(picture)} at the size of the map')
+    reader.net = SimpleNamespace(fit=lambda picture, video: f'frame {number(picture)} at the size of the map')
     reader.device = 'a GPU'
 
     def number(picture):
@@ -430,6 +430,20 @@ def test_a_started_map_is_for_its_own_frame_only(early):
 def test_a_second_try_makes_the_map_anew(early):
     """What was started early has failed, and would fail again."""
     assert early(asked=(1, 2, 1, 1), broken=[1]) == [[0], ['not finite', 9], [2], [3]]
+
+
+@pytest.mark.parametrize('height, width, grid', [
+    (360, 640, (31, 56)), (480, 640, (36, 49)), (600, 1024, (32, 55)), (320, 320, (42, 42))])
+def test_a_map_that_was_started_early_is_the_one_that_is_made_at_once(height, width, grid):
+    """Of a squarer video as well, whose picture is made smaller than that of a photo, and only once: the third of
+    these would come out larger again the second time."""
+    net = tiny_net('plain', side=896)
+    raw = [cv2.resize(frame, (width, height)) for frame in pan(3, 180, 320)]
+    motion = VideoMotion(MotionReader(net, motion_file(), CPU), least=2, early=True)              # no map is read
+    for _index, _time, frame in motion.follow(stream(raw)):
+        early = motion.correct(lambda: pytest.fail('it was not started'))
+        assert early.shape == grid
+        np.testing.assert_array_equal(early, predict_map(net, frame, CPU, video=True))
 
 
 def test_a_map_that_cannot_be_started_is_made_when_it_is_asked_for(early):

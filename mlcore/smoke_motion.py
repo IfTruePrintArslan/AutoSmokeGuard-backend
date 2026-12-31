@@ -47,6 +47,7 @@ import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, fields
+from functools import partial
 from itertools import chain, repeat
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence
@@ -472,7 +473,7 @@ class VideoMotion:
                 if frame is not None:
                     around.append(_Seen(self._do(_small, frame[2], settings)))
                     if self.early:
-                        fitted.append((frame[0], self._do(self.reader.net.fit, frame[2])))
+                        fitted.append((frame[0], self._do(partial(self.reader.net.fit, video=True), frame[2])))
                     waiting.append(frame)
                     if len(waiting) <= settings.reach:
                         continue

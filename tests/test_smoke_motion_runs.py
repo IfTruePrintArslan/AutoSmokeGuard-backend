@@ -92,7 +92,7 @@ class ScriptedReader:
     """
 
     settings = PictureSettings.from_meta(CONSTANTS, patch=16)
-    net, device = SimpleNamespace(fit=lambda raw: raw), 'scripted'
+    net, device = SimpleNamespace(fit=lambda raw, video: raw), 'scripted'
 
     def __init__(self, answer=lambda grid: grid, rests=False):
         self.answer, self.rests, self.asked = answer, rests, []
@@ -240,6 +240,8 @@ def test_a_gpu_that_makes_every_map_starts_each_one_early(run, device, setting, 
 def test_the_whole_chain_with_small_networks(motion_files, maps, monkeypatch, tmp_path):  # noqa: F811
     """What the regions are taken from is the map of the training code, corrected by the training code."""
     path, net = motion_files(motion_file((4, 5)))
+    monkeypatch.setattr(smoke_map, 'VIDEO_PATCHES', 60)
+    assert (net.input_size(240, 320), net.input_size(240, 320, video=True)) == ((128, 160), (96, 144))
     clip, raw = scripted_clip(monkeypatch, tmp_path, [CLEAN] * 7), pan(7, 240, 320)
     for picture in raw:
         picture[0, 0, 0] = 0
@@ -249,7 +251,7 @@ def test_the_whole_chain_with_small_networks(motion_files, maps, monkeypatch, tm
         smoke_map_backbone=str(tmp_path / 'backbone.safetensors'), smoke_map_head=str(tmp_path / 'head.pt')))
     assert result['smoke_source']['motion_reader'] == used(7) and len(maps) == 7
     for grid, picture, (small, motion) in zip(maps, raw, reference.pictures(raw)):
-        want = by_the_training_code(net, (4, 5), predict_map(net, picture, CPU), small, motion)
+        want = by_the_training_code(net, (4, 5), predict_map(net, picture, CPU, video=True), small, motion)
         np.testing.assert_allclose(grid, want, atol=1e-3)
 
 

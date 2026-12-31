@@ -175,7 +175,34 @@ def test_input_size_long_side_fixed_both_sides_whole_patches(height, width, expe
     assert net.input_size(height, width) == expected
     fitted = net.fit(np.zeros((height, width, 3), np.uint8))
     assert fitted.shape == (*expected, 3)
-    assert net.fit(fitted) is fitted, 'a map that is started early gets a picture of this size'
+    assert net.fit(fitted) is fitted
+
+
+@pytest.mark.parametrize('frame, photo, video', [
+    ((480, 854), (496, 896), (496, 896)), ((720, 1280), (496, 896), (496, 896)),
+    ((1080, 1920), (512, 896), (512, 896)), ((1920, 1080), (896, 512), (896, 512)),
+    ((500, 1000), (448, 896), (448, 896)),                                         # 2:1
+    ((480, 640), (672, 896), (576, 784)), ((640, 480), (896, 672), (784, 576)),    # one of 37 x 49 patches is too many
+    ((480, 648), (656, 896), (576, 784)),                                          # by its own shape, not 41 : 56
+    ((600, 1024), (528, 896), (512, 880)), ((1080, 1620), (592, 896), (544, 832)),
+    ((720, 1000), (640, 896), (576, 800)),                                         # 1,800 patches exactly
+    ((1000, 1000), (896, 896), (672, 672))])
+def test_a_frame_of_a_video_has_no_more_patches_than_a_wide_one(frame, photo, video):
+    """Squarer ones are made smaller for it.  A photo has as many as it ever had."""
+    net, picture = tiny_net('plain', side=896), np.zeros((*frame, 3), np.uint8)
+    assert (net.input_size(*frame), net.input_size(*frame, video=True)) == (photo, video)
+    assert (net.fit(picture).shape, net.fit(picture, video=True).shape) == ((*photo, 3), (*video, 3))
+    assert video[0] * video[1] <= smoke_map.VIDEO_PATCHES * 16 * 16
+
+
+def test_no_shape_of_video_has_too_many_patches_or_is_distorted():
+    """Each side is within one patch of what the shape of the frame asks for."""
+    net = tiny_net('plain', side=896)
+    for height, width in ((h, w) for h in range(90, 2000, 37) for w in range(90, 2000, 41)):
+        rows, cols = (side / 16 for side in net.input_size(height, width, video=True))
+        assert rows * cols <= smoke_map.VIDEO_PATCHES
+        scale = min(896 / max(height, width), (smoke_map.VIDEO_PATCHES * 256 / (height * width)) ** 0.5) / 16
+        assert max(abs(rows - height * scale), abs(cols - width * scale)) <= 1, (height, width)
 
 
 @pytest.mark.parametrize('height, width, how', [
@@ -386,9 +413,18 @@ def test_a_map_that_is_not_finite_is_an_error_not_a_clean_frame():
 
 def test_a_map_can_be_started_now_and_finished_later():
     net, first, second = tiny_net('plain'), tiny.picture(96, 160), tiny.picture(200, 330)
-    started = [start_map(net, first, CPU), start_map(net, second, CPU)]
+    started = [start_map(net, net.fit(picture), CPU) for picture in (first, second)]
     np.testing.assert_array_equal(finish_map(started[0]), predict_map(net, first, CPU))
     np.testing.assert_array_equal(finish_map(started[1]), predict_map(net, second, CPU))
+
+
+@pytest.mark.parametrize('frame, photo, video', [((480, 640), (42, 56), (36, 49)), ((600, 1024), (33, 56), (32, 55))])
+def test_the_map_of_a_video_frame_is_made_on_the_smaller_picture(frame, photo, video):
+    net, im = tiny_net('plain', side=896), tiny.picture(*frame)
+    smaller = cv2.resize(im, (16 * video[1], 16 * video[0]), interpolation=cv2.INTER_LINEAR)
+    got = predict_map(net, im, CPU, video=True)
+    assert (predict_map(net, im, CPU).shape, got.shape) == (photo, video)
+    np.testing.assert_array_equal(got, finish_map(start_map(net, smaller, CPU)))
 
 
 def test_the_frame_is_not_changed_and_may_be_a_view():

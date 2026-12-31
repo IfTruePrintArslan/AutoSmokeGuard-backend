@@ -29,7 +29,9 @@ pipeline uses the next smoke source (``analyze_media(...)["smoke_source"]``).
 
 Input convention (as in training): the raw decoded frame, not the enhanced working
 frame, resized so that its long side is ``side`` px with both sides rounded to a
-multiple of the patch -- never padded -- then RGB with ImageNet mean/std.
+multiple of the patch -- never padded -- then RGB with ImageNet mean/std.  A frame of
+a video that would have more than :data:`VIDEO_PATCHES` patches that way, because it is
+squarer than 16:9, is made smaller.  A photo never is: its thresholds go with the full size.
 """
 
 from __future__ import annotations
@@ -60,6 +62,9 @@ _ROTARY_BASE = 100.0
 _NORM_EPS = 1e-5
 #: Blocks (from 0) whose output the head may use, unless the head file names others.
 DEFAULT_LAYERS = (3, 7, 11)
+#: The most patches a frame of a video gets: those of a 16:9 one at a ``side`` of 896 (1,736 or 1,792), a little
+#: rounded up.  The time of a map grows with them, and a 4:3 one would have a third more.
+VIDEO_PATCHES = 1800
 
 _LOCK = threading.Lock()
 _NETS: dict[tuple[str, str, str], "SmokeMapNet"] = {}
@@ -325,6 +330,18 @@ class _JoinedHeads(nn.Module):
 # The whole network
 # --------------------------------------------------------------------------- #
 
+def grid_within(most: int, h: int, w: int) -> tuple[int, int]:
+    """``(rows, cols)`` of a patch grid in the shape of an ``h x w`` picture: about *most* patches, and never more."""
+    s = math.sqrt(most / (h * w))
+    rows, cols = (max(1, int(side * s + 0.5)) for side in (h, w))
+    while rows * cols > most:           # one less on the side that was rounded up more
+        if rows / (h * s) > cols / (w * s):
+            rows -= 1
+        else:
+            cols -= 1
+    return rows, cols
+
+
 class SmokeMapNet(nn.Module):
     """Backbone plus head(s): ``uint8`` BGR ``[n, H, W, 3]`` in, P(smoke) ``[n, rows, cols]`` out."""
 
@@ -362,15 +379,18 @@ class SmokeMapNet(nn.Module):
             self.joined = _JoinedHeads(list(self.heads)).half().to(device)
         return self
 
-    def input_size(self, h: int, w: int) -> tuple[int, int]:
-        """``(height, width)`` of the network's input for an ``h x w`` frame."""
+    def input_size(self, h: int, w: int, video: bool = False) -> tuple[int, int]:
+        """``(height, width)`` of the network's input for an ``h x w`` photo, or frame of a *video*."""
         s, patch = self.side / float(max(h, w)), self.backbone.patch
-        return max(patch, int(round(h * s / patch)) * patch), max(patch, int(round(w * s / patch)) * patch)
+        rows, cols = (max(1, int(round(side * s / patch))) for side in (h, w))
+        if video and rows * cols > VIDEO_PATCHES:
+            rows, cols = grid_within(VIDEO_PATCHES, h, w)
+        return rows * patch, cols * patch
 
-    def fit(self, raw_bgr: np.ndarray) -> np.ndarray:
-        """The frame at the network's size: area average when it shrinks a lot, else bilinear."""
+    def fit(self, raw_bgr: np.ndarray, video: bool = False) -> np.ndarray:
+        """The picture at its :meth:`input_size`: area average when it shrinks a lot, else bilinear."""
         h, w = raw_bgr.shape[:2]
-        rows, cols = self.input_size(h, w)
+        rows, cols = self.input_size(h, w, video)
         if (rows, cols) == (h, w):
             return raw_bgr
         how = cv2.INTER_AREA if rows < 0.67 * h else cv2.INTER_LINEAR
@@ -446,15 +466,18 @@ def load_smoke_map(
         return net, ""
 
 
-def predict_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device) -> np.ndarray:
-    """P(smoke) per patch of the resized raw BGR frame, ``float32`` of shape ``(rows, cols)``."""
-    return finish_map(start_map(net, raw_bgr, device))
+def predict_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device, video: bool = False) -> np.ndarray:
+    """P(smoke) per patch of the resized raw BGR photo, or frame of a *video*: ``float32``, ``(rows, cols)``."""
+    return finish_map(start_map(net, net.fit(raw_bgr, video), device))
 
 
 @torch.inference_mode()
-def start_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device) -> torch.Tensor:
-    """The first part of :func:`predict_map`: a GPU may still be at work on it, and the processor is free."""
-    frame = torch.from_numpy(np.ascontiguousarray(net.fit(raw_bgr)))
+def start_map(net: SmokeMapNet, fitted: np.ndarray, device: torch.device) -> torch.Tensor:
+    """The first part of :func:`predict_map`: a GPU may still be at work on it, and the processor is free.
+
+    *fitted*: what :meth:`SmokeMapNet.fit` made of the frame.  Doing that twice can give another size.
+    """
+    frame = torch.from_numpy(np.ascontiguousarray(fitted))
     out = net(frame[None].to(device))[0]
     if device.type == "mps":
         torch.mps.Event().record()      # it starts now, not when somebody waits for the result

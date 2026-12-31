@@ -473,6 +473,11 @@ turn its features into P(smoke from a vehicle) for every 16×16 patch, and the m
 their mean (`mlcore/smoke_map.py`; the transformer itself is unchanged and frozen). No
 second network has to confirm its regions.
 
+A video that is squarer than 16:9 is read a little smaller, because the time of a map grows with
+its patches: it has at most 1,800 of them (`VIDEO_PATCHES`), about as many as a 16:9 one. In 4:3
+that is 784 × 576 px instead of 896 × 672. A photo always has the full size, because its
+thresholds were tested with it.
+
 **In a video the map is corrected by what moves** before anything else happens to it: the
 *motion reader*, `mlcore/smoke_motion.py`. Faint exhaust smoke hardly shows in a single
 frame, but it moves, and the road behind it does not. For a sampled frame
@@ -817,9 +822,9 @@ was judged by the others.
   map and `sample_media/` with the other detectors.
 - **Speed** on an Apple M4 with a browser open: on the GPU 6.5 sampled frames a second over five
   clips (5.4 to 7.4 a clip; DB-Net 9.4), on the CPU 5.0 with 8 threads and 5.5 with 4 (three
-  clips, 4.4 to 6.6). The requirement is 5. 4:3 videos are the slowest because the map covers
-  more patches there: 4.8 to 5.5 on the GPU, so the speed check of `mlcore.selftest` can fail
-  on them when the machine is busy.
+  clips, 4.4 to 6.6). The requirement is 5. 4:3 videos were the slowest, 4.8 to 5.5 on the GPU,
+  because the map still had a third more patches there than in 16:9 ones; now it has about as
+  many. The speed check of `mlcore.selftest` can fail when the machine is busy.
   These numbers are older than the motion reader, which takes about 65 ms on the GPU for a map
   that it reads. Runs with it win time back on every frame, because the next map is made while
   the processor measures the smoke of one frame, reads the next one and improves it. Three 1080p

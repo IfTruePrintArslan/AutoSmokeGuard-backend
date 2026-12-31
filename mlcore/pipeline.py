@@ -1937,15 +1937,15 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool, video: bool, failures: _Fail
         def grid_fn(raw: np.ndarray) -> np.ndarray:
             try:
                 if motion is None:
-                    return predict_map(net, raw, device)
-                return motion.correct(lambda: predict_map(net, raw, device))
+                    return predict_map(net, raw, device, video=video)
+                return motion.correct(lambda: predict_map(net, raw, device, video=video))
             except ReaderFailed as exc:
                 raise _MotionReaderFailed(type(exc.__cause__).__name__) from exc
             except Exception as exc:  # noqa: BLE001 - whoever asked for the map, the map failed
                 raise _SmokeMapFailed(type(exc).__name__) from exc
 
         # Smoke without a vehicle is judged on one look in a photo and over time in a video, and only a video of
-        # several frames has motion and a second vehicle detector.
+        # several frames has motion and a second vehicle detector.  The size of the map goes by *video* alone.
         same = (cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
                 and cfg.smoke_map_unowned_min_strength <= 0
                 and not (video and (cfg.smoke_motion or cfg.smoke_map_second_weights)))
