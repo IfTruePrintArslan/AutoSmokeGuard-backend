@@ -188,12 +188,26 @@ def test_smoke_without_a_vehicle_is_judged_on_more_frames_where_they_lie_closer(
         mean_strength(strengths, 2 * frames), abs=1e-3)
 
 
-def test_with_a_map_on_every_other_frame_six_frames_are_three_maps(clip_at):
-    """A skipped frame takes over its neighbour's strength.  The maps of frames 1, 3, 5, ... are not made."""
-    maps = [0.3] * 3 + [0.95] * 3 + [0.3] * 4
-    result = clip_at(30.0, car_smoke(*[p for m in maps for p in (m, 0.01)]), device='cpu')
-    (track,) = result['smoke_persistence']['confirmed']
-    assert track['strength'] == pytest.approx(0.95)
+@pytest.mark.parametrize('sample_rate, vehicle, loose', [(5, 6, 12), (4, 8, 18)])
+def test_with_a_map_on_every_other_frame_the_strength_is_over_twice_the_frames(sample_rate, vehicle, loose):
+    """A skipped frame takes over its neighbour's strength, so these are as many maps.  No other number changes."""
+    cfg = MLConfig(frame_sample_rate=sample_rate).validate()
+    every, other = ([P._persistence_rule(cfg, gate), P._unowned_smoke(cfg, gate, 30.0).rule]
+                    for gate in (P._SmokeGate(P.SMOKE_STATUS_MAP, '', stride) for stride in (1, 2)))
+    assert [rule.strength_frames for rule in every] == [vehicle, loose]
+    assert other == [rule._replace(strength_frames=2 * rule.strength_frames) for rule in every]
+
+
+@pytest.mark.parametrize('boxes, maps', [([CAR_ROW], 6), ([], 12)], ids=['a vehicle', 'no vehicle'])
+@pytest.mark.parametrize('device, frames', [('mps', 1), ('cpu', 2)], ids=['every map', 'every other map'])
+def test_smoke_needs_as_many_strong_maps_when_every_other_frame_has_none(clip_at, boxes, maps, device, frames):
+    """Half of them are as many frames there, which used to be enough.  The maps of frames 1, 3, ... are not made."""
+    def smoke_with(strong):
+        strengths = [p for m in [0.9] * strong + [0.3] * maps for p in (m, 0.01)[:frames]]
+        return clip_at(30.0, [(boxes, [(*CAR_SMOKE, p)]) for p in strengths], device=device)['total_smoke']
+
+    assert mean_strength([0.9, 0.3], 2) < min(MLConfig.smoke_map_min_strength, MLConfig.smoke_map_unowned_min_strength)
+    assert smoke_with(maps // 2) == 0 and smoke_with(maps) == 2 * maps * frames
 
 
 def test_the_tracker_keeps_the_strength_of_every_hit():

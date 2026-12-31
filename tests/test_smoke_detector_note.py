@@ -86,6 +86,18 @@ def test_the_vehicle_detector_and_unreadable_files_are_worth_a_note_too():
     assert note('dbnet', {'smoke_map': True}, frames=0, vehicle_failures=never) == run_notes.NO_FRAMES
 
 
+def test_a_missing_motion_reader_is_told_but_nothing_stood_in_for_it():
+    """The smoke map itself ran.  Which runs lack the reader is in ``test_smoke_motion_runs.py``."""
+    def found(source='smoke_map', better=None, **facts):
+        return run_notes.smoke_detector(source, better, motion_reader_missing=True, **facts)
+
+    said = 'The step that looks at movement did not run, so faint smoke may be missed.'
+    assert found() == {'source': 'smoke_map', 'backup': False, 'note': said}
+    assert found(smaller_vehicle_detector=True) == {
+        'source': 'smoke_map', 'backup': True, 'note': f'{run_notes.SMALLER_VEHICLE_DETECTOR} {said}'}
+    assert found(frames=0) == {'source': 'smoke_map', 'backup': True, 'note': run_notes.NO_FRAMES}
+
+
 @pytest.mark.parametrize('failures', [(0, 0), (0, 40), (3, 40)])
 def test_a_frame_the_vehicle_detector_lost_now_and_then_is_not_worth_one(failures):
     assert run_notes.smoke_detector('smoke_map', vehicle_failures=failures)['note'] == ''

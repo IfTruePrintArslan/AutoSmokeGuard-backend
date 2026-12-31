@@ -3,10 +3,10 @@ Which smoke source a run uses, and whole runs on the smoke map.
 
 ``_smoke_gate`` decides once per run: the smoke map if its two files verify and load,
 else exactly what the app did before the map existed (DB-Net for videos, the shipped
-exhaust-ROI path for photos), and the result says why.  Photos and one-frame videos may
-have other thresholds than videos; a run whose frame count was guessed wrong is done
-again only when that would change something.  What happens when the map fails in the middle
-of a run is in ``test_smoke_map_failure.py``.
+exhaust-ROI path for photos), and the result says why.  Photos and one-frame videos have
+thresholds and a size of the map of their own; a run whose frame count was guessed wrong is
+done again.  What happens when the map fails in the middle of a run is in
+``test_smoke_map_failure.py``.
 
 Whole runs: only the networks are scripted (``ScriptedNetworks``); the frame analyzer,
 the source, trackers, persistence rule, helper boxes and files are real.
@@ -27,6 +27,7 @@ from mlcore.selftest import CheckResult, _check_smoke_source, smoke_source_line
 from . import tiny_smoke_map as tiny
 from .test_cver_rules import ScriptedSegmenter
 from .test_smoke_before_helper_boxes import CAR, TRUCK, ScriptedNetworks, scripted_clip
+from .test_smoke_map import tiny_net
 
 NOT_FOUND = 'smoke map backbone not found (dinov3_vits16.safetensors); fetch it with: python tools/fetch_smoke_map.py'
 DBNET_NOT_FOUND = 'DB-Net weights not found (Coarse2fine.pth); fetch them with: python tools/fetch_dbnet.py'
@@ -44,9 +45,10 @@ def no_environment_override(monkeypatch):
 
 
 def config(**overrides):
-    """``smoke_map_yolo_weights``: tested in ``test_vehicle_detector_choice.py``; here the map uses the default detector."""
+    """The map with the default vehicle detector and as it is, uncorrected; its own detector is tested in
+    ``test_vehicle_detector_choice.py``, the motion reader in ``test_smoke_motion_runs.py``."""
     return MLConfig(**{'device': 'cpu', 'enhance': False, 'plate_enabled': False, 'smoke_map_yolo_weights': '',
-                       **overrides})
+                       'smoke_motion': False, **overrides})
 
 
 def must_not_run(*_args, **_kwargs):
@@ -70,7 +72,9 @@ def networks(monkeypatch):
         monkeypatch.setattr(smoke_map, 'load_smoke_map', lambda *a: (
             (None, smoke_map_problem) if smoke_map_problem else ('map', '')))
         monkeypatch.setattr(dbnet, 'load_dbnet', lambda *a: (None, dbnet_problem) if dbnet_problem else ('dbnet', ''))
-        monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device: grid(raw))
+        monkeypatch.setattr(smoke_map, 'predict_map', lambda net, raw, device, video: grid(raw))
+        monkeypatch.setattr(smoke_map, 'start_map', lambda net, raw, device: raw)
+        monkeypatch.setattr(smoke_map, 'finish_map', grid)
         monkeypatch.setattr(dbnet, 'predict_grid', lambda net, raw, device: (dbnet_grid or grid)(raw))
         monkeypatch.setattr(P, 'empty_device_cache', lambda device: None)      # no real GPU in these tests
 
@@ -91,7 +95,8 @@ def test_the_smoke_map_comes_first_for_every_kind_of_media(networks, monkeypatch
     gate = P._smoke_gate(config().validate(), *MEDIA[media])
     assert gate.ready and gate.as_result() == {
         'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '', 'dbnet_stride': None,
-        'smoke_map_stride': 2}
+        'smoke_map_stride': 2, 'motion_reader': {'used': False, 'reason': (
+            'switched off' if MEDIA[media][1] != 1 else 'a single frame has no motion')}}
 
 
 @pytest.mark.parametrize('device, setting, stride', [
@@ -250,7 +255,8 @@ def test_a_video_on_the_map(networks, monkeypatch, tmp_path):
     result = P.analyze_media(clip, tmp_path / 'out', config())
 
     assert result['smoke_source'] == {'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '',
-                                      'dbnet_stride': None, 'smoke_map_stride': 2}
+                                      'dbnet_stride': None, 'smoke_map_stride': 2,
+                                      'motion_reader': {'used': False, 'reason': 'switched off'}}
     assert result['smoke_helper_boxes'] == {'used': True, 'failure': None}
     # the car, and the truck known only from helper boxes, on every frame: odd ones carry the region over
     assert sorted(set(smoking(result))) == [(0, 'car'), (1, 'vehicle')] and result['total_smoke'] == 16
@@ -286,6 +292,20 @@ def test_a_photo_on_the_map(photo_networks, monkeypatch, tmp_path):
     assert result['smoke_persistence']['applied'] is False
     assert {e['track_index']: e['vehicle_type'] for e in result['identified_vehicles']} == {0: 'car', 1: 'vehicle'}
     assert files(tmp_path / 'out') == written(result)
+
+
+@pytest.mark.parametrize('planned', [1, 8, None], ids=['one frame expected', 'eight', 'unknown'])
+def test_a_video_of_one_sampled_frame_has_the_map_of_a_photo(photo_networks, monkeypatch, tmp_path, planned):
+    """It is judged by the thresholds of a photo, and they go with the full size.  In a longer 4:3 video
+    it is smaller."""
+    net, frame, sizes = tiny_net('plain', side=896), ([CAR_ROW], [CAR_SMOKE]), []
+    monkeypatch.setattr(smoke_map, 'predict_map', lambda _net, raw, _device, video: (
+        sizes.append(net.fit(raw, video).shape[:2]) or ScriptedNetworks.grid(raw)))
+    monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: planned)
+    assert run_photo(tmp_path, frame)['total_smoke'] == 1 and sizes == [(672, 896)]
+    assert run_video(monkeypatch, tmp_path, [frame], 'one')['total_smoke'] == 1 and sizes[-1] == (672, 896)
+    assert run_video(monkeypatch, tmp_path, [frame] * 4, 'four')['total_smoke'] == 4
+    assert sizes[-2:] == [(576, 784)] * 2
 
 
 @pytest.mark.parametrize('boxed', [True, False])
@@ -355,25 +375,18 @@ def test_a_photo_and_a_one_frame_video_use_the_photo_thresholds(photo_networks, 
     assert run_video(monkeypatch, tmp_path, [frame] * 6, 'd', **STRICT_PHOTOS)['total_smoke'] == 6
 
 
-@pytest.mark.parametrize('promised, yielded', [(8, 1), (1, 8), (None, 1), (None, 8)])
-def test_a_wrong_frame_count_is_harmless_when_photos_and_videos_are_judged_alike(networks, monkeypatch, tmp_path,
-                                                                                 passes, promised, yielded):
+@pytest.mark.parametrize('promised, yielded, runs', [(8, 1, [8, 1]), (1, 8, [1, None]), (None, 1, [None, 1]),
+                                                     (None, 8, [None]), (1, 1, [1])])
+def test_a_wrong_frame_count_is_put_right_also_with_the_thresholds_of_photos_and_videos_alike(
+        networks, monkeypatch, tmp_path, passes, promised, yielded, runs):
+    """Because the map of a photo can be larger."""
     networks()
     monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: promised)
     result = run_video(monkeypatch, tmp_path, [([CAR_ROW], [CAR_SMOKE])] * yielded, **ALIKE)
-    assert passes == [promised], 'one pass is enough'
+    assert passes == runs
     assert result['frames_processed'] == yielded == result['total_smoke']
     assert result['smoke_source']['status'] == 'smoke_map'
-
-
-@pytest.mark.parametrize('name, value', [
-    ('region_threshold', 0.31), ('min_blocks', 3), ('score', 'top5'), ('confirm_threshold', 0.41),
-    ('unowned_threshold', 0.6)])
-def test_one_setting_apart_is_enough_for_a_second_pass(networks, monkeypatch, tmp_path, passes, name, value):
-    networks()
-    monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: 8)
-    run_video(monkeypatch, tmp_path, [([CAR_ROW], [CAR_SMOKE])], **{**ALIKE, f'smoke_map_photo_{name}': value})
-    assert passes == [8, 1]
+    assert files(tmp_path / 'out') == written(result)
 
 
 @pytest.mark.parametrize('promised, yielded, runs, smoke', [
@@ -503,12 +516,13 @@ def test_the_status_lines(networks):
     networks(device='mps')
     assert smoke_cver.status_lines(config()) == [
         'smoke detector: smoke map (photos and videos)',
-        'smoke map on mps: photos; in videos every sampled frame',
+        'smoke map on mps: photos; in videos every sampled frame; motion reader not used (switched off)',
         'vehicle detector: yolo11n',
         'helper boxes: on (low-confidence vehicle boxes, smoke step only)']
     networks(device='cpu')
     assert smoke_cver.status_lines(config(smoke_helper_boxes='off'))[1:] == [
-        'smoke map on cpu: photos; in videos every other sampled frame, regions carried over in between',
+        'smoke map on cpu: photos; in videos every other sampled frame, regions carried over in between; '
+        'motion reader not used (switched off)',
         'vehicle detector: yolo11n', 'helper boxes: off']
 
 
@@ -578,7 +592,8 @@ def test_the_self_test_without_its_samples_says_so(monkeypatch, tmp_path, caplog
 def test_the_self_test_names_the_source(networks):
     networks()
     line = smoke_source_line(P._smoke_gate(config().validate(), 'video').as_result())
-    assert line == 'smoke   : photos and videos -- smoke map (videos: on every other sampled frame, regions carried over)'
+    assert line == ('smoke   : photos and videos -- smoke map (videos: on every other sampled frame, regions carried '
+                    'over; motion reader not used: switched off)')
     networks(smoke_map_problem=NOT_FOUND)
     line = smoke_source_line(P._smoke_gate(config().validate(), 'video').as_result())
     assert 'DB-Net regions confirmed by SmokeUNet' in line and line.endswith(f'fallback: smoke map not used: {NOT_FOUND}')

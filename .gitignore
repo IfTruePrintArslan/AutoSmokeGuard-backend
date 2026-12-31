@@ -106,9 +106,9 @@ ml_assets/dbnet/*
 !ml_assets/dbnet/SOURCE.md
 
 # Smoke map backbone (DINOv3 ViT-S/16, 86 MB): downloaded from Hugging Face by
-# tools/fetch_smoke_map.py.  The head next to it (smoke_map_head.pt) is ours and
-# is tracked, like the licence text and SOURCE.md.  The pattern also covers a
-# half-finished download.
+# tools/fetch_smoke_map.py.  The files next to it (smoke_map_head.pt and
+# motion_reader.pt) are ours and are tracked, like the licence text and
+# SOURCE.md.  The pattern also covers a half-finished download.
 ml_assets/smoke_map/*.safetensors*
 
 # Second vehicle detector (Ultralytics, 54 MB): downloaded by

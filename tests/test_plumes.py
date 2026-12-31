@@ -243,7 +243,8 @@ def without_smoke(row):
 @pytest.mark.parametrize('device', ['mps', 'cpu'])                          # cpu: a map on every other frame
 def test_the_smoke_goes_back_to_the_vehicle_it_belongs_to(run, tmp_path, caplog, device):  # noqa: F811
     before = run(passing(), 'before', device=device, smoke_map_part_threshold=0)
-    assert 'WARNING' not in caplog.text, 'the rule is switched off, not broken'
+    warnings = [record.getMessage() for record in caplog.records if record.levelname == 'WARNING']
+    assert all('Motion reader' in said for said in warnings), 'the rule is switched off, not broken'
     result = run(passing(), device=device)
     apart = run(alone(passing(), PASSING), 'apart', device=device)
     assert len(before['vehicles']) == 22 and Counter(smoking(before)) == {(0, 'car'): 10, (1, 'bus'): 5}, 'the premise'
@@ -324,14 +325,14 @@ def test_a_mask_file_with_more_than_the_owner_gets_is_not_its_mask(run, tmp_path
 
 
 def test_the_pictures_show_the_smoke_of_its_owner(run, drawn):  # noqa: F811
-    run(passing(), 'before', smoke_map_part_threshold=0)
-    (vehicles, stamp), *_others = drawn
-    assert stamp.startswith('frame 12 ') and [(v['name'], len(v['smoke'])) for v in vehicles] == [
-        ('Car 1', 0), ('Bus 1', 1)], 'the premise'
+    before = run(passing(), 'before', smoke_map_part_threshold=0)
+    (vehicles,) = [vehicles for vehicles, stamp in drawn if stamp.startswith('frame 12 ')]
+    assert before['annotated_frames'][0] == 'frames/frame_000012.jpg' and [
+        (v['name'], len(v['smoke'])) for v in vehicles] == [('Car 1', 0), ('Bus 1', 1)], 'the premise'
     drawn.clear()
     result = run(passing())
     rows = {row['frame_number']: row['smoke'] for row in result['vehicles'] if row['smoke']}
-    assert drawn[0][1].startswith('frame 12 ') and len(drawn) == 12
+    assert result['annotated_frames'][0] == 'frames/frame_000012.jpg' and len(drawn) == 12
     for vehicles, stamp in drawn:
         said = {v['name']: [(smoke['intensity'], smoke['severity']) for smoke in v['smoke']] for v in vehicles}
         smoke = rows[int(stamp.split()[1])]

@@ -1452,7 +1452,9 @@ def _smoke_detector_name(analysis, segmenter_mode):
     _own, marker, why = reason.partition('smoke map not used: ')
     no_map = marker + why
     if detector == 'dinov3_smoke_map':
-        return _SMOKE_MAP_NAME
+        motion = source.get('motion_reader')
+        corrected = isinstance(motion, dict) and motion.get('used')
+        return _SMOKE_MAP_NAME + (', with motion' if corrected else '')
     if detector == 'dbnet+smokeunet':
         return 'DB-Net regions confirmed by SmokeUNet' + (f' ({no_map})' if no_map else '')
     if detector == 'none':
@@ -1531,7 +1533,7 @@ def _methodology_section(analysis):
 def _disclaimer_section(analysis):
     styles = _styles()
     # The two formulas of mlcore.intensity.
-    if _smoke_detector_name(analysis, '') == _SMOKE_MAP_NAME:
+    if _smoke_detector_name(analysis, '').startswith(_SMOKE_MAP_NAME):
         score = ('says how large the smoke is, in the picture and beside its vehicle, and to a small part how '
                  'clearly it can be seen')
     else:

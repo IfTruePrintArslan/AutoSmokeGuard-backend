@@ -224,7 +224,7 @@ this can never mask a real bug by silently repeating it.
 errors.
 
 **The process-wide inference lock, and why MPS made it necessary.** `mlcore`
-caches one Ultralytics YOLO model, one `SmokeUNet` and one smoke map (or
+caches one Ultralytics YOLO model, one `SmokeUNet` and one smoke map with its motion reader (or
 DB-Net) per (weights, device) pair and shares them process-wide. Those caches are locked for *loading* but
 not for *inference*, and neither torch nor Apple's Metal backend is safe to
 drive from two threads at once. Two concurrent `analyze_media` calls on
@@ -471,7 +471,65 @@ A published vision transformer, DINOv3 ViT-S/16 (Meta, 2025), sees the whole raw
 frame, resized to 896 px on its long side. Ten small heads trained for this project
 turn its features into P(smoke from a vehicle) for every 16×16 patch, and the map is
 their mean (`mlcore/smoke_map.py`; the transformer itself is unchanged and frozen). No
-second network has to confirm its regions. Per frame (`mlcore/smoke_map_source.py`):
+second network has to confirm its regions.
+
+A video of several sampled frames that is squarer than 16:9 is read a little smaller, because the
+time of a map grows with its patches: it has at most 1,800 of them (`VIDEO_PATCHES`), about as many
+as a 16:9 one. In 4:3 that is 784 × 576 px instead of 896 × 672. A photo, and a video of one
+sampled frame, always has the full size, because the thresholds for photos were tested with it.
+
+**In a video the map is corrected by what moves** before anything else happens to it: the
+*motion reader*, `mlcore/smoke_motion.py`. Faint exhaust smoke hardly shows in a single
+frame, but it moves, and the road behind it does not. For a sampled frame
+
+- up to five sampled frames before it and five after it are laid onto it. Homographies from
+  tracked corners take out what the camera did, and nothing from behind a cut takes part. The
+  difference of the frame to their median becomes its *motion picture*: grey where nothing
+  changed, with small changes made strong;
+- five small heads trained for this project look at the frame and at its motion picture,
+  both about 512 px on the long side, through the same frozen transformer. A video that is
+  nearer to 4:3 than to 16:9 gets smaller ones, for the same reason as its map: 448 px in 4:3.
+  Each head turns that and the map into a correction for every patch, in logits, and their mean
+  corrects the map.
+
+It does so where there is a trace to go by: a map without a patch of P ≥ 0.03
+(`smoke_motion_min_map`; 0: every map is read) stays as it is, far from having a region. Its
+frame costs hardly any time then, and still is a neighbour of the frames around it. The price:
+smoke that shows in the motion alone is missed there. How often that happens depends on the
+weights of the reader, so the limit has to be checked again when they are exchanged. With the
+present ones it was, on all 826 practice videos, when the reader did not rest yet (next paragraph):
+the same videos alarm on the same vehicles with and without it, and in eight with smoke a vehicle
+has one to five smoking frames fewer with it. Now the limit also moves the frames on which the
+reader rests: of 823 of these videos one has its alarm only with the limit, and in 32 the frames
+with smoke or the vehicles differ a little.
+
+Nor does it look at every map with a trace. After a look that hardly changed a map it rests on the
+next one: that map gets the same change, in logits, and neither of the two pictures is needed. So
+it never rests twice in a row, nor behind a map that it did not look at. Hardly changed is by at
+most 1.5 on average, over the six patches on which the map is highest (`_SMALL_CHANGE` and
+`_HIGHEST_PATCHES` in `mlcore/smoke_motion.py`, chosen on the practice videos at the strengths
+given below).
+
+Without neighbours there is no motion. A frame with fewer than three of them (in a video of up
+to three sampled frames, or between two cuts that lie close together) has a plain grey motion
+picture, so the heads go by the frame and the map alone. A photo and a video with a single
+sampled frame keep their map as it is. `smoke_motion` in `mlcore/config.py` switches the
+reader off. On a machine without a GPU it is left out unless `smoke_extras_on_cpu` is set, like
+the second vehicle detector (below).
+
+The reader learnt from every fifth frame of videos with 25 to 30 frames a second, as the default
+`frame_sample_rate` of 5 samples them; other sample rates are not tested with it. A video of two
+to five sampled frames is outside what it has seen as well. With it up to seven whole frames wait
+in memory instead of two, 174 MB for a 4K video.
+
+A corrected map is surer of what it shows than a plain one. So in a run with the reader, and
+only there, smoke must reach other strengths than those given below for the plain map: 0.84 for
+a vehicle (`smoke_motion_min_strength`, in place of `smoke_map_min_strength`) and 0.87 without
+one (`smoke_motion_unowned_min_strength`, in place of `smoke_map_unowned_min_strength`). They
+were chosen together with the reader's weights. `smoke_persistence` in the result has the values
+that were used.
+
+Per frame (`mlcore/smoke_map_source.py`):
 
 1. **Regions** are 8-connected groups of at least 2 patches with P ≥ 0.2
    (`smoke_map_region_threshold`, `smoke_map_min_blocks`).
@@ -504,12 +562,14 @@ In a video **a vehicle smokes** when both hold:
   (`smoke_map_puff_hits`, `_puff_run`; 0 hits switches it off). A few seconds of smoke from
   a vehicle that stays long in view are less than 30 % of any stretch;
 - *strength*, asked in both cases: the mean over its strongest frames, averaged as logits,
-  is at least 0.70 (`smoke_map_min_strength`). Smoke that is plain to a viewer often has a
-  strength between 0.7 and 0.85. The strongest frames are 6 at every frame rate
+  is at least 0.70 (`smoke_map_min_strength`; with the motion reader, see above). Smoke that is
+  plain to a viewer often has a strength between 0.7 and 0.85 on the plain map. The strongest
+  frames are 6 at every frame rate
   (`smoke_map_strength_frames`). If the vehicle has fewer frames with a region, it is the
   mean over all of them. Where only every other sampled frame gets a map (on CPU), the
-  skipped one takes over its neighbour's strength, so 6 frames are 3 maps; on the 59 clean
-  long videos that makes 4 false alarms instead of 3.
+  skipped one takes over its neighbour's strength, so there it is the mean over 12: 6 maps as
+  well. With 6 frames, which are 3 maps, 21 of 473 clean practice videos raised an alarm there,
+  with 12 it is 13, and either way 222 of 250 with smoke do.
 
 The 30, the 6 strongest and the 6 and 4 of a puff were measured with every 5th frame sampled
 (`frame_sample_rate` 5, the default) and stay as they are above that rate. Below it they grow
@@ -574,10 +634,12 @@ belongs to no box can count as well. It is then **one finding of the type `unide
   (`mlcore/smoke_unowned.py`). A region continues one from up to three sampled frames
   before if the two overlap or lie close together. What has 4 regions this way, 3 of them
   on frames in a row, and a strength of at least 0.70 over its strongest ones is smoke
-  (`smoke_map_unowned_min_strength`, 0 switches it off). Unlike a vehicle's, this strength is
+  (`smoke_map_unowned_min_strength`, 0 switches it off, and the same for the one that stands in
+  for it with the motion reader). Unlike a vehicle's, this strength is
   taken over 6 regions only where three frames a second are sampled and over as many times
   more where they lie closer: 12 at 25 or 30 frames a second, of which every fifth is
-  sampled, and 24 at 60. There is no window and no puff rule. Every frame counts, with a
+  sampled, and 24 at 60; twice as many where only every other of these has a map. There is no
+  window and no puff rule. Every frame counts, with a
   vehicle in view or not (`smoke_map_unowned_every_frame`): the smoking vehicle is often
   one the detector has no box for, beside others that it has. Switched off, only frames
   without a vehicle box count, and a box from 0.35 on is one also when a stricter vehicle
@@ -595,7 +657,8 @@ The map runs on every sampled frame on a GPU (mps/cuda) and on every other one o
 CPU, where a vehicle on the skipped frame keeps the previous frame's region if its box
 overlaps a vehicle that had one with IoU ≥ 0.3 (`MLConfig.smoke_map_stride`,
 `ASG_SMOKE_MAP_STRIDE=1|2|auto`), and the regions of the previous frame that belonged to
-no box are taken over as they are.
+no box are taken over as they are. The motion reader corrects the maps there are, and with
+either stride measures the motion on all sampled frames.
 
 **The vehicles** are found by `ml_assets/yolo11s.pt` instead of the default `yolo11n.pt`
 (`smoke_map_yolo_weights`): smoke needs a vehicle box to belong to, and the larger model
@@ -611,13 +674,28 @@ their smoke then goes to a neighbour. So a video on the smoke map is also read b
 `yolo26l-objv1-150.pt`, trained on Objects365 (`smoke_map_second_weights`, kept as
 `ml_assets/yolo26l_objects365.pt`; `""` switches it off). Its boxes are vehicles of the list and
 decide alarms like the first detector's. It is asked on the sampled frames whose map has a region
-and, once it has added a vehicle of its own, on the two sampled frames after that one as well:
-it follows the vehicle until two frames in a row are without it. So a tractor or a machine is
-counted over the frames it is seen on, not only over those with smoke. It sees the same picture
-as the first detector, at 640 pixels, and is asked for boxes from confidence 0.25
-(`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35 its boxes are
-listed from that threshold on, and those under it are helper boxes like the first detector's:
-never listed unless they smoke. Of these classes only:
+once the motion reader has corrected it (where the map runs on every other frame, the frame after
+such a one takes its regions over and is asked as well) and, once it has added a vehicle of its
+own, on the two sampled frames after that one as well: it follows the vehicle until a look is
+without it. So a tractor or a machine is counted over the frames it is seen on, not only over those
+with smoke.
+
+It never looks at two sampled frames in a row: on the second one its boxes of the first serve once
+more, compared again with what the first detector sees there. A vehicle that drives has left its
+box by then, so a box that overlaps a vehicle of that frame enough for the tracking to link the two
+(IoU 0.3 or more) is left out, unless the look had listed it beside one that it overlaps as much.
+The price: a vehicle that only this detector sees, or that the first one loses on every second
+frame, can fall into several short tracks if it moves by
+more than about a quarter of its width per sampled frame, and one look that misses it counts as two
+missed frames. Where two vehicles overlap a lot and the first detector loses the smoking one on
+the frames after a look, that vehicle can stay without an alarm. And once four looks in a row have added no vehicle, it looks at every fourth sampled
+frame at most, until a look adds one. Only while it follows a vehicle of its own, which a box that
+serves again can add too, does it look at every other one.
+
+It sees the same picture as the first detector, at 640 pixels, and is asked for boxes from
+confidence 0.25 (`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35 its
+boxes are listed from that threshold on, and those under it are helper boxes like the first
+detector's: never listed unless they smoke. Of these classes only:
 
 | Its class | Listed as |
 |---|---|
@@ -632,10 +710,13 @@ the smaller box inside the other) or as a surer one of its own is left out. The 
 vehicles like any: tracked, given smoke, listed, their plates read, counted. A helper box that
 is the same vehicle as one of them is dropped. Photos and the other smoke sources do not use it.
 
-**Without a GPU it is left out**, because a video there is read about half as fast with it
-(2.15 instead of 2.8 sampled frames a second on the machine it was timed on, against a
-requirement of 5): `smoke_source` then has `second_vehicle_detector` `null` with the reason.
-`smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs it there too.
+**Without a GPU it is left out, and so is the motion reader**, because they slow a video down
+there, and the requirement is 5 sampled frames a second. How much was timed before its boxes served
+twice and before the reader rested: this detector took a video from 2.8 a second to 1.7, the reader
+needed about 190 ms for a map, and with both a video took about twice as long. `smoke_source` then
+has the reason in `second_vehicle_detector_reason` and in `motion_reader`, and smoke has to reach
+the strengths for the plain map. `smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs both there
+too.
 
 If its file is missing or does not verify, does not load, or it fails on a frame, the run goes
 on with the first detector alone and never fails because of it. For a video on the smoke map
@@ -646,7 +727,7 @@ has neither.
 | File | In git | Size (bytes) | How it gets there | Licence |
 |---|---|---|---|---|
 | `ml_assets/yolo11s.pt` | yes | 19 MB | part of the source tree | AGPL-3.0 |
-| `ml_assets/yolo26l_objects365.pt` | no | 54,105,317 | the launcher (phase "ML assets — second vehicle detector"), the Docker build (`--build-arg FETCH_SECOND_DETECTOR=0` to skip) or `python tools/fetch_vehicle_detector.py`; sha256 `9979d8da…7800` | AGPL-3.0 |
+| `ml_assets/yolo26l_objects365.pt` | no | 54,105,317 | the launcher (phase "ML assets — second vehicle detector") or `python tools/fetch_vehicle_detector.py`; the Docker build only with `--build-arg FETCH_SECOND_DETECTOR=1`, for an image that is to run with `ASG_SMOKE_EXTRAS_ON_CPU=1` (its torch has no GPU support); sha256 `9979d8da…7800` | AGPL-3.0 |
 
 The second file is the unchanged asset of
 <https://github.com/ultralytics/assets/releases/tag/v8.4.0>, used only when its sha256 matches
@@ -672,7 +753,13 @@ the pin in `mlcore/config.py`; see `THIRD_PARTY_NOTICES.md`.
   rounded (`cut_score`), so the number and the band agree in the picture, on the page and
   in the PDF.
 
-**How often it is right: one test on new footage.** On 29 December 2026 the smoke map and the
+The two tests of 29 December, the photo numbers and the numbers on the severity formula below were
+measured with earlier rules for videos than the one above, and without the motion reader and the
+second vehicle detector: those rules asked for a strength of 0.85 with a vehicle and 0.77 without
+one, and the tests name what else was different. The third test and the development numbers for
+videos below are those of the version described here.
+
+**How often it is right: a first test on new footage.** On 29 December 2026 the smoke map and the
 version before it (DB-Net with helper boxes) ran once over 127 clips and 610 photos that no
 model had learned from and no setting had been chosen on. Every alarm on a clip was judged
 from pictures by two graders who did not know which version had raised it (AI graders; a third
@@ -689,8 +776,8 @@ one where they differed).
 | Photos with steam or smoke that no vehicle made with an alarm | 23 of 36 | 4 of 36 |
 
 So an alarm can be trusted far more than before, but **about three in ten smoking vehicles in
-new videos are still missed**: of the 12 missed ones 7 show only faint smoke, and in 5 the
-vehicle is only partly in view. The 95 % interval of the 28 of 40 is 55 to 82 %, that of the
+new videos were still missed** by that version: of the 12 missed ones 7 show only faint smoke, and
+in 5 the vehicle is only partly in view. The 95 % interval of the 28 of 40 is 55 to 82 %, that of the
 0 of 87 is 0 to 4 %. The clips are 5 to 10 seconds long and ran on mps, with a map on every
 sampled frame. The test ran with a window of 60 sampled frames and, for a vehicle, the 12
 strongest frames at 25 or 30 frames a second. That is neither the rule of the second test below
@@ -718,22 +805,89 @@ them the right one. In the 18 clips whose alarm does not count, the smoke of a m
 truck or motorcycle is put down to a vehicle near it (7), what is marked is not exhaust smoke
 (tyre smoke, dust, an open engine bay, a gas flame, a bush; 7), or the graders could not decide (4).
 
+**A third test, for the version described here.** In the night to 31 December the version
+described here (before the savings in computing named below) and the version of 29 December ran
+once over 223 new clips of ten seconds from a public video collection, chosen by their sound label
+(engines, cars, trucks, motorcycles, races). Two AI graders labelled the clips before any run and
+two others graded the alarms without knowing the version, a third where they disagreed. The clips
+fall into two groups ("ordinary footage: vehicles as people meet them", 48 smoky and 120 clean;
+"races, tractor pulls and shows", 14 smoky and 41 clean).
+
+| | New version | Version of 29 December |
+|---|---|---|
+| Clips with a smoking vehicle: alarm, and in the right place | 51 of 62 (82 %) | 45 of 62 (73 %) |
+| of these, ordinary footage | 38 of 48 (79 %) | 32 of 48 (67 %) |
+| of these, races, tractor pulls and shows | 13 of 14 | 13 of 14 |
+| of these, clearly visible smoke | 38 of 41 (93 %) | 32 of 41 (78 %) |
+| of these, short or faint smoke | 13 of 21 (62 %) | 13 of 21 (62 %) |
+| Clean clips with a false alarm | 2 of 161 | 2 of 161 |
+| Alarms on the smoky clips that are right | 55 of 59 | 48 of 54 |
+
+It gains six clips and loses none (one-sided p 0.016). The 95 % interval of 51 of 62 is 71 to
+90 %, that of 38 of 48 is 66 to 88 %, that of 2 of 161 clean clips 0.3 to 4.4 %. **The aim was
+85 % on ordinary footage; it was missed.** In 46 of the 51 the alarm names the smoking vehicle,
+in the other 5 it says "smoke, vehicle not identified" at the right place. What it still misses is
+mostly smoke that is hard to see: in 8 of the 11 missed clips it is short or faint. Smoke from the
+engine counted as smoke of the vehicle for the graders of the alarms this time, and not only
+exhaust smoke. So the numbers cannot be compared directly with those of the second test; the two
+versions in this table can be compared with each other.
+
+After the test the version was made faster (next passage). The blind test was not run again: its
+clips had been seen by then. The faster version gives an alarm on exactly the same 57 of the 223
+clips, with the same severity on each. On 758 practice clips, these 223 among them, the faster
+version gives 225 of 277 smoky clips an alarm in the right place (before: 228) and has a false
+alarm on 7 of 481 clean ones (before: 7); on 199 clean clips with dust, fog, steam and the like it
+has 7 (before: 9).
+
+**Speed.**
+
+Sampled frames a second in the backend's own self-test (`python -m mlcore.selftest`: four short
+videos, plates read), on a MacBook Air with an M4 and no fan that had cooled down before each run,
+with nothing else running, on 31 December:
+
+| Video | This version | Version of 29 December | The version of the third test |
+|---|---|---|---|
+| Car without smoke | 8.4 | 5.5 | 5.2 |
+| Motorbike with smoke | 6.1 | 5.6 | 3.3 |
+| Sedan with smoke, 4:3 | 5.4 | 5.5 | 3.3 |
+| Truck stack with smoke, 9 sampled frames | 5.4 | 7.3 | 4.1 |
+
+The project asks for at least 5 a second. A second run of this version gave the same within 3 %.
+On a hot or busy machine everything takes 25 to 35 % longer, and then a smoky video can fall below
+5. Not every video is faster than on 29 December: the truck stack is slower, and the sedan is about
+the same.
+
+What was changed for it: the transformer turns its queries and keys together; the second detector
+looks at every other sampled frame at most, and at every fourth after four looks that added no
+vehicle; the motion reader rests on a frame when it hardly changed the one before; a video that is
+squarer than 16:9 gets no more patches than a 16:9 one. Besides, the ten heads run as one network,
+the processor prepares pictures while the GPU works, the pictures of a result are drawn on three
+threads, and the networks are warmed up for the usual shapes when the app starts. The speed check of `mlcore.selftest` can fail when the machine is busy.
+
 **Development numbers.** The thresholds were chosen on these clips and photos, so the numbers
 are better than what new footage gives.
 
 | | Smoke found | Clean ones with a false alarm |
 |---|---|---|
-| The 286 clips of the final test of the DB-Net path, below (113 of 145 and 30 of 141 there) | 143 of 145 | 0 of 141 |
-| 161 older clips | 73 of 78 | 3 of 83 |
-| 73 videos of 20 to 90 seconds | 13 of 14 | 4 of 59 |
+| The 286 clips of the final test of the DB-Net path | 143 of 145 | 0 of 141 |
+| 161 older clips | 75 of 78 | 5 of 83 |
+| 138 further clean clips, many of them with dust, fog, clouds or steam | - | 4 of 138 |
+| 73 videos of 20 to 90 seconds | 14 of 14 | 2 of 59 |
+| The 535 clips of the first two tests and of two practice sets, all of them with hard ones among them | 194 of 215, on the right vehicle 169, right smoke without a vehicle 6 | 5 of 320 |
 | Photos | 1053 of 1082 (faint smoke: 233 of 248) | 8 of 2310 ordinary ones, 9 of 557 clean ones from collections of smoking vehicles, 24 of 1806 with dust, spray, snow, fog, rain or glare |
 
-What it mistakes for exhaust most often is steam and smoke that no vehicle made: 79 of 137
-such photos raise an alarm. The clips were run with a map on every sampled frame, as on a GPU.
-With one on every other frame it finds 142 and 71 of them, with the same false alarms; the
-longer videos were run that way, and smoke in them counts as found only at a time when there
-is some. No head learned from these clips and videos, and a photo that some heads learned from
-was judged by the others.
+(The set of 535 has 215 clips with smoke and 320 clean ones.) The motion reader learnt from most of
+these clips; each clip was judged by the one of its five heads that had not seen its source. The
+286 clips and their sources were not used for it. Some of the clean clips with an alarm do show
+smoke (tyre smoke, haze); they are counted as false alarms all the same. The video clips were run
+with a map on every sampled frame, as on a GPU. Without a GPU (plain map on every other frame, no
+second detector) the numbers are 142 of 145 and 1 of 141 on the 286 clips, 73 of 78 and 5 of 83 on
+the older ones, 4 of 138 on the further clean ones, 14 of 14 and 5 of 59 on the long videos, and
+185 of 215 (on the right vehicle 156) and 8 of 320 on the set of 535. In the long videos smoke
+counts as found only at a time when there is some.
+
+What it mistakes for exhaust most often in photos is steam and smoke that no vehicle made: 79 of
+137 such photos raise an alarm. A photo that some heads learned from was judged by the others.
 
 *What to know about it.*
 - **Severity** has a formula of its own (`map_severity_score` in `mlcore/intensity.py`):
@@ -741,58 +895,68 @@ was judged by the others.
   sure the map is of it, which it is less of thin smoke. The bands stay the admin's. On 1297
   photo and video regions graded by eye as faint, clear or thick it picks the right band for
   53 % (mean over the grades; the formula of the other detectors for about 30 %), on 136 whole
-  videos for 71 %. Grades are not exact either: a second grading of 60 of the photos, made
+  videos for 71 % (measured before the motion reader). Grades are not exact either: a second grading of 60 of the photos, made
   without seeing the first, agrees with it on 72 %. The formula was chosen on the same material.
   Faint smoke in a photo comes out as "moderate" more often than as "low", and a cloud over
-  more than a fifth of the picture often as "high" although it is faint or only clear.
+  more than a fifth of the picture often as "high" although it is faint or only clear. With the
+  motion reader the strongest severity of a video is a little too high more often: on 73 graded
+  scenes it is the same as the grade by eye in 68 %, higher in 23 % (19 % without the reader),
+  lower in 10 % (13 %).
 - **Painted smoke is no smoke to it.** The smoking files in `sample_media/` are clean
   photographs with computer-made plumes; the map gives those less than 0.03 and reports no
   smoke. **Try the app with `sample_media_real/`**, real footage, where it is right on all
   six files (no measure of accuracy: none was trained on, but the thresholds were chosen on
   clips that include most of them). `python -m mlcore.selftest` uses that folder with the
   map and `sample_media/` with the other detectors.
-- **Speed** on an Apple M4 with a browser open: on the GPU 6.5 sampled frames a second over five
-  clips (5.4 to 7.4 a clip; DB-Net 9.4), on the CPU 5.0 with 8 threads and 5.5 with 4 (three
-  clips, 4.4 to 6.6). The requirement is 5. 4:3 videos are the slowest because the map covers
-  more patches there: 4.8 to 5.5 on the GPU, so the speed check of `mlcore.selftest` can fail
-  on them when the machine is busy.
 - **Sensitivity.** The admin's `smoke_mask_threshold` (0.5 by default) and the slider of
   the upload page, which sets it for one run (0.25 to 0.75), move the strength that smoke
   must have: with and without a vehicle, in videos and in photos. The logits are added
-  (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.70
-  becomes 0.44 at 0.25 and 0.88 at 0.75. The region thresholds and the counts of frames
-  stay, and so does the vehicle threshold. On 182 development videos (102 clean, 80 with
-  smoke), with a map on every sampled frame, 0.5 finds 75, with 5 false alarms; 0.25 finds
-  no more and has 9; 0.75 finds 67, with 2. With a map on every other frame (CPU) these are
-  74 with 6, 76 with 9 and 67 with 3.
-- **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a
-  second try. If that fails too, the whole file is analysed again with the next detector,
-  exactly as if there were no map: with that detector's own rule and vehicle detector, and
-  without anything the first pass had found or written. The reason in `smoke_source` names
-  the error and the frame. The progress stands still until the second pass has caught up.
+  (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.70 (the plain
+  map) becomes 0.44 at 0.25 and 0.88 at 0.75, one of 0.84 (with the motion reader) 0.64 and
+  0.94. The region thresholds and the counts of frames stay, and so does the vehicle threshold.
+  On the development videos above, with a map on every sampled frame:
+
+  | Slider | 286 clips | 161 older clips | 138 clean clips | 73 long videos | 535 clips |
+  |---|---|---|---|---|---|
+  | 0.25 | 143 of 145, false 1 of 141 | 76 of 78, false 6 of 83 | false 6 | 14 of 14, false 7 of 59 | 198 of 215 (right vehicle 174), false 17 of 320 |
+  | 0.5 | 143, 0 | 75, 5 | 4 | 14, 2 | 194 (169), 5 |
+  | 0.75 | 137, 0 | 74, 3 | 2 | 13, 1 | 182 (160), 3 |
+
+- **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a second
+  try. If that fails too, the whole file is analysed again with the next detector, exactly as if
+  there were no map: with that detector's own rule and vehicle detector, and without anything the
+  first pass had found or written. The reason in `smoke_source` names the error and the frame. The
+  progress stands still until the second pass has caught up. If the error came from the motion
+  reader, at least once, the map is kept: the file is analysed again with the map alone, and
+  `motion_reader` says why.
 
 **Weights.** The backbone (86 MB) is not in the repository: the launcher (phase "ML
 assets — smoke map backbone"), the Docker build (`--build-arg FETCH_SMOKE_MAP=0` to
 skip) or `python tools/fetch_smoke_map.py` download it from a fixed revision on
 Hugging Face into `$ASG_ML_ASSETS/smoke_map/` (default `backend/ml_assets/smoke_map/`).
 The file with the heads (23.5 MB) is committed in `backend/ml_assets/smoke_map/` and is read
-from there when `ASG_ML_ASSETS` points to a folder that has none. Both are used only if their
-sha256 matches the pins in `mlcore/config.py`. The backbone is under the **DINOv3 License**, not
-an open-source licence: its text is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main
-points in `THIRD_PARTY_NOTICES.md`.
+from there when `ASG_ML_ASSETS` points to a folder that has none. So is the file of the motion
+reader, `motion_reader.pt` (8.3 MB). All three are used only if their sha256 matches the pins in
+`mlcore/config.py`. Without the first two there is no map; without the third (in `GET
+/api/health/`: `ml_assets.motion_reader`) the map of a video stays uncorrected, with a warning in
+the log. The third file also names the other two that the reader was trained on, and is refused
+with others. The backbone is under the **DINOv3 License**, not an open-source licence: its text
+is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main points in `THIRD_PARTY_NOTICES.md`.
 
 **Which detector ran.** `analyze_media(...)["smoke_source"]` is `{"status":
 "smoke_map" | "dbnet_confirmed" | "still_image" | "fallback" | "off", "detector",
-"reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"`; the worker
-stores it in the run's `_runtime` stash and the PDF report prints it. When a file is
-missing or refused, the reason ends in `smoke map not used: <why>`. In the same way
-`["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id into
-`settings_snapshot.model`, which the report prints. `python -m
-mlcore.smoke_cver` prints the decision; the launcher relays it (`smoke detector: smoke
-map (photos and videos)`, then the device, the stride, the vehicle detector and whether
-helper boxes are on), its closing summary says when a weaker detector is in use and how
-to fix that, and the self-test prints it above its table. `ASG_SMOKE_SOURCE=cver` starts
-at the second detector, `unet` at the third.
+"reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"` and
+`"motion_reader": {"used", "reason"}`, where the reason says why it did not correct the map
+(`a single frame has no motion` in a photo). If it was used, `"frames"` there counts the frames
+with a map and `"frames_read"` those of them it looked at: the others had no trace of smoke, or it
+rested on them. The worker stores `smoke_source` in the run's `_runtime` stash and the PDF report
+prints it. When a file is missing or refused, the reason ends in `smoke map not used: <why>`. In
+the same way `["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id
+into `settings_snapshot.model`, which the report prints. `python -m mlcore.smoke_cver` prints the
+decision; the launcher relays it (`smoke detector: smoke map (photos and videos)`, then the
+device, the stride, the vehicle detector and whether helper boxes are on), its closing summary
+says when a weaker detector is in use and how to fix that, and the self-test prints it above its
+table. `ASG_SMOKE_SOURCE=cver` starts at the second detector, `unet` at the third.
 
 `["smoke_detector"]` says the same to the reader of a result, in `GET /api/analysis/{id}`
 as well (`null` for analyses from before): `{"source": "smoke_map" | "dbnet" |
@@ -801,11 +965,13 @@ true, something stood in for a better part or did not work, and `note` says what
 sentence, without file names and errors: a smoke detector that was not available or
 failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("0 vehicles"
 says nothing then) or on a tenth of them or more (some vehicles may be missing), a file of
-which no frame could be processed. A detector chosen by a setting is no backup. Before a run,
-`GET /api/health/` says whether both files of the map are there and match
+which no frame could be processed. If only the motion reader is missing, refused or failed,
+`note` says so and `backup` stays false, because the smoke map itself ran; there is no note
+where it is switched off or left out by design. A detector chosen by a setting is no backup.
+Before a run, `GET /api/health/` says whether both files of the map are there and match
 (`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), the same for
-the second vehicle detector (`ml_assets.second_vehicle_detector`), and
-`GET /api/settings` whether the next analysis will use it (`runtime.smoke_map`).
+the second vehicle detector (`ml_assets.second_vehicle_detector`), and `GET /api/settings`
+whether the next analysis will use it (`runtime.smoke_map`).
 
 ### Helper boxes: smoke of vehicles the detector is unsure about
 
@@ -1013,7 +1179,7 @@ above).
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `smoke_map` | the smoke detector to start with; one that cannot run hands over to the next. `smoke_map`: photos and videos; `cver`: videos use DB-Net regions confirmed by the SmokeUNet, stills the exhaust-ROI path; `unet`: the exhaust-ROI path for everything |
 | `ASG_SMOKE_MAP_STRIDE` | `auto` | run the smoke map on every (`1`) or every other (`2`) sampled frame of a video; `auto` = 1 on mps/cuda, 2 on CPU |
-| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the second vehicle detector of videos is left out; `1`/`true` runs it there too, at about half the speed |
+| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the motion reader and the second vehicle detector of videos are left out; `1`/`true` runs them there too, which takes longer (about twice as long when it was timed, before the detector's boxes served twice and the reader rested). A Docker image has the second one only if it was built with `--build-arg FETCH_SECOND_DETECTOR=1` |
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_SMOKE_HELPER_BOXES` | unset → `auto` | Helper boxes in the smoke step: `auto` = on with the smoke map, on the DB-Net path on mps only; `on`/`off` (or `true`/`false`) replaces that rule |

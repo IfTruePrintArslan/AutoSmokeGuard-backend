@@ -457,6 +457,8 @@ def status_lines(config: Any | None = None) -> list[str]:
              "every other sampled frame, regions carried over in between")
     helpers = "helper boxes: " + ("on (low-confidence vehicle boxes, smoke step only)" if gate.helper_boxes else "off")
     if gate.status == SMOKE_STATUS_MAP:
+        every += (f"; motion reader not used ({gate.motion_reason})" if gate.motion is None
+                  else ", corrected by the motion reader")
         detector = _vehicle_detector_result(config, gate)
         vehicles = "vehicle detector: " + detector["model"] + (f" ({detector['reason']})" if detector["reason"] else "")
         second = []

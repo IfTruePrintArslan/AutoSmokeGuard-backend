@@ -2,9 +2,14 @@
 The pictures of a run on the smoke map: which frames they show (``mlcore.pictures``) and how the
 smoke is drawn and named on them (``annotate.draw_findings``).
 """
+import concurrent.futures.thread as pools
 import re
+import threading
+import time
+import weakref
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -14,14 +19,24 @@ from mlcore.annotate import EDGE_COLOR_BGR, FILL_ALPHA, SEVERITY_COLORS_BGR, dra
 from mlcore.pictures import candidates, chosen, findings, show_strongest, shortlist, smoke_interest, vehicle_names
 
 from .test_joined_vehicles import twice
+from .test_smoke_before_helper_boxes import scripted_clip
+from .test_smoke_helper_boxes import comparable, files
 from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     CAR_ROW,
     CAR_SMOKE,
+    config,
     networks,
     photo_networks,
     run_photo,
 )
-from .test_smoke_map_rule import BUS_ROW, BUS_SMOKE, no_environment_override, run  # noqa: F401  (fixtures)
+from .test_smoke_map_rule import (  # noqa: F401  (fixtures)
+    BUS_ROW,
+    BUS_SMOKE,
+    RULE,
+    map_of,
+    no_environment_override,
+    run,
+)
 
 HIGH, LOW = SEVERITY_COLORS_BGR['high'], SEVERITY_COLORS_BGR['low']
 
@@ -380,8 +395,7 @@ def test_the_main_picture_is_the_strongest_frame_of_the_video(run, drawn):  # no
     best = max((row for row in result['vehicles'] if row['smoke']), key=lambda row: row['smoke']['intensity'])
     assert best['frame_number'] == 2
     assert Path(result['annotated_frames'][0]).stem == 'frame_000002' and len(result['annotated_frames']) == 12
-    vehicles, stamp = drawn[0]
-    assert stamp == 'frame 2  |  t=0.40s'
+    (vehicles,) = [vehicles for vehicles, stamp in drawn if stamp == 'frame 2  |  t=0.40s']
     assert [(v['name'], [s['intensity'] for s in v['smoke']]) for v in vehicles] == [
         ('Car 1', [best['smoke']['intensity']]), ('Bus', [])]
 
@@ -424,3 +438,139 @@ def test_label_and_page_show_the_same_number_and_band(run, labels):  # noqa: F81
         assert round(row['intensity'], 2) == row['intensity']
         assert row['severity'] == P.classify_severity(row['intensity'], 0.5, 0.65)
     assert all(re.fullmatch(r'Car 1: (LOW|MODERATE|HIGH) 0\.\d\d', text) for text in said)
+
+
+# --------------------------------------------------------------------------- #
+# three threads draw and write them
+# --------------------------------------------------------------------------- #
+@pytest.fixture(params=['smoke_map', 'cver'])
+def analysed(request, networks, monkeypatch, tmp_path, caplog):  # noqa: F811
+    """A clip with twelve pictures: its result without the times, its files and the warnings.  With ``cver`` it is
+    ``draw`` that makes them.
+
+    The frames *undrawn* cannot be drawn, and the files *unwritten* not be written.  When the program *ends* no pool
+    takes work any more, and one picture is made after the other.
+    """
+    name = 'draw' if request.param == 'cver' else 'draw_findings'
+    draw, save = getattr(P, name), P.save_frame
+    clip = [([CAR_ROW], [(*CAR_SMOKE, 0.99 - 0.02 * abs(n - 6))]) for n in range(15)]
+
+    def analyse(folder, undrawn=(), unwritten=(), ends=False, first=lambda number: None, error=OSError):
+        analyse.threads, analyse.most, analyse.previews, there = set(), 0, 0, []
+
+        def drawing(frame, vehicles, **how):
+            number = how['frame_number'] if name == 'draw' else int(how['stamp'].split()[1])
+            analyse.threads.add(threading.current_thread().name)
+            first(number)
+            if number in undrawn:
+                raise RuntimeError(f'no room for {number}')
+            picture = draw(frame, vehicles, **how)
+            there.append(weakref.ref(picture))
+            return picture
+
+        def saving(picture, target, **how):
+            if target.stem == 'preview' or target.parent.name == 'frames':
+                analyse.previews += target.stem == 'preview'
+                analyse.most = max(analyse.most, sum(ref() is not None for ref in there))
+                if target.stem in unwritten:
+                    raise error(f'no space for {target.stem}')
+            return save(picture, target, **how)
+
+        networks(device='mps', grid=map_of)
+        monkeypatch.setattr(P, name, drawing)
+        monkeypatch.setattr(P, 'save_frame', saving)
+        monkeypatch.setattr(pools, '_shutdown', False)
+        caplog.clear()
+        out = tmp_path / folder
+        result = P.analyze_media(scripted_clip(monkeypatch, tmp_path, clip), out,
+                                 config(**{**RULE, 'smoke_source': request.param}),
+                                 progress_cb=lambda percent, _stage: monkeypatch.setattr(
+                                     pools, '_shutdown', ends and percent >= 90))
+        warnings = [record.getMessage().replace(str(out), '') for record in caplog.records
+                    if record.levelname == 'WARNING']
+        return comparable(result), files(out), warnings
+
+    return analyse
+
+
+@pytest.mark.parametrize('undrawn, unwritten', [
+    ([], []), ([4], []), ([], [4]), ([0], []), ([], [0]), ([0], [1]), ([1], [0]), ([2, 7], [0, 5, 11]),
+    (range(11), []), (range(12), []), ([], range(12)), ([], ['preview']), ([0], ['preview'])])
+def test_a_picture_that_fails_costs_no_other_and_the_first_good_one_is_the_preview(
+        analysed, undrawn, unwritten):
+    good, whole, warnings = analysed('good')
+    names = good['annotated_frames']
+    stems = [Path(name).stem for name in names]
+    assert len(names) == 12 and not warnings and good['preview_path'] == 'preview.jpg'
+
+    fails = [int(stems[k][-6:]) for k in undrawn], [stems[k] if k in range(12) else k for k in unwritten]
+    result, got, warnings = analysed('out', *fails)
+    left = [name for k, name in enumerate(names) if k not in {*undrawn, *unwritten}]
+    want = {name: whole[name] for name in left}
+    if left and 'preview' not in unwritten:
+        want['preview.jpg'] = whole[left[0]]
+    assert result['annotated_frames'] == left
+    assert result['preview_path'] == ('preview.jpg' if 'preview.jpg' in want else left[0] if left else None)
+    assert {name: data for name, data in got.items() if name.startswith(('frames/', 'preview'))} == want
+    assert analysed.previews == bool(left)
+    said = {k: f'Annotation failed for frame {int(stems[k][-6:])}: no room for {int(stems[k][-6:])}' for k in undrawn}
+    said |= {k: f'Could not write annotated frame {Path("/", names[k])}: no space for {stems[k]}'
+             for k in unwritten if k in range(12)}
+    assert [line for line in warnings if 'preview' not in line] == [said[k] for k in sorted(said)]
+    assert [line for line in warnings if 'preview' in line] == [
+        'Could not write preview: no space for preview'] * ('preview' in unwritten)
+
+    assert analysed('before', *fails, ends=True) == (result, got, warnings), 'as one after the other'
+    assert analysed.threads == {threading.current_thread().name} and analysed.most <= 1
+
+
+def test_the_preview_waits_for_the_best_picture(analysed, tmp_path):
+    """The next two are written before that one is drawn."""
+    good, whole, _warnings = analysed('good')
+    best, *others = good['annotated_frames'][:3]
+    end = time.monotonic() + 30
+
+    def last(number):
+        while f'{number:06d}' in best and not all((tmp_path / 'out' / other).exists() for other in others):
+            assert time.monotonic() < end
+            time.sleep(0.001)
+
+    result, got, _warnings = analysed('out', first=last)
+    assert result == good and got == whole and got['preview.jpg'] == got[best] and analysed.previews == 1
+
+
+def test_three_are_made_at_a_time_and_no_more(analysed):
+    """A picture of a large video takes a lot of memory."""
+    gate = threading.Barrier(3)
+    result, _files, _warnings = analysed('out', first=lambda _number: gate.wait(30))
+    assert len(result['annotated_frames']) == 12
+    assert len(analysed.threads) == 3 and threading.current_thread().name not in analysed.threads
+    assert 1 <= analysed.most <= 3
+    stems = [Path(name).stem for name in result['annotated_frames']]
+    analysed('unwritten', unwritten=stems, first=lambda _number: gate.wait(30))
+    assert 1 <= analysed.most <= 3, 'an error does not hold on to its picture'
+    assert not [thread for thread in threading.enumerate() if thread.name in analysed.threads]
+
+
+@pytest.mark.parametrize('taken', [1, 5])
+def test_the_program_ends_while_the_pictures_are_made(analysed, monkeypatch, taken):
+    """The threads get the first few, and the rest is made on the spot."""
+    good, submit, asked = analysed('good'), pools.ThreadPoolExecutor.submit, []
+
+    def some(pool, *work):
+        if pool._thread_name_prefix == 'asg-annotate':
+            asked.append(work)
+            if len(asked) > taken:
+                raise RuntimeError('cannot schedule new futures after interpreter shutdown')
+        return submit(pool, *work)
+
+    monkeypatch.setattr(pools.ThreadPoolExecutor, 'submit', some)
+    assert analysed('out') == good and len(asked) == 12
+    assert threading.current_thread().name in analysed.threads and len(analysed.threads) > 1
+
+
+@pytest.mark.parametrize('ends', [False, True])
+def test_an_error_that_is_not_about_the_file_ends_the_run_as_before(analysed, ends):
+    good, _files, _warnings = analysed('good')
+    with pytest.raises(cv2.error, match='no space for'):
+        analysed('out', unwritten=[Path(good['annotated_frames'][3]).stem], error=cv2.error, ends=ends)

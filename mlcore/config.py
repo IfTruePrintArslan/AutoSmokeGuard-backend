@@ -91,10 +91,20 @@ SMOKE_MAP_DIR: Path = ML_ASSETS_DIR / "smoke_map"
 SMOKE_MAP_BACKBONE: Path = SMOKE_MAP_DIR / "dinov3_vits16.safetensors"
 SMOKE_MAP_BACKBONE_SHA256: str = "2a1ec16ae28ffa07bc0ead0241ee7df9fc26451fe6f9f839b7b3afa0a906b040"
 SMOKE_MAP_BACKBONE_SIZE_BYTES: int = 86_362_376
-SMOKE_MAP_HEAD: Path = SMOKE_MAP_DIR / "smoke_map_head.pt"
-if not SMOKE_MAP_HEAD.is_file():    # ASG_ML_ASSETS points elsewhere: nothing downloads the head into that folder
-    SMOKE_MAP_HEAD = BACKEND_ROOT / "ml_assets" / "smoke_map" / SMOKE_MAP_HEAD.name
+
+
+def _committed_with_the_map(name: str) -> Path:
+    """The file in the smoke map's folder; where ``ASG_ML_ASSETS`` points elsewhere, and nothing put it there, ours."""
+    path = SMOKE_MAP_DIR / name
+    return path if path.is_file() else BACKEND_ROOT / "ml_assets" / "smoke_map" / name
+
+
+SMOKE_MAP_HEAD: Path = _committed_with_the_map("smoke_map_head.pt")
 SMOKE_MAP_HEAD_SHA256: str = "ba6e0d672e49cbdc0c581ae7af06e29600d485e2c7fadf47b58be8666572b721"
+#: Motion reader (:mod:`mlcore.smoke_motion`): heads trained for this project that correct the
+#: smoke map of a video.  Committed.  Missing or unverified -> the map works alone.
+SMOKE_MOTION_WEIGHTS: Path = _committed_with_the_map("motion_reader.pt")
+SMOKE_MOTION_SHA256: str = "76b8729d51170a875735680a504775621c5be80f5802563b00ef3cbca312e7a0"
 
 #: The second vehicle detector of videos on the smoke map (``mlcore.detector.SecondVehicleDetector``):
 #: Ultralytics' ``yolo26l-objv1-150.pt``, trained on Objects365, AGPL-3.0.  NOT committed (54 MB): the
@@ -279,6 +289,15 @@ class MLConfig:
     #: Run the map on every ``N``-th sampled frame of a video; same meaning as
     #: ``dbnet_stride`` below.  ``ASG_SMOKE_MAP_STRIDE`` overrides.
     smoke_map_stride: str = "auto"
+    #: Correct the map of a video by what moves between its sampled frames
+    #: (:mod:`mlcore.smoke_motion`), and the weight file for it, sha256-pinned
+    #: (``SMOKE_MOTION_SHA256``; ``None``: the one of the source tree).  A photo has no motion, and on a
+    #: machine without a GPU ``smoke_extras_on_cpu`` below has to be on as well.
+    smoke_motion: bool = True
+    smoke_motion_weights: str | None = None
+    #: It takes time, so it corrects only the maps that have a patch of at least this P(smoke), at most
+    #: ``smoke_map_region_threshold``.  The others stay as they are, without a region.  0: it corrects every map.
+    smoke_motion_min_map: float = 0.03
     #: Vehicle detector of a run on the smoke map, in place of ``yolo_weights``: a larger one
     #: finds more vehicles, so more smoke has an owner.  The other sources keep
     #: ``yolo_weights``, which they were measured with; so does this one if the file is
@@ -291,13 +310,16 @@ class MLConfig:
     #: threshold on, and those under it are helper boxes.
     smoke_map_second_weights: str | None = None
     smoke_map_second_conf: float = 0.25
-    #: On a machine without a GPU the second vehicle detector is left out, because it halves the speed of
-    #: a video there; ``True``: it runs there too.  ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
+    #: On a machine without a GPU the second vehicle detector and the motion reader are left out, because
+    #: with them a video takes longer there: about twice as long when it was timed, before the detector's
+    #: boxes served twice and the reader rested.  ``True``: they run there too.
+    #: ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
     smoke_extras_on_cpu: bool = False
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
     # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``
     # and the two for photos, ``..._photo_confirm_threshold`` and ``..._photo_unowned_threshold``),
-    # not the region thresholds or the counts of frames.
+    # not the region thresholds or the counts of frames.  The two that stand in for the first two
+    # behind the motion reader move like them.
     #
     # Videos.  Which regions there are, and what a vehicle needs over the frames to count
     # as smoking.
@@ -331,14 +353,22 @@ class MLConfig:
     #: ``smoke_map_strength_frames`` frames at every frame rate of a video.  That number and the
     #: window, like the puff counts above, are for a ``frame_sample_rate`` of 5 or more; below 5 they grow by 5 / rate.
     #: Where only every other sampled frame has a map, a skipped one takes over its neighbour's
-    #: strength, so 6 frames are 3 maps (on 59 clean long videos: 4 false alarms instead of 3).
+    #: strength.  The number is multiplied by the stride of the map, so it is as many maps in every
+    #: run.  (Of 473 clean practice videos 21 raised an alarm there with 6 frames, 13 with 12;
+    #: both found 222 of 250 with smoke.)
     smoke_map_min_strength: float = 0.70
     smoke_map_strength_frames: int = 6
     #: Smoke that no box owns (:mod:`mlcore.smoke_unowned`): the strength it needs, its regions
     #: joined over time.  0: it is never looked for.  There is no window and no puff way, and
     #: ``smoke_map_strength_frames`` is the number at three sampled frames a second: at more it
-    #: grows with them (:func:`mlcore.tracking.frames_per_third`).
+    #: grows with them (:func:`mlcore.tracking.frames_per_third`), and with the stride like a vehicle's.
     smoke_map_unowned_min_strength: float = 0.70
+    #: The same two where the motion reader corrects the map (``smoke_motion``).  A corrected map is
+    #: surer of what it shows, so these take the place of ``smoke_map_min_strength`` and
+    #: ``smoke_map_unowned_min_strength`` in such a run, and only there.  They were chosen with the
+    #: reader's file, and another one (``SMOKE_MOTION_SHA256``) needs others.
+    smoke_motion_min_strength: float = 0.84
+    smoke_motion_unowned_min_strength: float = 0.87
     #: Whether it counts on every frame, or only on frames without a vehicle in view.
     smoke_map_unowned_every_frame: bool = True
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
@@ -459,6 +489,13 @@ class MLConfig:
         odds = strength / (1 - strength) * self.mask_threshold / (1 - self.mask_threshold)
         return odds / (1 + odds)
 
+    def smoke_map_lines(self, corrected: bool) -> tuple[float, float]:
+        """The strength that smoke needs over a video, of a vehicle and without one, on the map
+        as it is or *corrected* by the motion reader."""
+        owned, unowned = ((self.smoke_motion_min_strength, self.smoke_motion_unowned_min_strength) if corrected
+                          else (self.smoke_map_min_strength, self.smoke_map_unowned_min_strength))
+        return self.moved_by_sensitivity(owned), self.moved_by_sensitivity(unowned)
+
     def smoke_map_regions(self, one_frame: bool) -> SmokeMapRegions:
         """What makes a region of the smoke map in a photo (*one_frame*) or a video."""
         if one_frame:
@@ -502,15 +539,19 @@ class MLConfig:
             self.smoke_source = SMOKE_SOURCE_MAP
         self.smoke_map_backbone = str(self.smoke_map_backbone or SMOKE_MAP_BACKBONE)
         self.smoke_map_head = str(self.smoke_map_head or SMOKE_MAP_HEAD)
+        self.smoke_motion_weights = str(self.smoke_motion_weights or SMOKE_MOTION_WEIGHTS)
         env_stride = os.environ.get("ASG_SMOKE_MAP_STRIDE", "").strip().lower()
         self.smoke_map_stride = _stride(env_stride if env_stride in {"auto", "1", "2"} else self.smoke_map_stride)
         for name, least in (("smoke_map_region_threshold", 0.01), ("smoke_map_photo_region_threshold", 0.01),
                             ("smoke_map_confirm_threshold", 0.0), ("smoke_map_photo_confirm_threshold", 0.0),
                             ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0),
-                            ("smoke_map_unowned_min_strength", 0.0), ("smoke_map_part_threshold", 0.0)):
+                            ("smoke_map_unowned_min_strength", 0.0), ("smoke_motion_min_strength", 0.0),
+                            ("smoke_motion_unowned_min_strength", 0.0), ("smoke_motion_min_map", 0.0),
+                            ("smoke_map_part_threshold", 0.0)):
             setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
-        # Above the region threshold a region would be in no part.
+        # Above the region threshold a region would be in no part, and the motion reader would not see its map.
         self.smoke_map_part_threshold = min(self.smoke_map_part_threshold, self.smoke_map_region_threshold)
+        self.smoke_motion_min_map = min(self.smoke_motion_min_map, self.smoke_map_region_threshold)
         if self.smoke_map_yolo_weights is None:
             default = self.yolo_weights == str(DEFAULT_YOLO_WEIGHTS)
             self.smoke_map_yolo_weights = str(SMOKE_MAP_YOLO_WEIGHTS) if default else ""

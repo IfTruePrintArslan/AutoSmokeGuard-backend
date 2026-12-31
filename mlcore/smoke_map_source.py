@@ -14,7 +14,7 @@ frame.  Per frame:
 The map judges its own regions; no second network runs.  In a **video** no region decides
 alone: every one from the region threshold on counts, however faint, and the persistence
 rule asks for a minimum strength of the vehicle over its strongest frames
-(``smoke_map_min_strength``) next to the number of frames.  In a **photo**, or a video with
+(:meth:`mlcore.config.MLConfig.smoke_map_lines`) next to the number of frames.  In a **photo**, or a video with
 a single sampled frame, one look decides, by the confirm threshold.  The settings of the
 two are separate (:meth:`mlcore.config.MLConfig.smoke_map_regions`).
 
@@ -139,12 +139,14 @@ class MapSource(RegionSource):
     ends_the_pass = True
     score = staticmethod(map_severity_score)
 
-    def __init__(self, config: Any, grid_fn: GridFn, stride: int, one_frame: bool = False) -> None:
+    def __init__(self, config: Any, grid_fn: GridFn, stride: int, one_frame: bool = False,
+                 corrected: bool = False) -> None:
+        """*corrected*: what *grid_fn* gives has gone through the motion reader."""
         self.rule = config.smoke_map_regions(one_frame)
         super().__init__(config, grid_fn, stride, self.rule.threshold, self.rule.min_blocks)
         #: Whether this media has a use for :meth:`free_regions`, and what that last gave:
         #: (index of the frame, its regions).
-        self._collects_free = not one_frame and config.smoke_map_unowned_min_strength > 0
+        self._collects_free = not one_frame and config.smoke_map_lines(corrected)[1] > 0
         self._free: tuple[int, FreeFrame | None] = (-1, None)
         #: Whether :meth:`free_regions` is asked on frames with a vehicle in view as well.
         self.free_on_every_frame = self._collects_free and config.smoke_map_unowned_every_frame
@@ -152,6 +154,8 @@ class MapSource(RegionSource):
         self._part_threshold = 0.0 if one_frame else config.smoke_map_part_threshold
         #: The frame :meth:`has_regions` looked at, its map and regions, until the step that needs them.
         self._looked: tuple[np.ndarray, np.ndarray, list[dict[str, Any]]] | None = None
+        #: Whether it found a region on the last map.
+        self._found = False
         #: Numbers for the regions of the run.
         self._numbers = count()
         #: Set when the vehicle threshold is above the default: a box from this confidence on is not listed
@@ -161,17 +165,16 @@ class MapSource(RegionSource):
                              and config.conf_threshold > MAX_VEHICLE_THRESHOLD else None)
 
     def has_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> bool:
-        """Whether the map of this video frame has a region: somewhere smoke that could be a vehicle's.
+        """Whether this video frame has a region of the map: somewhere smoke that could be a vehicle's.
 
         Call before :meth:`analyze`; the map runs here then, and the steps that follow use it.
-        ``False`` on a frame the map skips (stride 2).
+        On a frame the map skips (stride 2) the answer is that of the frame before, whose regions it takes over.
         """
         self._looked = None
-        if self.stride > 1 and index % self.stride:
-            return False
-        regions = self._regions(raw, working)
-        self._looked = (raw, self._grid, regions)
-        return bool(regions)
+        if self.stride == 1 or index % self.stride == 0:
+            regions = self._regions(raw, working)
+            self._looked, self._found = (raw, self._grid, regions), bool(regions)
+        return self._found
 
     def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
         looked, self._looked = self._looked, None

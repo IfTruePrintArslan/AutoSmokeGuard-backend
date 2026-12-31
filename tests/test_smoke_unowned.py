@@ -533,12 +533,12 @@ def test_an_error_while_joining_or_reporting_costs_the_finding_only(run, monkeyp
     assert len(findings(run([*PASSING, clean, clean], 'again'))) == 5
 
 
-@pytest.mark.parametrize('chosen, runs', [({}, [1, None]), (ALIKE, [1]),
-                                          ({**ALIKE, 'smoke_map_unowned_min_strength': 0.9}, [1, None])])
+@pytest.mark.parametrize('chosen, found', [({}, 5), (ALIKE, 0),
+                                           ({**ALIKE, 'smoke_map_unowned_min_strength': 0.9}, 5)])
 def test_a_video_taken_for_a_single_picture_is_looked_at_again(networks, monkeypatch, tmp_path, passes,  # noqa: F811
-                                                               chosen, runs):
+                                                               chosen, found):
     networks(device='mps', grid=map_of)
     monkeypatch.setattr(P, '_planned_frames', lambda probe, cfg: 1)
     clip = scripted_clip(monkeypatch, tmp_path, PASSING)
     result = P.analyze_media(clip, tmp_path / 'out', config(**chosen))
-    assert passes == runs and len(findings(result)) == (5 if len(runs) == 2 else 0)
+    assert passes == [1, None] and len(findings(result)) == found

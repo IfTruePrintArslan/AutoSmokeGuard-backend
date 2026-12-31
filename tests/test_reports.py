@@ -22,6 +22,7 @@ import zoneinfo
 from datetime import datetime, timezone as dt_timezone
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -1759,6 +1760,20 @@ class TestSmokeDetectorInPdf:
     def test_an_analysis_without_the_record_does_not_guess(self, auth_client, source):
         text = _smoke_source_text(auth_client.user, 'video', source)
         assert _in_pdf('Smoke detector Not recorded for this analysis', text)
+
+
+@pytest.mark.parametrize('motion, name', [
+    (None, 'Smoke map (DINOv3)'),                       # an analysis from before the motion reader
+    ({'used': True, 'reason': '', 'frames': 8, 'frames_read': 3}, 'Smoke map (DINOv3), with motion'),
+    ({'used': False, 'reason': 'a single frame has no motion'}, 'Smoke map (DINOv3)'),
+    ('text', 'Smoke map (DINOv3)')])
+def test_the_smoke_map_is_named_with_the_motion_reader_and_explained_the_same(motion, name):
+    source = {'status': 'smoke_map', 'detector': 'dinov3_smoke_map', 'reason': '',
+              **({} if motion is None else {'motion_reader': motion})}
+    analysis = SimpleNamespace(settings_snapshot={'_runtime': {'smoke_source': source}})
+    assert report_pdf._smoke_detector_name(analysis, 'unet') == name
+    text = report_pdf._disclaimer_section(analysis)[-1].text
+    assert 'severity score (0-1) says how large the smoke is' in text and 'confidence multiplied by' not in text
 
 
 @pytest.mark.django_db

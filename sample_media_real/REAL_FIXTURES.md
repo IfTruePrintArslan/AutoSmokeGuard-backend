@@ -16,8 +16,8 @@ texture used by `mlcore/training/synth_dataset.py`, not for recognising real
 smoke. A model can score 4/4 on them while doing worse on real held-out data,
 or vice versa. These six files are cut from a 65-clip real-footage corpus
 assembled specifically to evaluate vehicle-exhaust detection, so that a
-detector's score against them means something. Three fixtures (rear-tailpipe
-car, vertical-stack truck, motorbike) target the three positive geometries
+detector's score against them means something. Three fixtures (rear
+tailpipe, vertical stacks, motorbike) target the three positive geometries
 where round-2 model variants diverge most; the rest are negatives/hard
 negatives.
 
@@ -113,9 +113,9 @@ the exact bytes now sitting in this directory.
 
 The first cut of this fixture set took `sample_sedan_smoking_real.jpg` as a
 frame of the same clip as `sample_sedan_smoking_real.mp4` (both video/6160044,
-the Jaguar). That means two of the four fixtures exercised one scene: they
-would pass or fail together, adding almost no independent coverage. The
-still is now cut from `A_pexels_dodge_coldstart.mp4` (video/12152980)
+the pickup and the Jaguar). That means two of the four fixtures exercised one
+scene: they would pass or fail together, adding almost no independent coverage.
+The still is now cut from `A_pexels_dodge_coldstart.mp4` (video/12152980)
 instead — a different vehicle, different location, different smoke
 mechanism (cold-start condensation enveloping the whole rear, vs. a
 kerbside idle plume at the tailpipe) — and renamed to
@@ -180,7 +180,7 @@ has read access to, so **no claim of independence is made for the other four
 fixtures** — that would need someone with visibility into the actual
 training-data assembly to confirm.
 
-**Net effect:** two of the six fixtures (the sedan-smoking video and the
+**Net effect:** two of the six fixtures (`sample_sedan_smoking_real.mp4` and the
 cold-start-smoking still) are legitimate-but-not-independent — real,
 never-trained-on, but drawn from the same pool the round-2 numbers already
 measure. The other four are new to this fixture set's cross-check but their
@@ -229,7 +229,7 @@ no GPU/model was used, per instruction.
 
 | Fixture | Frame size | Apparent vehicle width | Bucket | Fair test? |
 | --- | --- | --- | --- | --- |
-| `sample_sedan_smoking_real.mp4` | 640×480 | ≈400px (Jaguar spans the full left two-thirds of frame, from the left edge — itself a crop boundary, so the true vehicle is at least this wide — to the front bumper at ~x=400) | 300–500px | **Fair test.** Comfortably clear of the cliff. |
+| `sample_sedan_smoking_real.mp4` | 640×480 | ≈250px visible (the white pickup, whose smoke it is, stands at the right edge for the whole clip, from ~x=390 to the crop boundary at x=640, so the true vehicle is wider) | 180–300px | **Fair test.** Clear of the cliff with what the crop shows of it. |
 | `sample_coldstart_smoking_real.jpg` | 270×480 (native) | ≈240px (Dodge Challenger runs from ~x=10 to ~x=250 in a tight/close shot) | 180–300px | **Fair test**, despite the narrow frame — it clears the cliff because the shot is tight, not because the frame is wide. |
 | `sample_stack_smoking_real.mp4` | 270×480 (native) | **Re-cut 2026-09-26 (was 6.0 s, now 3.0 s) — see note below.** Measured on actual extracted frames with an `ffmpeg drawgrid`-style pixel overlay (verified numerically, per-pixel, not eyeballed): ≈150–151px at 00:00:00.0 (start of the new clip), rising through ≈178px at 00:00:01.2, crossing ≈180px at ≈00:00:01.25, ≈187px at 00:00:01.3, ≈207px at 00:00:01.5, and reaching a lower-bound of 270px+ (truck partly cropped by the frame edge as it closes in and turns) for roughly the final 1.3–1.5 s | **110–180px for ~00:00:00.0–01.2, then 180–300px+ for the rest** | **Fair test throughout.** The truck is at least ~150px wide from the first frame of this re-cut and clears the 180px cliff by ≈00:00:01.25 of 3.0 s, with the heaviest smoke in the same back portion where the vehicle is largest. (Re-cut from a prior 00:00:01.0–00:00:07.0 / 6.0 s trim that measured ≈70–270px across its length by eye; a careful re-measurement on extracted frames found the truck was actually a fairly constant ≈145–151px for the clip's first ~5 s, not the ≈70–90px originally estimated, but that is still squarely in the 110–180px zero-recall bucket, so the original conclusion — that roughly the first two-thirds of the old 6 s clip was confounding vehicle-resolution failure with smoke-detection failure — still holds; only the numbers behind it were corrected. This re-cut keeps the ≈150px start, per instruction, since the ≥180px-only window was under 2 s on its own.) |
 | `sample_motorbike_smoking_real.mp4` | 640×480 (cropped from 1122×480 native) | ≈350–380px (motorcycle wheel/tank/silencer assembly fills most of the cropped width; estimate carries more uncertainty than the others because the scene is dark and low-contrast) | 300–500px | **Fair test on the resolution axis** — clears the cliff easily. This means the previously-reported 12.5%→100% recall swing on this geometry is *not* explained by vehicle width; it is more likely driven by the low light/low contrast of the plume itself (already flagged in "Expected detector outcome" above), a separate axis from resolution. |
@@ -251,9 +251,9 @@ pre-normalisation raw files directly with `ffprobe`, not assumed:
 Neither narrowness is something this fixture-building pass introduced.
 There is no wider framing available for either specific clip: the
 dodge-coldstart clip is one of only two Pexels rear-tailpipe clips in the
-`rear_tailpipe_CLEAN` set (the other is the Jaguar, already used for the
-video, and reusing it for the still would reintroduce the same-scene
-problem this round's fix #1 was about), and the F-450 clip is the *only*
+`rear_tailpipe_CLEAN` set (the other is the clip with the Jaguar, already
+used for the video, and reusing it for the still would reintroduce the
+same-scene problem this round's fix #1 was about), and the F-450 clip is the *only*
 vertical-stack-exhaust clip found on any openly-licensed host across five
 platforms searched (see `PROVENANCE.txt`). Both fixtures happen to clear
 the resolution floor anyway (240px throughout, and — after the 2026-09-26
@@ -267,7 +267,7 @@ keyed on.
 
 | File | Expected outcome |
 | --- | --- |
-| `sample_sedan_smoking_real.mp4` | Vehicle detected (black Jaguar saloon, rear-left of frame; a white pickup's tailgate/wheel is also in shot at the right edge but is not the smoking vehicle). **At least one smoke region** in every sampled frame — dense white/grey plume at the tailpipe, bottom-centre, drifting low across the road. Continuous for the whole 6 s. |
+| `sample_sedan_smoking_real.mp4` | Two vehicles near the camera detected: a white pickup, of which the rear corner and a wheel are in shot at the right edge, and a black Jaguar saloon. **The smoke is the pickup's, not the Jaguar's**: the open tailpipe left of the pickup's wheel is in the picture, and the smoke is in front of it from frame 0 on, when no more than the Jaguar's front has come in, at the other edge. The Jaguar then drives past behind the smoke, so the two overlap in the picture. **At least one smoke region** in every sampled frame — dense white/grey plume in front of that tailpipe, bottom-centre, drifting low across the road. Continuous for the whole 6 s. (The file is named after the Jaguar, which this document took for the smoking vehicle until 2026-12-31.) |
 | `sample_car_clean_real.mp4` | Vehicle detected (rear of a black saloon, chrome oval tailpipe centred in frame). **No smoke regions** — deliberately hard: the dark lower valance/diffuser beside the tailpipe reads as a shadow, not a plume, in every frame; nothing ever emerges from the pipe. |
 | `sample_coldstart_smoking_real.jpg` | Vehicle detected (black Dodge Challenger, rear three-quarter, centre-left of frame, tail light lit). **At least one smoke region** — thick white condensation smoke wrapping the entire rear of the car, centre/bottom of frame, unambiguous. |
 | `sample_street_clean_real.jpg` | Multiple vehicles detected across a dense multi-lane highway. **No smoke regions** — the pale haze over the city skyline in the background is ordinary atmospheric/urban haze at distance, not an exhaust plume near any vehicle, and must not be flagged. |
@@ -346,7 +346,7 @@ Already licence-clean (Pexels), inspected as alternatives, not shipped:
 ## Reproducing these files
 
 ```bash
-# Sedan smoking video (6 s, 640x480, from the Jaguar clip)
+# Video of the smoking pickup, with the Jaguar driving past (6 s, 640x480)
 ffmpeg -ss 0.5 -i A_pexels_jaguar_white_exhaust.mp4 -t 6 \
   -vf "crop=640:480:107:0" -c:v libx264 -pix_fmt yuv420p -crf 20 -an \
   sample_sedan_smoking_real.mp4
@@ -406,4 +406,5 @@ source clip, because the wider window measured well below the detector's
 new sha256, trim timestamps, and measured width range are recorded in the
 provenance table and "Apparent vehicle width" section above, and the
 required CC BY attribution tags were re-verified as present on the new
-file._
+file. Corrected 2026-12-31: the smoke in `sample_sedan_smoking_real.mp4` is
+the pickup's, not the Jaguar's._

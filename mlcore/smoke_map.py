@@ -29,7 +29,10 @@ pipeline uses the next smoke source (``analyze_media(...)["smoke_source"]``).
 
 Input convention (as in training): the raw decoded frame, not the enhanced working
 frame, resized so that its long side is ``side`` px with both sides rounded to a
-multiple of the patch -- never padded -- then RGB with ImageNet mean/std.
+multiple of the patch -- never padded -- then RGB with ImageNet mean/std.  A frame of
+a video that would have more than :data:`VIDEO_PATCHES` patches that way, because it is
+squarer than 16:9, is made smaller.  A photo never is, nor the only sampled frame of a
+video: the thresholds for a single look go with the full size.
 """
 
 from __future__ import annotations
@@ -60,6 +63,9 @@ _ROTARY_BASE = 100.0
 _NORM_EPS = 1e-5
 #: Blocks (from 0) whose output the head may use, unless the head file names others.
 DEFAULT_LAYERS = (3, 7, 11)
+#: The most patches a frame of a video gets: those of a 16:9 one at a ``side`` of 896 (1,736 or 1,792), a little
+#: rounded up.  The time of a map grows with them, and a 4:3 one would have a third more.
+VIDEO_PATCHES = 1800
 
 _LOCK = threading.Lock()
 _NETS: dict[tuple[str, str, str], "SmokeMapNet"] = {}
@@ -70,7 +76,7 @@ _NETS: dict[tuple[str, str, str], "SmokeMapNet"] = {}
 # --------------------------------------------------------------------------- #
 
 def _rotary(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(sin, cos)``, each ``[rows * cols, 64]``, of the rotary embedding of a patch grid.
+    """``(sin, cos)``, each ``[rows * cols, 32]``, of the rotary embedding of a patch grid.
 
     Patch centres run from -1 to 1 along each side; every head has 16 frequencies for y
     and 16 for x.  Always float32: in half precision the angles would be too coarse.
@@ -78,16 +84,20 @@ def _rotary(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
     periods = _ROTARY_BASE ** (2.0 * torch.arange(_HEAD_DIM // 4, dtype=torch.float32) / (_HEAD_DIM // 2))
     y, x = (2.0 * torch.arange(0.5, n, dtype=torch.float32) / n - 1.0 for n in (rows, cols))
     centres = torch.stack(torch.meshgrid(y, x, indexing="ij"), dim=-1).reshape(-1, 2, 1)
-    angles = (2.0 * math.pi * centres / periods).flatten(1).repeat(1, 2)
+    angles = (2.0 * math.pi * centres / periods).flatten(1)
     return angles.sin(), angles.cos()
 
 
-def _rotate(x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
-    """Rotate queries or keys by their patch position; the *prefix* tokens have none."""
+def _rotate(x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """Queries and keys, ``[n, tokens, 2, heads, 64]``, each turned by the position of its token.
+
+    The 64 numbers of a head are 32 pairs, whose first members come first.  Both kinds go in one step
+    and in the precision they have: one after the other in float32, a GPU took 116 ms instead of 98 for
+    the backbone on a 672 x 896 input.
+    """
     sin, cos = rotary
-    a, b = x[:, :, prefix:].chunk(2, dim=-1)
-    turned = x[:, :, prefix:] * cos + torch.cat([-b, a], dim=-1) * sin
-    return torch.cat([x[:, :, :prefix], turned.to(x.dtype)], dim=2)
+    a, b = x.chunk(2, dim=-1)
+    return torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1)
 
 
 class _Attention(nn.Module):
@@ -96,10 +106,13 @@ class _Attention(nn.Module):
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim)
 
-    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         n, tokens, dim = x.shape
-        q, k, v = self.qkv(x).reshape(n, tokens, 3, dim // _HEAD_DIM, _HEAD_DIM).permute(2, 0, 3, 1, 4)
-        x = F.scaled_dot_product_attention(_rotate(q, rotary, prefix), _rotate(k, rotary, prefix), v)
+        heads, qkv = dim // _HEAD_DIM, self.qkv(x)
+        qk = _rotate(qkv[..., :2 * dim].reshape(n, tokens, 2, heads, _HEAD_DIM), rotary)
+        v = qkv[..., 2 * dim:].reshape(n, tokens, heads, _HEAD_DIM)
+        q, k, v = (t.transpose(1, 2) for t in (qk[:, :, 0], qk[:, :, 1], v))
+        x = F.scaled_dot_product_attention(q, k, v)
         return self.proj(x.transpose(1, 2).reshape(n, tokens, dim))
 
 
@@ -136,8 +149,8 @@ class _Layer(nn.Module):
         self.mlp = _GatedMLP(dim, hidden) if gated else _MLP(dim, hidden)
         self.gamma_2 = nn.Parameter(torch.empty(dim))
 
-    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
-        x = x + self.gamma_1 * self.attn(self.norm1(x), rotary, prefix)
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        x = x + self.gamma_1 * self.attn(self.norm1(x), rotary)
         return x + self.gamma_2 * self.mlp(self.norm2(x))
 
 
@@ -168,25 +181,31 @@ class Backbone(nn.Module):
         net.load_state_dict({name: t.float() for name, t in tensors.items()}, strict=True, assign=True)
         return net
 
-    def _rotary_on(self, rows: int, cols: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        """The grid's rotary embedding; kept, because every frame of a clip has the same grid."""
-        key = (rows, cols, device)
+    def _rotary_on(self, rows: int, cols: int, device: torch.device,
+                   dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """The rotary embedding of all tokens on this grid, ``[1, tokens, 1, 1, 32]`` each, for :func:`_rotate`.
+
+        The prefix tokens have no position: angle 0 leaves them as they are.  Kept, because every
+        frame of a clip has the same grid.
+        """
+        key = (rows, cols, self.prefix, device, dtype)
         grid = self._grid
         if grid is None or grid[0] != key:
-            sin, cos = _rotary(rows, cols)
-            grid = self._grid = (key, (sin.to(device), cos.to(device)))
+            sin, cos = (F.pad(table, (0, 0, self.prefix, 0), value=of_zero)[None, :, None, None].to(dtype).to(device)
+                        for table, of_zero in zip(_rotary(rows, cols), (0.0, 1.0)))
+            grid = self._grid = (key, (sin, cos))
         return grid[1]
 
     def forward(self, x: torch.Tensor, layers: tuple[int, ...]) -> tuple[list[torch.Tensor], torch.Tensor]:
         """``([features of each of *layers*, [n, dim, rows, cols]], class token)``, float32."""
         x = self.patch_embed["proj"](x)
         n, dim, rows, cols = x.shape
-        rotary = self._rotary_on(rows, cols, x.device)
+        rotary = self._rotary_on(rows, cols, x.device, x.dtype)
         x = torch.cat([self.cls_token.expand(n, -1, -1), self.reg_token.expand(n, -1, -1),
                        x.flatten(2).transpose(1, 2)], dim=1)
         kept: dict[int, torch.Tensor] = {}
         for i, block in enumerate(self.blocks):
-            x = block(x, rotary, self.prefix)
+            x = block(x, rotary)
             if i in layers:
                 kept[i] = self.norm(x)
         features = [kept[i][:, self.prefix:].transpose(1, 2).reshape(n, dim, rows, cols).float() for i in layers]
@@ -312,6 +331,18 @@ class _JoinedHeads(nn.Module):
 # The whole network
 # --------------------------------------------------------------------------- #
 
+def grid_within(most: int, h: int, w: int) -> tuple[int, int]:
+    """``(rows, cols)`` of a patch grid in the shape of an ``h x w`` picture: about *most* patches, and never more."""
+    s = math.sqrt(most / (h * w))
+    rows, cols = (max(1, int(side * s + 0.5)) for side in (h, w))
+    while rows * cols > most:           # one less on the side that was rounded up more
+        if rows / (h * s) > cols / (w * s):
+            rows -= 1
+        else:
+            cols -= 1
+    return rows, cols
+
+
 class SmokeMapNet(nn.Module):
     """Backbone plus head(s): ``uint8`` BGR ``[n, H, W, 3]`` in, P(smoke) ``[n, rows, cols]`` out."""
 
@@ -349,15 +380,18 @@ class SmokeMapNet(nn.Module):
             self.joined = _JoinedHeads(list(self.heads)).half().to(device)
         return self
 
-    def input_size(self, h: int, w: int) -> tuple[int, int]:
-        """``(height, width)`` of the network's input for an ``h x w`` frame."""
+    def input_size(self, h: int, w: int, video: bool = False) -> tuple[int, int]:
+        """``(height, width)`` of the network's input for an ``h x w`` photo, or frame of a *video*."""
         s, patch = self.side / float(max(h, w)), self.backbone.patch
-        return max(patch, int(round(h * s / patch)) * patch), max(patch, int(round(w * s / patch)) * patch)
+        rows, cols = (max(1, int(round(side * s / patch))) for side in (h, w))
+        if video and rows * cols > VIDEO_PATCHES:
+            rows, cols = grid_within(VIDEO_PATCHES, h, w)
+        return rows * patch, cols * patch
 
-    def fit(self, raw_bgr: np.ndarray) -> np.ndarray:
-        """The frame at the network's size: area average when it shrinks a lot, else bilinear."""
+    def fit(self, raw_bgr: np.ndarray, video: bool = False) -> np.ndarray:
+        """The picture at its :meth:`input_size`: area average when it shrinks a lot, else bilinear."""
         h, w = raw_bgr.shape[:2]
-        rows, cols = self.input_size(h, w)
+        rows, cols = self.input_size(h, w, video)
         if (rows, cols) == (h, w):
             return raw_bgr
         how = cv2.INTER_AREA if rows < 0.67 * h else cv2.INTER_LINEAR
@@ -433,11 +467,28 @@ def load_smoke_map(
         return net, ""
 
 
+def predict_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device, video: bool = False) -> np.ndarray:
+    """P(smoke) per patch of the resized raw BGR photo, or frame of a *video* that has several: ``float32``,
+    ``(rows, cols)``."""
+    return finish_map(start_map(net, net.fit(raw_bgr, video), device))
+
+
 @torch.inference_mode()
-def predict_map(net: SmokeMapNet, raw_bgr: np.ndarray, device: torch.device) -> np.ndarray:
-    """P(smoke) per patch of the resized raw BGR frame, ``float32`` of shape ``(rows, cols)``."""
-    frame = torch.from_numpy(np.ascontiguousarray(net.fit(raw_bgr)))
-    out = net(frame[None].to(device))[0].cpu().numpy()
+def start_map(net: SmokeMapNet, fitted: np.ndarray, device: torch.device) -> torch.Tensor:
+    """The first part of :func:`predict_map`: a GPU may still be at work on it, and the processor is free.
+
+    *fitted*: what :meth:`SmokeMapNet.fit` made of the frame.  Doing that twice can give another size.
+    """
+    frame = torch.from_numpy(np.ascontiguousarray(fitted))
+    out = net(frame[None].to(device))[0]
+    if device.type == "mps":
+        torch.mps.Event().record()      # it starts now, not when somebody waits for the result
+    return out
+
+
+def finish_map(started: torch.Tensor) -> np.ndarray:
+    """The second part: the map itself."""
+    out = started.cpu().numpy()
     if not np.isfinite(out).all():   # would read as "no smoke" further on
         raise FloatingPointError("the smoke map is not finite")
     return out

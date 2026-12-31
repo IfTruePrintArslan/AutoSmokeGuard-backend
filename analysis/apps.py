@@ -23,9 +23,10 @@ in-process job worker gets its two boot-time chores:
    (:mod:`analysis.process_identity`).  See
    :func:`analysis.worker.recover_interrupted_jobs`.
 
-2. **Warm-up.**  Loading YOLO and the U-Net takes several seconds.  Doing it
-   on a daemon thread at boot means the first user to press Analyse waits for
-   inference, not for imports.
+2. **Warm-up.**  Loading the networks, and on a GPU setting them up for the
+   usual shapes of a video, takes several seconds.  Doing it on a daemon thread
+   at boot means the first user to press Analyse waits for inference, not for
+   that.
 
 Both run on a background thread and both are heavily guarded — ``ready()``
 also fires for ``manage.py migrate`` (against a database that may have no

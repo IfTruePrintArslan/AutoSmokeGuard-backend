@@ -634,7 +634,8 @@ def test_annotated_frames_show_the_confirmed_helper(monkeypatch, tmp_path):
     script = [([car(i)], [helper(200, y=10, smoking=10 <= i < 16), helper(120, y=10)]) for i in range(18)]
     result = run(monkeypatch, tmp_path, script)
     assert len(drawn) == P.MAX_ANNOTATED_FRAMES == len(result['annotated_frames'])
-    assert {f for f, _ in drawn[:6]} == set(range(10, 16)), 'smoking frames first, though none has a smoking car'
+    first = {int(Path(name).stem.split('_')[1]) for name in result['annotated_frames'][:6]}
+    assert first == set(range(10, 16)), 'smoking frames first, though none has a smoking car'
     for _frame, vehicles in drawn:
         assert [v[0] for v in vehicles] == ['car', 'vehicle'], 'the silent helper is never drawn'
 

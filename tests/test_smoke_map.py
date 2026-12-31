@@ -11,12 +11,14 @@ The loader accepts only files whose bytes match a pin, never runs code from them
 never raises: a reason comes back instead, and the pipeline uses another smoke source.
 """
 import json
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 
 from mlcore import smoke_map, weights
 from mlcore.config import (
@@ -26,7 +28,15 @@ from mlcore.config import (
     SMOKE_MAP_HEAD,
     SMOKE_MAP_HEAD_SHA256,
 )
-from mlcore.smoke_map import Backbone, SmokeMapNet, load_smoke_map, predict_map, smoke_map_status
+from mlcore.smoke_map import (
+    Backbone,
+    SmokeMapNet,
+    finish_map,
+    load_smoke_map,
+    predict_map,
+    smoke_map_status,
+    start_map,
+)
 from mlcore.weights import read_safetensors
 
 from . import tiny_smoke_map as tiny
@@ -89,6 +99,63 @@ def test_the_published_backbone_answers_like_the_original(reference):
     np.testing.assert_allclose(cls_token[0, ::4], reference['published/class token'], atol=1e-3)
 
 
+def turned_one_by_one(rows, cols, prefix):
+    """The attention as it was first written, for a grid of this size.
+
+    Queries and keys are turned one after the other, always in float32, and the prefix tokens, which have no
+    position, are cut off before and put back after it.
+    """
+    periods = 100.0 ** (2.0 * torch.arange(16, dtype=torch.float32) / 32)
+    y, x = (2.0 * torch.arange(0.5, n, dtype=torch.float32) / n - 1.0 for n in (rows, cols))
+    centres = torch.stack(torch.meshgrid(y, x, indexing='ij'), dim=-1).reshape(-1, 2, 1)
+    angles = (2.0 * math.pi * centres / periods).flatten(1).repeat(1, 2)
+
+    def turned(tokens):
+        patches = tokens[:, :, prefix:]
+        a, b = patches.chunk(2, dim=-1)
+        return torch.cat([tokens[:, :, :prefix],
+                          patches * angles.cos() + torch.cat([-b, a], dim=-1) * angles.sin()], dim=2)
+
+    def forward(self, x, *_rotary):
+        n, tokens, dim = x.shape
+        q, k, v = self.qkv(x).reshape(n, tokens, 3, dim // 64, 64).permute(2, 0, 3, 1, 4)
+        x = F.scaled_dot_product_attention(turned(q), turned(k), v)
+        return self.proj(x.transpose(1, 2).reshape(n, tokens, dim))
+
+    return forward
+
+
+@pytest.mark.parametrize('picture', tiny.PICTURES)
+@pytest.mark.parametrize('kind', tiny.BACKBONES)
+def test_queries_and_keys_turn_together_as_they_did_one_by_one(monkeypatch, kind, picture):
+    net, im = tiny_net(kind), tiny.picture(*tiny.PICTURES[picture])
+    seen = []
+    net.backbone.register_forward_hook(lambda _m, _a, out: seen.append((*out[0], out[1])))
+    p = predict_map(net, im, CPU)
+    rows, cols = p.shape
+    assert net.backbone.prefix == 5, 'the class token and four registers'
+    monkeypatch.setattr(smoke_map._Attention, 'forward', turned_one_by_one(rows, cols, net.backbone.prefix))
+    np.testing.assert_allclose(p, predict_map(net, im, CPU), atol=1e-5)
+    now, before = seen
+    torch.testing.assert_close(now, before, atol=1e-5, rtol=1e-5)
+    monkeypatch.setattr(smoke_map._Attention, 'forward', turned_one_by_one(cols, rows, net.backbone.prefix))
+    assert rows == cols or np.abs(p - predict_map(net, im, CPU)).max() > 1e-3, 'another grid would show'
+
+
+def test_the_angles_are_float32_whatever_the_network_works_in():
+    """In half precision they would be too coarse.  The last grid is kept, and serves that one alone."""
+    backbone = tiny_net('plain').backbone
+    full = backbone._rotary_on(6, 10, CPU, torch.float32)
+    half = backbone._rotary_on(6, 10, CPU, torch.half)
+    assert [table.dtype for table in half] == [torch.half] * 2
+    assert all(torch.equal(rough, fine.half()) for rough, fine in zip(half, full))
+    assert backbone._rotary_on(6, 10, CPU, torch.half) is half
+    upright = backbone._rotary_on(10, 6, CPU, torch.half)
+    assert upright[0].shape == half[0].shape and not torch.equal(upright[0], half[0]), 'as many patches, another grid'
+    backbone.prefix = 1
+    assert [table.shape[1] for table in backbone._rotary_on(6, 10, CPU, torch.half)] == [61, 61]
+
+
 def test_the_committed_head_is_the_pinned_one_and_fits_the_backbone():
     ok, reason = weights.PinnedFile('head', SMOKE_MAP_HEAD, SMOKE_MAP_HEAD_SHA256, '').status()
     assert ok, reason
@@ -108,6 +175,34 @@ def test_input_size_long_side_fixed_both_sides_whole_patches(height, width, expe
     assert net.input_size(height, width) == expected
     fitted = net.fit(np.zeros((height, width, 3), np.uint8))
     assert fitted.shape == (*expected, 3)
+    assert net.fit(fitted) is fitted
+
+
+@pytest.mark.parametrize('frame, photo, video', [
+    ((480, 854), (496, 896), (496, 896)), ((720, 1280), (496, 896), (496, 896)),
+    ((1080, 1920), (512, 896), (512, 896)), ((1920, 1080), (896, 512), (896, 512)),
+    ((500, 1000), (448, 896), (448, 896)),                                         # 2:1
+    ((480, 640), (672, 896), (576, 784)), ((640, 480), (896, 672), (784, 576)),    # one of 37 x 49 patches is too many
+    ((480, 648), (656, 896), (576, 784)),                                          # by its own shape, not 41 : 56
+    ((600, 1024), (528, 896), (512, 880)), ((1080, 1620), (592, 896), (544, 832)),
+    ((720, 1000), (640, 896), (576, 800)),                                         # 1,800 patches exactly
+    ((1000, 1000), (896, 896), (672, 672))])
+def test_a_frame_of_a_video_has_no_more_patches_than_a_wide_one(frame, photo, video):
+    """Squarer ones are made smaller for it.  A photo has as many as it ever had."""
+    net, picture = tiny_net('plain', side=896), np.zeros((*frame, 3), np.uint8)
+    assert (net.input_size(*frame), net.input_size(*frame, video=True)) == (photo, video)
+    assert (net.fit(picture).shape, net.fit(picture, video=True).shape) == ((*photo, 3), (*video, 3))
+    assert video[0] * video[1] <= smoke_map.VIDEO_PATCHES * 16 * 16
+
+
+def test_no_shape_of_video_has_too_many_patches_or_is_distorted():
+    """Each side is within one patch of what the shape of the frame asks for."""
+    net = tiny_net('plain', side=896)
+    for height, width in ((h, w) for h in range(90, 2000, 37) for w in range(90, 2000, 41)):
+        rows, cols = (side / 16 for side in net.input_size(height, width, video=True))
+        assert rows * cols <= smoke_map.VIDEO_PATCHES
+        scale = min(896 / max(height, width), (smoke_map.VIDEO_PATCHES * 256 / (height * width)) ** 0.5) / 16
+        assert max(abs(rows - height * scale), abs(cols - width * scale)) <= 1, (height, width)
 
 
 @pytest.mark.parametrize('height, width, how', [
@@ -314,6 +409,22 @@ def test_a_map_that_is_not_finite_is_an_error_not_a_clean_frame():
     net.heads[0].out[1].bias.fill_(float('nan'))
     with pytest.raises(FloatingPointError):
         predict_map(net, tiny.picture(96, 160), CPU)
+
+
+def test_a_map_can_be_started_now_and_finished_later():
+    net, first, second = tiny_net('plain'), tiny.picture(96, 160), tiny.picture(200, 330)
+    started = [start_map(net, net.fit(picture), CPU) for picture in (first, second)]
+    np.testing.assert_array_equal(finish_map(started[0]), predict_map(net, first, CPU))
+    np.testing.assert_array_equal(finish_map(started[1]), predict_map(net, second, CPU))
+
+
+@pytest.mark.parametrize('frame, photo, video', [((480, 640), (42, 56), (36, 49)), ((600, 1024), (33, 56), (32, 55))])
+def test_the_map_of_a_video_frame_is_made_on_the_smaller_picture(frame, photo, video):
+    net, im = tiny_net('plain', side=896), tiny.picture(*frame)
+    smaller = cv2.resize(im, (16 * video[1], 16 * video[0]), interpolation=cv2.INTER_LINEAR)
+    got = predict_map(net, im, CPU, video=True)
+    assert (predict_map(net, im, CPU).shape, got.shape) == (photo, video)
+    np.testing.assert_array_equal(got, finish_map(start_map(net, smaller, CPU)))
 
 
 def test_the_frame_is_not_changed_and_may_be_a_view():

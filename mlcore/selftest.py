@@ -239,6 +239,9 @@ def smoke_source_line(source: dict[str, Any] | None) -> str:
     stride = source.get("smoke_map_stride") or source.get("dbnet_stride") or 1
     every = "every sampled frame" if stride == 1 else "every other sampled frame, regions carried over"
     if source.get("status") == "smoke_map":
+        motion = source.get("motion_reader") or {}
+        every += (", corrected by the motion reader" if motion.get("used")
+                  else f"; motion reader not used: {motion.get('reason') or 'unknown reason'}")
         return f"smoke   : photos and videos -- smoke map (videos: on {every})"
     if source.get("status") == "dbnet_confirmed":
         instead = f" -- fallback: {source['reason']}" if source.get("reason") else ""

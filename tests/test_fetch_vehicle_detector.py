@@ -98,8 +98,10 @@ def test_it_runs_as_a_plain_script_from_anywhere(tmp_path):
     assert '--dest' in done.stdout
 
 
-def test_the_docker_build_fetches_it_and_no_local_copy_rides_along():
-    assert 'python tools/fetch_vehicle_detector.py' in (BACKEND / 'Dockerfile').read_text(encoding='utf-8')
+def test_the_docker_build_fetches_it_only_when_asked_and_no_local_copy_rides_along():
+    """The torch in the image has no GPU support, and there the pipeline leaves the detector out."""
+    dockerfile = (BACKEND / 'Dockerfile').read_text(encoding='utf-8')
+    assert 'ARG FETCH_SECOND_DETECTOR=0\n' in dockerfile and 'python tools/fetch_vehicle_detector.py' in dockerfile
     assert f'ml_assets/{NAME}*' in (BACKEND / '.dockerignore').read_text(encoding='utf-8')
 
 

@@ -17,6 +17,7 @@ import os
 import time
 import traceback
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -36,7 +37,14 @@ from .config import (
     device_string,
     empty_device_cache,
 )
-from .detector import SECOND_FOLLOW_FRAMES, SecondVehicleDetector, VehicleDetector, _same_vehicle
+from .detector import (
+    SECOND_EMPTY_LOOKS,
+    SECOND_FOLLOW_FRAMES,
+    SECOND_PAUSE_FRAMES,
+    SecondVehicleDetector,
+    VehicleDetector,
+    _same_vehicle,
+)
 from .intensity import (
     REFERENCE_FRAME_AREA,
     aggregate,
@@ -58,7 +66,17 @@ from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, l
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperTrack, HelperVehicles, resolve_helper_boxes
 from .smoke_unowned import FreeFrame, UnownedSmoke
-from .tracking import PersistenceRule, Track, VehicleTracker, frames_per_third, mean_strength, persistent_tracks
+from .threads import submit
+from .tracking import (
+    TRACK_IOU_THRESHOLD,
+    PersistenceRule,
+    Track,
+    VehicleTracker,
+    frames_per_third,
+    iou,
+    mean_strength,
+    persistent_tracks,
+)
 
 logger = logging.getLogger("asg.ml")
 
@@ -353,6 +371,10 @@ SMOKE_EXTRAS_LEFT_OUT = "left out on a machine without a GPU (smoke_extras_on_cp
 
 #: Annotated frames written to ``frames/``.
 MAX_ANNOTATED_FRAMES = 12
+#: Threads that draw and write them.  Each has one drawn frame in memory at a time, and needs several times as much
+#: while it draws: with twelve pictures the peak of a run is 1,312 MB in 4K and 632 MB in 1080p, instead of 936 and
+#: 587 MB with one after the other.
+ANNOTATING_THREADS = 3
 # Artifacts are written *during* the scan (so no video frame is retained after
 # it has been processed), which means the caps must be simple running budgets
 # rather than a global ranking.  Smoking vehicles get their own, larger budget
@@ -440,6 +462,11 @@ def _frame_interest(vehicles: Sequence[Mapping[str, Any]]) -> tuple[int, int, in
     return (worst, smoking, len(vehicles), round(confidence, 4))
 
 
+def _links_to_one(detection: Mapping[str, Any], vehicles: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether the tracker could take *detection* for one of *vehicles* on the sampled frame before or after it."""
+    return any(iou(detection["bbox"], vehicle["bbox"]) >= TRACK_IOU_THRESHOLD for vehicle in vehicles)
+
+
 class _FrameAnalyzer:
     """Holds the per-run models and turns one frame into vehicle records.
 
@@ -459,6 +486,11 @@ class _FrameAnalyzer:
         self.second_failure = ""
         #: The last sampled frame on which it added a vehicle; ``None``: none yet.
         self._second_own: int | None = None
+        #: The last sampled frame it looked at, what it saw there (its ``look``), and the boxes among that which
+        #: it added close beside another vehicle (:meth:`_second_vehicles`); ``None``: none yet.
+        self._second_look: tuple[int, Any, list[dict[str, int]]] | None = None
+        #: How many of its looks in a row added no vehicle.
+        self._second_empty = 0
         self.segmenter = SmokeSegmenter(config)
         #: The region source (smoke map or DB-Net); ``None`` keeps the shipped path.
         self.cver: Any = None
@@ -491,7 +523,7 @@ class _FrameAnalyzer:
             artifact matches what the model saw).
 
         Raises:
-            _SmokeMapFailed: The smoke map failed twice on this frame.
+            _SmokeMapFailed: The smoke map failed twice on this frame, by itself or with its motion reader.
         """
         # Counted before anything can fail, so a frame lost to an error does not
         # shift which later frames the region source runs on (stride 2).
@@ -593,23 +625,31 @@ class _FrameAnalyzer:
 
         It can fail e.g. when the GPU runs out of memory or its driver is reset.  The smoke map gets a second
         try on the frame.  After that the whole file is done again without it, because its vehicles, rule and
-        severity do not go together with those of another source.  DB-Net shares all three with the shipped
-        path, which takes over from this frame on.
+        severity do not go together with those of another source; or with the map alone, if one of the two
+        errors was the motion reader's.  DB-Net shares all three with the shipped path, which takes over from
+        this frame on.
         """
-        on_map = getattr(cver, "ends_the_pass", False)
-        steps = (["it gets a second try", "the whole file is analysed again with the next smoke source"] if on_map
-                 else ["the shipped exhaust-ROI path analyses this frame and the rest of the run"])
-        for step in steps:
+        on_map, reader_failure = getattr(cver, "ends_the_pass", False), ""
+        for last in (False, True) if on_map else (True,):
             try:
                 return self._ask_source(cver, raw, working, detections, weaker, seq)
             except Exception as exc:  # noqa: BLE001 - see above
                 failure = exc.error if isinstance(exc, _SmokeMapFailed) else type(exc).__name__
+                by_reader = isinstance(exc, _MotionReaderFailed)
+                reader_failure = failure if by_reader else reader_failure
+                step = ("the shipped exhaust-ROI path analyses this frame and the rest of the run" if not on_map
+                        else "it gets a second try" if not last
+                        else "the whole file is analysed again with " + (
+                            "the smoke map alone" if reader_failure else "the next smoke source"))
                 logger.warning("Smoke source (%s) failed on sampled frame %d (%s); %s.",
-                               getattr(cver, "label", "DB-Net"), seq, failure, step, exc_info=True)
+                               "the motion reader" if by_reader else getattr(cver, "label", "DB-Net"), seq, failure,
+                               step, exc_info=True)
             self._forget_frame()
             # Only here: inside the handler the error still holds on to the tensors of the failed run.
             if on_map:
                 empty_device_cache(self.config.torch_device())
+        if reader_failure:
+            raise _MotionReaderFailed(reader_failure)
         if on_map:
             raise _SmokeMapFailed(failure)
         self.cver, self.cver_failure = None, failure
@@ -622,14 +662,20 @@ class _FrameAnalyzer:
         The second vehicle detector is asked first, on a frame whose map has a region and on the
         SECOND_FOLLOW_FRAMES sampled frames after one on which it added a vehicle.  Without the latter a
         vehicle that only it sees would be there on frames with smoke alone: all its rows would have smoke
-        and follow one another.  Its boxes join *detections*, and the helper boxes of *weaker* that double
-        one of them leave it; at a vehicle threshold above the default, its boxes under it join *weaker* (both
-        lists are changed in place).  On a second try it finds those it added already, so it adds nothing twice.
+        and follow one another.  Of two such frames in a row it looks at the first alone, and what it saw
+        there serves on both (:meth:`_second_vehicles`).  Once SECOND_EMPTY_LOOKS looks in a row have added
+        nothing it pauses: a region is no reason to ask it then on the SECOND_PAUSE_FRAMES sampled frames
+        after a look, whose boxes do not serve again either.
+
+        Its boxes join *detections*, and the helper boxes of *weaker* that double one of them leave it; at a
+        vehicle threshold above the default, its boxes under it join *weaker* (both lists are changed in
+        place).  On a second try it finds those it added already, so it adds nothing twice.
         """
         if getattr(self, "second", None) is not None:
             region = cver.has_regions(raw, working, seq)        # the map of the frame is made first
-            last = getattr(self, "_second_own", None)
-            if region or last is not None and seq - last <= SECOND_FOLLOW_FRAMES:
+            follows = self._second_own is not None and seq - self._second_own <= SECOND_FOLLOW_FRAMES
+            pauses = self._second_empty >= SECOND_EMPTY_LOOKS and seq - self._second_look[0] <= SECOND_PAUSE_FRAMES
+            if follows or region and not pauses:
                 found, below = self._second_vehicles(working, detections, weaker, seq)
                 if found or below:
                     self._second_own = seq
@@ -654,14 +700,43 @@ class _FrameAnalyzer:
 
     def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]], weaker: list[dict[str, Any]],
                          seq: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """What the second detector adds; after a failure it is not asked again in this run."""
+        """What the second detector adds; after a failure it is not asked again in this run.
+
+        It never looks at two sampled frames in a row: on the one after a look, what it saw there is
+        compared with that frame's own vehicles.  So it looks at half as many, and the alarms of the
+        practice clips were as good.  A second try on a frame does not look again either.
+
+        A vehicle that drives has left its box by then.  Were both listed, the old box would take its
+        track and the vehicle begin another one, every other frame: no track would be long enough for an
+        alarm.  So a box that the tracker could link to a vehicle of this frame is left out, unless it
+        overlapped another vehicle as much where the detector looked, one of the first detector or of its own:
+        then these are two vehicles close together.  The same goes for its helper boxes and those of this frame,
+        except that for them only the first detector's boxes count as neighbours.
+
+        The price: a vehicle that only this detector knows is seen on every other frame.  One that moves
+        by more than about a quarter of its width per sampled frame can fall into several short tracks,
+        and as an empty answer serves twice too, one missed look counts as two missed frames.
+        """
+        looked_at, seen, beside = self._second_look or (None, None, [])
+        looks = looked_at is None or seq - looked_at > 1
         try:
-            found = self.second.find(working, detections, weaker)
+            if looks:
+                seen = self.second.look(working)
+            else:
+                seen = [(score, d) for score, d in seen if d["bbox"] in beside or not _links_to_one(d, detections)]
+            if seen is not None:
+                found, below = self.second.compare(seen, detections, weaker)
+                if looks:
+                    self._second_empty = 0 if found or below else self._second_empty + 1
+                    beside = [dict(d["bbox"]) for d in found
+                              if _links_to_one(d, [*detections, *(o for o in found if o is not d)])]
+                    beside += [dict(d["bbox"]) for d in below if _links_to_one(d, [*detections, *weaker])]
+                    self._second_look = seq, seen, beside
+                else:
+                    below = [d for d in below if d["bbox"] in beside or not _links_to_one(d, weaker)]
+                return found, below
         except Exception:  # noqa: BLE001 - it must never fail a run
             logger.debug("Second vehicle detector", exc_info=True)
-            found = None
-        if found is not None:
-            return found
         self.second = None
         self.second_failure = (f"it failed on sampled frame {seq + 1}; that frame and the rest used the first "
                                "detector alone")
@@ -732,18 +807,19 @@ def analyze_media(
     # A video that yields a single frame is analysed like a photo, and the probe can
     # get the number of frames wrong.  "probe": trust it; "no_probe": the probe said
     # one frame but more came (redo as a video); "still": a video run yielded one
-    # frame (redo as a photo).  At most two redos, and one more when the smoke map
-    # failed: from then on the file is analysed as if there were no map.
-    mode, map_failure = _GATE_BY_PROBE, None
+    # frame (redo as a photo).  At most two redos, and one more each when the motion
+    # reader and when the smoke map failed: from then on the file is analysed as if
+    # there were none.
+    mode, failures = _GATE_BY_PROBE, {}
     while True:
         try:
-            return _analyze_media(media_path, output_dir, config, progress, started, mode, map_failure)
+            return _analyze_media(media_path, output_dir, config, progress, started, mode, failures)
         except _SingleFrameRerun:
             mode = _GATE_STILL
         except _MultiFrameRerun:
             mode = _GATE_IGNORE_PROBE
         except _SmokeMapFailed as failed:
-            map_failure = (failed.error, failed.frame_index)
+            failures[failed.part] = (failed.error, failed.frame_index)
 
 
 _GATE_BY_PROBE, _GATE_IGNORE_PROBE, _GATE_STILL = "probe", "no_probe", "still"
@@ -760,12 +836,26 @@ class _MultiFrameRerun(Exception):
 class _SmokeMapFailed(Exception):
     """Internal: the smoke map failed on a frame; redo the file with the next smoke source."""
 
+    #: What the passes that follow have to do without.
+    part = "smoke_map"
+
     def __init__(self, error: str) -> None:
         super().__init__(error)
         #: Exception class name of what went wrong.
         self.error = error
         #: The frame of the file it happened on.
         self.frame_index = 0
+
+
+class _MotionReaderFailed(_SmokeMapFailed):
+    """Internal: not the smoke map failed but what corrects it; redo the file with the map alone."""
+
+    part = "motion_reader"
+
+
+#: What failed in an earlier pass over the file and is not to be used again:
+#: ``{part of _SmokeMapFailed: (error, frame of the file)}``.
+_Failures = Mapping[str, tuple[str, int]]
 
 
 class _MonotonicProgress:
@@ -791,12 +881,11 @@ def _analyze_media(
     progress_cb: ProgressCallback | None,
     started: float,
     gate_mode: str,
-    map_failure: tuple[str, int] | None = None,
+    failures: _Failures,
 ) -> dict[str, Any]:
     """One pass over the media for :func:`analyze_media`.
 
-    *gate_mode* is one of the ``_GATE_*`` modes above; *map_failure*, ``(error, frame)``, says that the
-    smoke map failed in an earlier pass and is not to be used.
+    *gate_mode* is one of the ``_GATE_*`` modes above; *failures* is what failed in the passes before.
     """
     cfg = (config or MLConfig()).validate()
 
@@ -859,9 +948,11 @@ def _analyze_media(
         planned = None
     else:
         planned = _planned_frames(probe, cfg)
-    smoke_gate = _smoke_gate(cfg, kind, planned, map_failure)
+    smoke_gate = _smoke_gate(cfg, kind, planned, failures)
     if smoke_gate.status == SMOKE_STATUS_MAP:
         _use_smoke_map(analyzer, smoke_gate)
+        if smoke_gate.motion is not None:
+            frames = smoke_gate.motion.follow(frames)      # hands each on once it knows what comes after it
     elif smoke_gate.ready:
         _use_dbnet(analyzer, cfg, smoke_gate)
     cver_failure: tuple[str, int, int] | None = None
@@ -909,6 +1000,8 @@ def _analyze_media(
 
     def discard_pass() -> None:
         """Delete the files written so far, before the media is done again from the start."""
+        if smoke_gate.motion is not None:
+            frames.close()      # with the frames it has read ahead
         _remove_written_artifacts(all_vehicles + unidentified, out_root)
         if helper_vehicles is not None:
             _remove_written_artifacts(helper_vehicles.records(), out_root)
@@ -1028,22 +1121,20 @@ def _analyze_media(
         del raw_frame, working, vehicles, shown, lone
 
     # One frame is judged differently from several: DB-Net confirmation is multi-frame
-    # evidence, and the smoke map can have other thresholds for a single look.  So the
-    # source must fit the number of frames the video actually yielded, whatever the
+    # evidence, and the smoke map has other thresholds and another size for a single look.
+    # So the source must fit the number of frames the video actually yielded, whatever the
     # probe said:
     # - set up for several frames but only one came: redo as a photo;
     # - the probe said one frame but more came: redo without trusting the probe;
     # - no frame at all: nothing ran, and the result says so.
-    # With the smoke map a redo is only needed when its thresholds differ or it has a
-    # second vehicle detector for videos (else one_frame is None).
     probe_single = smoke_gate.status == SMOKE_STATUS_STILL and kind != "image"
-    unfit = (smoke_gate.one_frame is False and frames_processed == 1
-             or smoke_gate.one_frame is True and frames_processed > 1 and gate_mode == _GATE_BY_PROBE)
+    unfit = (not smoke_gate.one_frame and frames_processed == 1
+             or smoke_gate.one_frame and frames_processed > 1 and gate_mode == _GATE_BY_PROBE)
     if smoke_gate.ready and unfit:
         discard_pass()
         raise _SingleFrameRerun if frames_processed == 1 else _MultiFrameRerun
     if probe_single and gate_mode == _GATE_BY_PROBE and frames_processed > 1:
-        unprobed = _smoke_gate(cfg, kind, None, map_failure)
+        unprobed = _smoke_gate(cfg, kind, None, failures)
         if unprobed.ready:
             discard_pass()
             raise _MultiFrameRerun
@@ -1051,7 +1142,7 @@ def _analyze_media(
         # the shipped result stands; only the label changes to the real reason.
         smoke_gate = unprobed
         probe_single = False
-    smoke_detector = _smoke_detector_result(analyzer, smoke_gate, cver_failure, map_failure, frames_processed)
+    smoke_detector = _smoke_detector_result(analyzer, smoke_gate, cver_failure, failures, frames_processed)
     if (smoke_gate.ready or probe_single) and frames_processed == 0:
         smoke_gate = _SmokeGate(SMOKE_STATUS_FALLBACK,
                                 SMOKE_REASON_NO_PICTURE if kind == "image" else SMOKE_REASON_NO_FRAMES,
@@ -1191,52 +1282,23 @@ def _analyze_media(
     elif transient or discarded_regions:
         best_frames.sort(key=lambda item: (_frame_interest(item[4]), -item[1]), reverse=True)
 
-    annotated_paths: list[str] = []
-    preview_path: str | None = None
-    for _interest, frame_index, frame_timestamp, frame_bgr, drawable in best_frames:
-        try:
-            if on_map:
-                annotated = draw_findings(
-                    frame_bgr,
-                    findings(drawable, names),
-                    stamp=f"frame {frame_index}  |  t={frame_timestamp:.2f}s" if kind == "video" else None,
-                    mask_threshold=cfg.mask_threshold,
-                )
-            else:
-                annotated = draw(
-                    frame_bgr,
-                    drawable,
-                    frame_number=frame_index,
-                    timestamp=frame_timestamp if kind == "video" else None,
-                    mask_threshold=cfg.mask_threshold,
-                )
-        except Exception as exc:  # noqa: BLE001 - a failed overlay must not lose the run
-            logger.warning("Annotation failed for frame %s: %s", frame_index, exc)
-            continue
-        target = out_root / "frames" / f"frame_{frame_index:06d}.jpg"
-        try:
-            save_frame(annotated, target)
-        except OSError as exc:
-            logger.warning("Could not write annotated frame %s: %s", target, exc)
-            del annotated
-            continue
-        rel = _relative(target, out_root)
-        annotated_paths.append(rel)
-        # `best_frames` is sorted worst-severity-first, so the first frame
-        # written is the highest-severity one; with no smoke anywhere the sort
-        # key degrades to "most vehicles", the required fallback.  Keyed on
-        # "nothing written yet" rather than on rank so that a frame that fails
-        # to encode hands the preview to the next best one instead of leaving
-        # a run with detections and no preview at all.
-        if preview_path is None:
-            preview_path = rel
-            try:
-                preview_target = out_root / "preview.jpg"
-                save_frame(annotated, preview_target)
-                preview_path = _relative(preview_target, out_root)
-            except OSError as exc:
-                logger.warning("Could not write preview: %s", exc)
-        del annotated
+    def annotated(frame_index: int, seconds: float, frame: np.ndarray, drawable: list[dict[str, Any]]) -> np.ndarray:
+        if on_map:
+            return draw_findings(
+                frame,
+                findings(drawable, names),
+                stamp=f"frame {frame_index}  |  t={seconds:.2f}s" if kind == "video" else None,
+                mask_threshold=cfg.mask_threshold,
+            )
+        return draw(
+            frame,
+            drawable,
+            frame_number=frame_index,
+            timestamp=seconds if kind == "video" else None,
+            mask_threshold=cfg.mask_threshold,
+        )
+
+    annotated_paths, preview_path = _write_annotated(best_frames, annotated, out_root)
 
     elapsed = time.time() - started
     helper_failure = getattr(analyzer, "helper_failure", None)
@@ -1736,6 +1798,12 @@ SMOKE_REASON_SINGLE_FRAME = ("video with a single sampled frame: SmokeUNet exhau
 SMOKE_REASON_OFF = "smoke_source is 'unet': SmokeUNet exhaust-ROI path for all media"
 #: Followed by why: the end of the reason of a run that should have used the smoke map and could not.
 SMOKE_REASON_NO_MAP = "smoke map not used: "
+#: Why the smoke map is not corrected by what moves (mlcore.smoke_motion).  Where it is not meant to be:
+MOTION_REASON_ONE_FRAME = "a single frame has no motion"
+MOTION_REASON_OFF = "switched off"
+MOTION_REASONS_BY_DESIGN = (MOTION_REASON_ONE_FRAME, MOTION_REASON_OFF, SMOKE_EXTRAS_LEFT_OUT)
+#: Where it is, and the reader failed (or :func:`mlcore.smoke_motion.load_motion_reader` says why there is none):
+MOTION_REASON_FAILED = "failed during the run ({}) at frame {}, twice"
 
 
 @dataclass(frozen=True)
@@ -1751,11 +1819,14 @@ class _SmokeGate:
     detector: str | None = None
     #: The run uses helper boxes; never on the shipped path.
     helper_boxes: bool = False
-    #: Set up for a single frame (``True``) or for several (``False``); ``None``: the same for both.
-    one_frame: bool | None = False
+    #: Set up for a single frame (``True``) or for several (``False``).
+    one_frame: bool = False
     #: The smoke map's analyser for this media.  Made with the gate, so that an error in
     #: it picks the next source instead of ending the analysis.
     source: Any = None
+    #: What corrects the map from the frames around each frame (mlcore.smoke_motion.VideoMotion), or why nothing does.
+    motion: Any = None
+    motion_reason: str = ""
     #: The smoke map's vehicle detector; ``None``: the run's own (``MLConfig.yolo_weights``).
     vehicle_detector: VehicleDetector | None = None
     #: Why the smoke map runs with the run's own detector although it has another one.
@@ -1775,7 +1846,9 @@ class _SmokeGate:
     def as_result(self) -> dict[str, Any]:
         if self.status == SMOKE_STATUS_MAP:
             result = {"status": self.status, "detector": "dinov3_smoke_map", "reason": self.reason,
-                      "dbnet_stride": None, "smoke_map_stride": self.stride}
+                      "dbnet_stride": None, "smoke_map_stride": self.stride,
+                      "motion_reader": {"used": self.motion is not None, "reason": self.motion_reason,
+                                        **(self.motion.counts if self.motion is not None else {})}}
             if self.second_wanted:
                 second = self.second_detector
                 result["second_vehicle_detector"] = Path(second.weights).name if second is not None else None
@@ -1791,23 +1864,23 @@ class _SmokeGate:
 
 
 def _smoke_gate(cfg: MLConfig, kind: str, planned_frames: int | None = None,
-                map_failure: tuple[str, int] | None = None) -> _SmokeGate:
+                failures: _Failures | None = None) -> _SmokeGate:
     """Decide the smoke source for one media; loads its network once per process.  Never raises.
 
     *planned_frames* is how many frames the video will yield (``None``: unknown);
-    one or fewer is treated like a photo.  *map_failure*, ``(error, frame)``: the smoke
-    map has already failed on this media.
+    one or fewer is treated like a photo.  *failures*: what has already failed on this media.
     """
+    failures = failures or {}
     if cfg.smoke_source == SMOKE_SOURCE_MAP:
-        if map_failure is None:
+        if "smoke_map" not in failures:
             gate = _smoke_map_gate(cfg, kind == "image" or (planned_frames is not None and planned_frames <= 1),
-                                   video=kind != "image")
+                                   failures)
             if gate.ready:
                 return gate
             why = gate.reason
         else:
             why = "it failed during the run ({}) at frame {}, twice; the whole file was analysed again".format(
-                *map_failure)
+                *failures["smoke_map"])
         instead = _smoke_gate(replace(cfg, smoke_source=SMOKE_SOURCE_CVER), kind, planned_frames)
         return replace(instead, reason="; ".join(filter(None, (instead.reason, SMOKE_REASON_NO_MAP + why))),
                        missing=("smoke_map", *instead.missing))
@@ -1852,12 +1925,17 @@ def _room_for_helpers(cfg: MLConfig) -> bool:
     return cfg.smoke_helper_min_conf < cfg.conf_threshold
 
 
-def _smoke_map_gate(cfg: MLConfig, one_frame: bool, video: bool) -> _SmokeGate:
-    """The smoke map if its weights verify and load, else a gate that is not ready and says why."""
+def _smoke_map_gate(cfg: MLConfig, one_frame: bool, failures: _Failures) -> _SmokeGate:
+    """The smoke map if its weights verify and load, else a gate that is not ready and says why.
+
+    A video of one sampled frame is a photo here (*one_frame*): there is nothing to follow or to count, so it is
+    judged by a photo's thresholds, and those go with the full size of the map.
+    """
     try:
         from .smoke_cver import resolve_stride  # noqa: PLC0415
         from .smoke_map import load_smoke_map, predict_map  # noqa: PLC0415
         from .smoke_map_source import MapSource  # noqa: PLC0415
+        from .smoke_motion import ReaderFailed  # noqa: PLC0415
 
         device = cfg.torch_device()
         net, reason = load_smoke_map(cfg.smoke_map_backbone, cfg.smoke_map_head, device)
@@ -1865,32 +1943,55 @@ def _smoke_map_gate(cfg: MLConfig, one_frame: bool, video: bool) -> _SmokeGate:
             logger.info("Smoke map unavailable, next smoke source: %s", reason)
             return _SmokeGate(SMOKE_STATUS_FALLBACK, reason)
 
+        stride = resolve_stride(cfg.smoke_map_stride, device)
+        motion, motion_reason = _video_motion(cfg, net, device, stride, one_frame, failures)
+
         def grid_fn(raw: np.ndarray) -> np.ndarray:
             try:
-                return predict_map(net, raw, device)
+                if motion is None:
+                    return predict_map(net, raw, device, video=not one_frame)
+                return motion.correct(lambda: predict_map(net, raw, device, video=True))
+            except ReaderFailed as exc:
+                raise _MotionReaderFailed(type(exc.__cause__).__name__) from exc
             except Exception as exc:  # noqa: BLE001 - whoever asked for the map, the map failed
                 raise _SmokeMapFailed(type(exc).__name__) from exc
 
-        stride = resolve_stride(cfg.smoke_map_stride, device)
-        # Smoke without a vehicle is judged on one look in a photo and over time in a video.
-        same = (cfg.smoke_map_regions(True) == cfg.smoke_map_regions(False)
-                and cfg.smoke_map_unowned_min_strength <= 0)
         vehicle_detector, vehicle_detector_reason = _smoke_map_vehicle_detector(cfg)
-        # A video of one sampled frame is a photo here too: there is nothing to follow or to count.
-        second_wanted = video and not one_frame and bool(cfg.smoke_map_second_weights)
-        # A video that yields another number of frames than planned is then done again for it as well.
-        same = same and not (video and cfg.smoke_map_second_weights)
+        second_wanted = not one_frame and bool(cfg.smoke_map_second_weights)
         second, second_reason = _second_vehicle_detector(cfg) if second_wanted else (None, "")
         return _SmokeGate(SMOKE_STATUS_MAP, "", stride, device_string(device), grid_fn,
                           helper_boxes=cfg.smoke_helper_boxes != "off" and _room_for_helpers(cfg),
-                          one_frame=None if same else one_frame,
-                          source=MapSource(cfg, grid_fn, stride, one_frame),
+                          one_frame=one_frame,
+                          source=MapSource(cfg, grid_fn, stride, one_frame, corrected=motion is not None),
+                          motion=motion, motion_reason=motion_reason,
                           vehicle_detector=vehicle_detector,
                           vehicle_detector_reason=vehicle_detector_reason,
                           second_wanted=second_wanted, second_detector=second, second_reason=second_reason)
     except Exception as exc:  # noqa: BLE001 - the next source must still run
         logger.warning("Smoke map check failed; using the next smoke source.", exc_info=True)
         return _SmokeGate(SMOKE_STATUS_FALLBACK, f"smoke map check failed ({type(exc).__name__})")
+
+
+def _video_motion(cfg: MLConfig, net: Any, device: Any, stride: int, one_frame: bool,
+                  failures: _Failures) -> tuple[Any, str]:
+    """What corrects the smoke map *net* in one video (``mlcore.smoke_motion.VideoMotion``), or ``(None, why not)``."""
+    from .smoke_motion import VideoMotion, load_motion_reader  # noqa: PLC0415
+
+    if one_frame:
+        return None, MOTION_REASON_ONE_FRAME
+    if not cfg.smoke_motion or not cfg.smoke_extras_on_cpu and device.type == "cpu":
+        reason = SMOKE_EXTRAS_LEFT_OUT if cfg.smoke_motion else MOTION_REASON_OFF
+        logger.info("Motion reader %s.", reason)
+        return None, reason
+    if "motion_reader" in failures:
+        return None, MOTION_REASON_FAILED.format(*failures["motion_reader"])
+    reader, reason = load_motion_reader(cfg.smoke_motion_weights, net, device)
+    if reader is None:
+        logger.warning("Motion reader not used: %s; the smoke map works without it.", reason)
+        return None, reason
+    # Where every sampled frame has a map, with a vehicle or without, a GPU can start on the next one early.
+    early = stride == 1 and cfg.smoke_map_lines(True)[1] > 0 and device.type != "cpu"
+    return VideoMotion(reader, cfg.smoke_motion_min_map, early), ""
 
 
 def _smoke_map_vehicle_detector(cfg: MLConfig) -> tuple[VehicleDetector | None, str]:
@@ -1919,20 +2020,23 @@ def _persistence_rule(cfg: MLConfig, gate: _SmokeGate) -> PersistenceRule:
             math.floor(frames * closer + 0.5) for frames in (
                 cfg.smoke_map_strength_frames, cfg.smoke_map_window_rows,
                 cfg.smoke_map_puff_hits, cfg.smoke_map_puff_run))
+        # A frame without a map has the strength of the one before: at stride 2 as many maps are twice the frames.
         return PersistenceRule(cfg.smoke_map_min_hits, cfg.smoke_map_min_run, cfg.smoke_map_min_fraction,
-                               cfg.moved_by_sensitivity(cfg.smoke_map_min_strength), strength_frames, window_rows,
-                               puff_hits, puff_run)
+                               cfg.smoke_map_lines(gate.motion is not None)[0],
+                               strength_frames * (gate.stride or 1), window_rows, puff_hits, puff_run)
     return PersistenceRule(MIN_SMOKE_TRACK_HITS, MIN_SMOKE_TRACK_RUN, MIN_SMOKE_TRACK_FRACTION)
 
 
 def _unowned_smoke(cfg: MLConfig, gate: _SmokeGate, fps: float | None) -> UnownedSmoke | None:
     """The collector of smoke without a vehicle for a video of *fps* frames a second; ``None``: it is not looked for."""
-    if gate.status != SMOKE_STATUS_MAP or cfg.smoke_map_unowned_min_strength <= 0:
+    line = cfg.smoke_map_lines(gate.motion is not None)[1]
+    if gate.status != SMOKE_STATUS_MAP or line <= 0:
         return None
-    # Its strength is taken over more frames where they lie closer; UnownedSmoke asks no window.
+    # Its strength is taken over more frames where they lie closer, and over as many maps at every stride as a
+    # vehicle's; UnownedSmoke asks no window.
     rule = _persistence_rule(cfg, gate)._replace(
-        min_strength=cfg.moved_by_sensitivity(cfg.smoke_map_unowned_min_strength),
-        strength_frames=cfg.smoke_map_strength_frames * frames_per_third(fps, cfg.frame_sample_rate))
+        min_strength=line, strength_frames=(cfg.smoke_map_strength_frames * (gate.stride or 1)
+                                            * frames_per_third(fps, cfg.frame_sample_rate)))
     return UnownedSmoke(rule, MAX_ANNOTATED_FRAMES)
 
 
@@ -2033,9 +2137,9 @@ def _smoke_source_result(gate: _SmokeGate, failure: tuple[str, int, int] | None,
 
 
 def _smoke_detector_result(analyzer: Any, gate: _SmokeGate, dbnet_failure: tuple[str, int, int] | None,
-                           map_failure: tuple[str, int] | None, frames: int) -> dict[str, Any]:
+                           failures: _Failures, frames: int) -> dict[str, Any]:
     """``result["smoke_detector"]`` of a pass over *frames* frames that *gate* set up; see :mod:`mlcore.run_notes`."""
-    better = {name: name == "smoke_map" and map_failure is not None for name in gate.missing}
+    better = {name: name in failures for name in gate.missing}
     if gate.status == SMOKE_STATUS_MAP:
         source = "smoke_map"
     elif gate.ready and dbnet_failure is None:
@@ -2049,7 +2153,8 @@ def _smoke_detector_result(analyzer: Any, gate: _SmokeGate, dbnet_failure: tuple
     finder = getattr(analyzer, "detector", None)
     return run_notes.smoke_detector(source, better, frames=frames,
                                     vehicle_failures=(getattr(finder, "failed", 0), getattr(finder, "asked", 0)),
-                                    smaller_vehicle_detector=bool(gate.vehicle_detector_reason))
+                                    smaller_vehicle_detector=bool(gate.vehicle_detector_reason),
+                                    motion_reader_missing=gate.motion_reason not in ("", *MOTION_REASONS_BY_DESIGN))
 
 
 def _vehicle_detector_result(cfg: MLConfig, gate: _SmokeGate) -> dict[str, Any]:
@@ -2398,6 +2503,61 @@ class _ArtifactBudget:
         self.clean_crops = 0
 
 
+def _write_annotated(best_frames: Sequence[tuple[Any, ...]], annotated: Callable[..., np.ndarray],
+                     out_root: Path) -> tuple[list[str], str | None]:
+    """Draw each of *best_frames* with *annotated* and write it: ``(annotated_frames, preview_path)``.
+
+    On a few threads, because OpenCV does nearly all of it and the frames do not depend on each other.  The
+    files, their order and the warnings are those of one frame after the other.
+    """
+    def write(entry: tuple[Any, ...], before: Sequence[Future]) -> tuple[str | None, str | None, tuple[Any, ...]]:
+        """The path of the frame, that of the preview if it is the one for it, and what the log has to say.
+
+        That has the text of an error: the error itself would hold on to the picture.
+        """
+        _interest, frame_index, *shown = entry
+        try:
+            picture = annotated(frame_index, *shown)
+        except Exception as exc:  # noqa: BLE001 - a failed overlay must not lose the run
+            return None, None, ("Annotation failed for frame %s: %s", frame_index, str(exc))
+        target = out_root / "frames" / f"frame_{frame_index:06d}.jpg"
+        try:
+            save_frame(picture, target)
+        except OSError as exc:
+            return None, None, ("Could not write annotated frame %s: %s", target, str(exc))
+        rel = _relative(target, out_root)
+        # `best_frames` is sorted worst-severity-first, so the first frame
+        # written is the highest-severity one; with no smoke anywhere the sort
+        # key degrades to "most vehicles", the required fallback.  Keyed on
+        # "none before it was written" rather than on rank so that a frame that
+        # fails to encode hands the preview to the next best one instead of
+        # leaving a run with detections and no preview at all.  The frames before
+        # it were begun earlier, so waiting for them here cannot block the pool.
+        if any(earlier.result()[0] for earlier in before):
+            return rel, None, ()
+        preview_target = out_root / "preview.jpg"
+        try:
+            save_frame(picture, preview_target)
+        except OSError as exc:
+            return rel, rel, ("Could not write preview: %s", str(exc))
+        return rel, _relative(preview_target, out_root), ()
+
+    jobs: list[Future] = []
+    with ThreadPoolExecutor(ANNOTATING_THREADS, thread_name_prefix="asg-annotate") as pool:
+        for entry in best_frames:
+            jobs.append(submit(pool, write, entry, tuple(jobs)))
+    paths: list[str] = []
+    preview_path: str | None = None
+    for job in jobs:
+        rel, preview, problem = job.result()
+        if problem:
+            logger.warning(*problem)
+        if rel is not None:
+            paths.append(rel)
+        preview_path = preview_path or preview
+    return paths, preview_path
+
+
 def _write_vehicle_artifacts(
     record: dict[str, Any],
     detection: Mapping[str, Any],
@@ -2499,9 +2659,43 @@ def _mask_box(detection: Mapping[str, Any], mask_u8: np.ndarray, frame: np.ndarr
         return None
 
 
-def warmup(config: MLConfig | None = None) -> dict[str, Any]:
-    """Preload the detector and segmenter so the first request is not slow.
+#: Height and width of the usual videos: lying, standing (1080p and 720p, whose maps are not equally wide), and
+#: 4:3.  The map's own warm-up has the size of lying 720p.
+_USUAL_SHAPES = ((1080, 1920), (1920, 1080), (1280, 720), (960, 1280))
 
+
+def _warm_up_for_videos(cfg: MLConfig, gate: _SmokeGate, detector: VehicleDetector) -> None:
+    """On a GPU, send a blank frame of every usual shape through the networks of a video on the smoke map.
+
+    The first frame of a new shape costs a GPU 150 to 350 ms, once per process, because the networks are set
+    up for that shape.  A processor has no such set-up, and would take seconds.
+    """
+    device = cfg.torch_device()
+    if gate.status != SMOKE_STATUS_MAP or device.type == "cpu":
+        return
+    from .smoke_map import load_smoke_map, predict_map  # noqa: PLC0415
+
+    net, _reason = load_smoke_map(cfg.smoke_map_backbone, cfg.smoke_map_head, device)       # the one of the gate
+    for h, w in _USUAL_SHAPES:
+        blank = np.zeros((h, w, 3), np.uint8)
+        try:
+            detector.detect(blank)
+            if gate.second_detector is not None:
+                gate.second_detector.look(blank)
+            grid = predict_map(net, blank, device, video=True)
+            if gate.motion is not None:
+                gate.motion.reader.warm_up(grid, h, w)
+            continue
+        except Exception as exc:  # noqa: BLE001 - a run deals with its own errors
+            logger.warning("Warmup for frames of %d x %d failed: %s", w, h, exc)
+        # Only here: inside the handler the error still holds on to the tensors of the failed run.
+        empty_device_cache(device)
+
+
+def warmup(config: MLConfig | None = None) -> dict[str, Any]:
+    """Load the networks and run each of them, so that the first request is not slow.
+
+    On a GPU those of a video see a frame of every usual shape (:func:`_warm_up_for_videos`).
     Call this once from the worker's startup hook.
 
     Args:
@@ -2517,9 +2711,11 @@ def warmup(config: MLConfig | None = None) -> dict[str, Any]:
     segmenter = SmokeSegmenter(cfg)
     segmenter_ready = segmenter.warmup()
     smoke_gate = _smoke_gate(cfg, "video")  # loads and warms the smoke map, or DB-Net in its place
-    detector_ready = (smoke_gate.vehicle_detector or VehicleDetector(cfg)).warmup()
+    detector = smoke_gate.vehicle_detector or VehicleDetector(cfg)
+    detector_ready = detector.warmup()
     if smoke_gate.second_detector is not None:
         smoke_gate.second_detector.warmup()
+    _warm_up_for_videos(cfg, smoke_gate, detector)
 
     info = {
         "device": device_string(cfg.torch_device()),
