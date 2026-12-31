@@ -477,8 +477,8 @@ mlcore.selftest`, or `python -m mlcore.selftest --json` for the full raw
 result dicts.
 
 The two sources with a network for the whole frame are slower: DB-Net + SmokeUNet
-reaches 8.7–11.6 processed frames/s on the same machine. The smoke map has not been
-timed on an idle machine yet.
+reaches 8.7–11.6 processed frames/s on the same machine. The smoke map's frames a
+second are in the passage "Speed" of the backend's `README.md`.
 
 ## The `sysconfig` collision
 
