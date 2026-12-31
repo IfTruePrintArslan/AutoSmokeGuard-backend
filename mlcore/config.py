@@ -311,8 +311,8 @@ class MLConfig:
     smoke_map_second_weights: str | None = None
     smoke_map_second_conf: float = 0.25
     #: On a machine without a GPU the second vehicle detector and the motion reader are left out, because
-    #: with them a video takes longer there: about twice as long when it was timed, before the detector's
-    #: boxes served twice and the reader rested.  ``True``: they run there too.
+    #: with them a video takes longer there: 4.9 to 6.7 sampled frames a second with them and 6.4 to 6.8
+    #: without, in the self-test on the processor of an M4 MacBook Air.  ``True``: they run there too.
     #: ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
     smoke_extras_on_cpu: bool = False
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
@@ -369,6 +369,12 @@ class MLConfig:
     #: reader's file, and another one (``SMOKE_MOTION_SHA256``) needs others.
     smoke_motion_min_strength: float = 0.84
     smoke_motion_unowned_min_strength: float = 0.87
+    #: Smoke whose owner changes from frame to frame: behind the motion reader only, and only in a video in
+    #: which nothing else raised an alarm, the regions of the map are joined over time whoever owns them, and
+    #: what has this strength is reported like smoke without a vehicle, with its hits and run
+    #: (:mod:`mlcore.smoke_unowned`).  Moved by ``mask_threshold`` like the two above.  0: off.  Chosen with
+    #: the reader's file as those two were: another one needs another line.
+    smoke_motion_any_owner_min_strength: float = 0.95
     #: Whether it counts on every frame, or only on frames without a vehicle in view.
     smoke_map_unowned_every_frame: bool = True
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
@@ -547,6 +553,7 @@ class MLConfig:
                             ("smoke_map_photo_unowned_threshold", 0.0), ("smoke_map_min_strength", 0.0),
                             ("smoke_map_unowned_min_strength", 0.0), ("smoke_motion_min_strength", 0.0),
                             ("smoke_motion_unowned_min_strength", 0.0), ("smoke_motion_min_map", 0.0),
+                            ("smoke_motion_any_owner_min_strength", 0.0),
                             ("smoke_map_part_threshold", 0.0)):
             setattr(self, name, float(min(max(getattr(self, name), least), 0.999)))
         # Above the region threshold a region would be in no part, and the motion reader would not see its map.

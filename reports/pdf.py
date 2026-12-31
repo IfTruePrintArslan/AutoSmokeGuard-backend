@@ -1214,7 +1214,7 @@ def _detections_section(analysis):
     if any(vehicle.vehicle_type == VEHICLE_UNIDENTIFIED for vehicle in vehicles):
         blocks.append(Spacer(1, 1.5 * mm))
         blocks.append(Paragraph(
-            '“Vehicle not identified”: smoke that belongs to none of the detected vehicles. '
+            '“Vehicle not identified”: smoke that could not be assigned to one of the detected vehicles. '
             'It is not counted as a vehicle detection.', styles['muted'],
         ))
     return blocks

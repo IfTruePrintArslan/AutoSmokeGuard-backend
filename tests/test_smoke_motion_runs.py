@@ -24,7 +24,7 @@ from . import smoke_motion_reference as reference
 from . import tiny_smoke_map as tiny
 from .test_smoke_before_helper_boxes import ScriptedNetworks, scripted_clip
 from .test_smoke_map import CPU, files  # noqa: F401  (fixture)
-from .test_smoke_map_failure import findings
+from .test_smoke_map_failure import findings as all_findings
 from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     CAR_ROW,
     CAR_SMOKE,
@@ -64,6 +64,13 @@ LINES = {'smoke_map_min_strength': 0.5, 'smoke_map_unowned_min_strength': 0.6,
          'smoke_motion_min_strength': 0.8, 'smoke_motion_unowned_min_strength': 0.9}
 SWAPPED = dict(zip(LINES, [0.8, 0.9, 0.5, 0.6]))
 SAME = dict.fromkeys(LINES, 0.7)
+
+
+def findings(result, *without):
+    """``findings`` but for the entry of the rule that only a run with the reader has (``test_smoke_any_owner.py``)."""
+    out = all_findings(result, *without)
+    out['smoke_persistence'] = {k: v for k, v in out['smoke_persistence'].items() if k != 'any_owner'}
+    return out
 
 
 def used(frames_read, frames=None):
