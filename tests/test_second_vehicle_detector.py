@@ -413,13 +413,30 @@ class Passes(Watches):
     ((1, 2, 3, 4), [1, 3, 5], [1, 2, 3, 4]),
     ((), [1], []),                              # nothing of its own: nothing to follow
 ])
-def test_it_follows_its_vehicle_until_two_frames_are_without_it(networks, monkeypatch, tmp_path, second, there, looks,
-                                                                listed):
+def test_it_follows_its_vehicle_until_a_look_is_without_it(networks, monkeypatch, tmp_path, second, there, looks,
+                                                           listed):
     networks()
     model = Passes(*there)
     result = clip_of(monkeypatch, tmp_path, second(model=model), [[], [TRUCK_SMOKE]] + [[]] * 7)
     assert model.frames == looks
     assert frames_with(result, 'vehicle') == listed
+
+
+@pytest.mark.parametrize('smoke, looks, listed, tracks', [
+    (range(14), range(0, 14, 2), [*range(6), *range(8, 14)], 2),        # its smoke asks for it again
+    ([0], [0, 2, 4, 6], range(6), 1),                                   # nothing does
+], ids=['smoke on every frame', 'on the first one alone'])
+def test_a_look_that_misses_its_vehicle_is_two_frames_without_it(networks, monkeypatch, tmp_path, second, smoke, looks,
+                                                                 listed, tracks):
+    """On 6: one frame more than the tracker bridges.  So it has two tracks then, which are listed as one vehicle."""
+    networks()
+    model = Passes(*(n for n in range(14) if n != 6))
+    result = clip_of(monkeypatch, tmp_path, second(model=model),
+                     [[TRUCK_SMOKE] if n in smoke else [] for n in range(14)])
+    assert model.frames == list(looks) and frames_with(result, 'vehicle') == list(listed)
+    assert result['smoke_persistence']['tracked_vehicles'] == 1 + tracks
+    assert [e['vehicle_type'] for e in result['identified_vehicles']] == ['car', 'vehicle']
+    assert result['total_smoke'] == (12 if tracks == 2 else 0)
 
 
 # --------------------------------------------------------------------------- #

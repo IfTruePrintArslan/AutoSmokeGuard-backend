@@ -47,7 +47,7 @@ SECOND_IMGSZ = 640
 #: for that reason (``mlcore.pipeline._FrameAnalyzer._ask_source``).  Its boxes of the frame before
 #: that serve once more count like new ones.
 SECOND_FOLLOW_FRAMES = 2
-#: Looks in a row that added no vehicle after which the second detector pauses (same place): as a rule the first one
+#: Looks in a row that added no vehicle after which the second detector pauses (same place): mostly the first one
 #: has all the vehicles of the video then.
 SECOND_EMPTY_LOOKS = 4
 #: Sampled frames that it leaves out after each look while it pauses.  A look that adds a vehicle ends that.

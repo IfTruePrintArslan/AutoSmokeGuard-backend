@@ -311,8 +311,9 @@ class MLConfig:
     smoke_map_second_weights: str | None = None
     smoke_map_second_conf: float = 0.25
     #: On a machine without a GPU the second vehicle detector and the motion reader are left out, because
-    #: with them a video takes longer there: about twice as long when it was timed, before they left out any
-    #: frame.  ``True``: they run there too.  ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
+    #: with them a video takes longer there: about twice as long when it was timed, before the detector's
+    #: boxes served twice and the reader rested.  ``True``: they run there too.
+    #: ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
     smoke_extras_on_cpu: bool = False
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
     # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``

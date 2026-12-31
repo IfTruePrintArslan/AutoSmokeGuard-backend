@@ -497,8 +497,11 @@ It does so where there is a trace to go by: a map without a patch of P ≥ 0.03
 frame costs hardly any time then, and still is a neighbour of the frames around it. The price:
 smoke that shows in the motion alone is missed there. How often that happens depends on the
 weights of the reader, so the limit has to be checked again when they are exchanged. With the
-present ones it was, on all 826 practice videos: the same videos alarm on the same vehicles with
-and without it, and in eight with smoke a vehicle has one to five smoking frames fewer with it.
+present ones it was, on all 826 practice videos, when the reader did not rest yet (next paragraph):
+the same videos alarm on the same vehicles with and without it, and in eight with smoke a vehicle
+has one to five smoking frames fewer with it. Now the limit also moves the frames on which the
+reader rests: of 823 of these videos one has its alarm only with the limit, and in 37 the frames
+with smoke or the vehicles differ a little.
 
 Nor does it look at every map with a trace. After a look that hardly changed a map it rests on the
 next one: that map gets the same change, in logits, and neither of the two pictures is needed. So
@@ -673,9 +676,9 @@ their smoke then goes to a neighbour. So a video on the smoke map is also read b
 decide alarms like the first detector's. It is asked on the sampled frames whose map has a region
 once the motion reader has corrected it (where the map runs on every other frame, the frame after
 such a one takes its regions over and is asked as well) and, once it has added a vehicle of its
-own, on the two sampled frames after that one as well: it follows the vehicle until two frames in
-a row are without it. So a tractor or a machine is counted over the frames it is seen on, not only
-over those with smoke.
+own, on the two sampled frames after that one as well: it follows the vehicle until a look is
+without it. So a tractor or a machine is counted over the frames it is seen on, not only over those
+with smoke.
 
 It never looks at two sampled frames in a row: on the second one its boxes of the first serve once
 more, compared again with what the first detector sees there. A vehicle that drives has left its
@@ -684,7 +687,8 @@ box by then, so a box that overlaps a vehicle of that frame enough for the track
 The price: a vehicle that only this detector sees can fall into several short tracks if it moves by
 more than about a quarter of its width per sampled frame, and one look that misses it counts as two
 missed frames. And once four looks in a row have added no vehicle, it looks at every fourth sampled
-frame at most, until a look adds one.
+frame at most, until a look adds one. Only while it follows a vehicle of its own, which a box that
+serves again can add too, does it look at every other one.
 
 It sees the same picture as the first detector, at 640 pixels, and is asked for boxes from
 confidence 0.25 (`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35 its
@@ -705,11 +709,12 @@ vehicles like any: tracked, given smoke, listed, their plates read, counted. A h
 is the same vehicle as one of them is dropped. Photos and the other smoke sources do not use it.
 
 **Without a GPU it is left out, and so is the motion reader**, because they slow a video down
-there, and the requirement is 5 sampled frames a second. How much was timed before the two left out
-any frame: this detector took a video from 2.8 a second to 1.7, the reader needed about 190 ms for
-a map, and with both a video took about twice as long. `smoke_source` then has the reason in
-`second_vehicle_detector_reason` and in `motion_reader`, and smoke has to reach the strengths for
-the plain map. `smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs both there too.
+there, and the requirement is 5 sampled frames a second. How much was timed before its boxes served
+twice and before the reader rested: this detector took a video from 2.8 a second to 1.7, the reader
+needed about 190 ms for a map, and with both a video took about twice as long. `smoke_source` then
+has the reason in `second_vehicle_detector_reason` and in `motion_reader`, and smoke has to reach
+the strengths for the plain map. `smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs both there
+too.
 
 If its file is missing or does not verify, does not load, or it fails on a frame, the run goes
 on with the first detector alone and never fails because of it. For a video on the smoke map
@@ -1109,7 +1114,7 @@ above).
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `smoke_map` | the smoke detector to start with; one that cannot run hands over to the next. `smoke_map`: photos and videos; `cver`: videos use DB-Net regions confirmed by the SmokeUNet, stills the exhaust-ROI path; `unet`: the exhaust-ROI path for everything |
 | `ASG_SMOKE_MAP_STRIDE` | `auto` | run the smoke map on every (`1`) or every other (`2`) sampled frame of a video; `auto` = 1 on mps/cuda, 2 on CPU |
-| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the motion reader and the second vehicle detector of videos are left out; `1`/`true` runs them there too, which takes longer (about twice as long when it was timed, before they left out any frame). A Docker image has the second one only if it was built with `--build-arg FETCH_SECOND_DETECTOR=1` |
+| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the motion reader and the second vehicle detector of videos are left out; `1`/`true` runs them there too, which takes longer (about twice as long when it was timed, before the detector's boxes served twice and the reader rested). A Docker image has the second one only if it was built with `--build-arg FETCH_SECOND_DETECTOR=1` |
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_SMOKE_HELPER_BOXES` | unset → `auto` | Helper boxes in the smoke step: `auto` = on with the smoke map, on the DB-Net path on mps only; `on`/`off` (or `true`/`false`) replaces that rule |

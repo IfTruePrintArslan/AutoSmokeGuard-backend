@@ -528,11 +528,12 @@ def test_the_six_patches_on_which_the_map_is_highest_tell_whether_it_changed(six
     np.testing.assert_allclose(out[1][0], moved(some_map(1), change if rests else 9), atol=1e-6)
 
 
-def test_it_never_rests_behind_a_map_that_it_did_not_look_at():
+@pytest.mark.parametrize('faint, looked', [((2, 5), [0, 3, 6, 8]), ((1, 4), [0, 2, 5, 7])],
+                         ids=['behind a rest', 'behind a look'])
+def test_it_never_rests_behind_a_map_that_it_did_not_look_at(faint, looked):
     """One without a trace of smoke stays as it is, and is no look."""
-    faint = {2, 5}
     out, reader = resting([0.5] * 9, lambda t: a_map(0.02) if t in faint else some_map(t))
-    assert reader.looked == [0, 3, 6, 8] and reader.counts == {'frames': 9, 'frames_read': 4}
+    assert reader.looked == looked and reader.counts == {'frames': 9, 'frames_read': 4}
     for t in faint:
         np.testing.assert_array_equal(out[t][0], a_map(0.02))
 
