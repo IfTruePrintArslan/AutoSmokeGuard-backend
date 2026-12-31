@@ -514,7 +514,7 @@ def test_a_picture_that_fails_costs_no_other_and_the_first_good_one_is_the_previ
     assert {name: data for name, data in got.items() if name.startswith(('frames/', 'preview'))} == want
     assert analysed.previews == bool(left)
     said = {k: f'Annotation failed for frame {int(stems[k][-6:])}: no room for {int(stems[k][-6:])}' for k in undrawn}
-    said |= {k: f'Could not write annotated frame /{names[k]}: no space for {stems[k]}'
+    said |= {k: f'Could not write annotated frame {Path("/", names[k])}: no space for {stems[k]}'
              for k in unwritten if k in range(12)}
     assert [line for line in warnings if 'preview' not in line] == [said[k] for k in sorted(said)]
     assert [line for line in warnings if 'preview' in line] == [
