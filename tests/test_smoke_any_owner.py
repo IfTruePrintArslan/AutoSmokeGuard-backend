@@ -300,3 +300,10 @@ def test_an_error_while_collecting_the_regions_costs_this_finding_only(run, monk
     assert entry(result) is None
     assert calls == list(range(6)) * 2, 'not asked again'
     assert any('whose owner changes' in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize('device, alarm', [('mps', True), ('cpu', False)])
+def test_the_strength_is_over_as_many_maps_at_every_stride(run, device, alarm):  # noqa: F811
+    """With a map on every other frame the same six maps are twelve frames, the weaker ones too."""
+    frames = [([BOXES[i % 3]], [(*PLUME, p)]) for i, p in enumerate([0.97] * 6 + [0.9] * 6)]
+    assert bool(found(analyse(run, frames, device=device))) is alarm
