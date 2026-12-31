@@ -493,6 +493,13 @@ weights of the reader, so the limit has to be checked again when they are exchan
 present ones it was, on all 826 practice videos: the same videos alarm on the same vehicles with
 and without it, and in eight with smoke a vehicle has one to five smoking frames fewer with it.
 
+Nor does it look at every map with a trace. After a look that hardly changed a map it rests on the
+next one: that map gets the same change, in logits, and neither of the two pictures is needed. So
+it never rests twice in a row, nor behind a map that it did not look at. Hardly changed is by at
+most 1.5 on average, over the six patches on which the map is highest (`_SMALL_CHANGE` and
+`_HIGHEST_PATCHES` in `mlcore/smoke_motion.py`, chosen on the practice videos at the strengths
+given below).
+
 Without neighbours there is no motion. A frame with fewer than three of them (in a video of up
 to three sampled frames, or between two cuts that lie close together) has a plain grey motion
 picture, so the heads go by the frame and the map alone. A photo and a video with a single
@@ -855,16 +862,15 @@ is in `ml_assets/smoke_map/LICENSE-DINOv3.md`, the main points in `THIRD_PARTY_N
 "reason", "dbnet_stride"}`, for the smoke map also `"smoke_map_stride"` and
 `"motion_reader": {"used", "reason"}`, where the reason says why it did not correct the map
 (`a single frame has no motion` in a photo). If it was used, `"frames"` there counts the frames
-with a map and `"frames_read"` those with a trace for it to look at. The worker stores
-`smoke_source` in the run's `_runtime` stash and the PDF report prints it. When a file is
-missing or refused, the reason ends in `smoke map not used: <why>`. In the same way
-`["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id into
-`settings_snapshot.model`, which the report prints. `python -m
-mlcore.smoke_cver` prints the decision; the launcher relays it (`smoke detector: smoke
-map (photos and videos)`, then the device, the stride, the vehicle detector and whether
-helper boxes are on), its closing summary says when a weaker detector is in use and how
-to fix that, and the self-test prints it above its table. `ASG_SMOKE_SOURCE=cver` starts
-at the second detector, `unet` at the third.
+with a map and `"frames_read"` those of them it looked at: the others had no trace of smoke, or it
+rested on them. The worker stores `smoke_source` in the run's `_runtime` stash and the PDF report
+prints it. When a file is missing or refused, the reason ends in `smoke map not used: <why>`. In
+the same way `["vehicle_detector"]` is `{"model", "reason"}`; the worker also puts that model id
+into `settings_snapshot.model`, which the report prints. `python -m mlcore.smoke_cver` prints the
+decision; the launcher relays it (`smoke detector: smoke map (photos and videos)`, then the
+device, the stride, the vehicle detector and whether helper boxes are on), its closing summary
+says when a weaker detector is in use and how to fix that, and the self-test prints it above its
+table. `ASG_SMOKE_SOURCE=cver` starts at the second detector, `unet` at the third.
 
 `["smoke_detector"]` says the same to the reader of a result, in `GET /api/analysis/{id}`
 as well (`null` for analyses from before): `{"source": "smoke_map" | "dbnet" |

@@ -26,9 +26,13 @@ The heads know only pictures made exactly like this.  ``tests/smoke_motion_refer
 training code, and the two must give the same numbers.
 
 The app sees a video once, frame by frame.  :class:`VideoMotion` hands a frame on when the five
-after it have been read, and keeps no more than those and the small pictures around it.  A frame
-whose map shows next to nothing keeps that map (``MLConfig.smoke_motion_min_map``): only its small
-pictures are made, for the frames next to it.
+after it have been read, and keeps no more than those and the small pictures around it.
+
+A look at a frame takes two passes through the backbone, so not every frame gets one.  A frame whose
+map shows next to nothing keeps that map (``MLConfig.smoke_motion_min_map``).  And after a look that
+hardly changed the map the reader rests on the next one: what the look added to the logits is added
+to those of that map as well.  It never rests twice in a row.  Of the frames without a look only the
+small pictures are made, for the frames next to them.
 
 Weights: ``{"meta": {...}, "heads": [state_dict, ...]}``, tensors only, accepted like the smoke
 map's own (:func:`load_motion_reader`).  Without them the map works alone.
@@ -71,6 +75,12 @@ _SHOWN = 250
 _MIN_NEIGHBOURS = 3
 #: Probabilities are kept this far from 0 and 1, which have no logit.
 _EDGE = 1e-4
+#: The reader rests after a look that changed the map by at most this much, in logits.  Chosen on practice clips at
+#: the strengths that smoke needs on a corrected map (0.84 and 0.87); with others it has to be checked again.
+_SMALL_CHANGE = 1.5
+#: How much a look changed the map is the mean over so many patches, those on which the map itself is highest: there
+#: is the smoke that decides.  Chosen on the same clips.
+_HIGHEST_PATCHES = 6
 _NO_PATH = "no motion reader weights path configured"
 
 _LOCK = threading.Lock()
@@ -338,6 +348,19 @@ class _JoinedHeads:
         return torch.baddbmm(bias, by_head(x), weight).reshape(self.count, rows, cols)
 
 
+def _logits(grid: np.ndarray) -> np.ndarray:
+    p = np.clip(grid, _EDGE, 1 - _EDGE)
+    return np.log(p) - np.log(1 - p)
+
+
+def _probabilities(logits: np.ndarray) -> np.ndarray:
+    """The map with these *logits*; an error if a number in it is not finite, which would read as "no smoke" later."""
+    out = 1 / (1 + np.exp(-logits))
+    if not np.isfinite(out).all():
+        raise FloatingPointError("the corrected smoke map is not finite")
+    return out
+
+
 class MotionReader:
     """The heads, on the backbone of the smoke map *net*, and the constants they were trained with."""
 
@@ -372,26 +395,24 @@ class MotionReader:
         return seen
 
     @torch.inference_mode()
-    def corrected(self, grid: np.ndarray, frame: torch.Tensor, motion: torch.Tensor) -> np.ndarray:
-        """The smoke map *grid* of a frame after the correction: P(smoke), ``float32``, on the same patches.
+    def corrected(self, grid: np.ndarray, frame: torch.Tensor, motion: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+        """The smoke map *grid* of a frame after the correction, and what that added to its logits.
 
-        *frame*, *motion*: what :meth:`look` made of the frame and of its motion picture.
+        Both ``float32`` and on the same patches as *grid*.  *frame*, *motion*: what :meth:`look` made of the
+        frame and of its motion picture.
         """
-        p = np.clip(grid, _EDGE, 1 - _EDGE)
-        logits = np.log(p) - np.log(1 - p)
+        logits = _logits(grid)
         rows, cols = frame.shape[2:]
         fine = cv2.resize(logits, (4 * cols, 4 * rows), interpolation=cv2.INTER_LINEAR).reshape(rows, 4, cols, 4)
         of_map = torch.from_numpy(np.stack([fine.mean((1, 3)), fine.max((1, 3))])[None]).to(self.device)
         change = self.heads(frame, motion, of_map).mean(0)
         change = F.interpolate(change[None, None], size=grid.shape, mode="bilinear", align_corners=False)[0, 0]
-        out = 1 / (1 + np.exp(-(logits * self._keep + change.cpu().numpy() + self.shift)))
-        if not np.isfinite(out).all():   # would read as "no smoke" further on
-            raise FloatingPointError("the corrected smoke map is not finite")
-        return out
+        after = logits * self._keep + change.cpu().numpy() + self.shift
+        return _probabilities(after), after - logits
 
     def correct(self, grid: np.ndarray, small: np.ndarray, motion: np.ndarray) -> np.ndarray:
-        """The same from the two pictures themselves."""
-        return self.corrected(grid, self.look(small, "frame"), self.look(motion, "motion"))
+        """The corrected map alone, from the two pictures themselves."""
+        return self.corrected(grid, self.look(small, "frame"), self.look(motion, "motion"))[0]
 
 
 class ReaderFailed(Exception):
@@ -424,12 +445,19 @@ class VideoMotion:
         self._next: tuple[int, Future] | None = None
         #: The map that was started last, by the number of its frame.
         self._started: dict[int, torch.Tensor] = {}
+        #: How many frames were handed out so far, and how many it were at the last map.
+        self._handed = self._mapped = 0
+        #: What the look at the last map added to its logits, if that was little, and the same of the map before it;
+        #: ``None``: it was a lot, or there was no look.
+        self._change: np.ndarray | None = None
+        self._change_before: np.ndarray | None = None
 
     @property
     def counts(self) -> dict[str, int]:
         """The frames with a map so far, and those of them that the reader has looked at.
 
-        A frame counts once, also when an error behind the map made the run ask for it again.
+        One that it rested on is not among the second.  A frame counts once, also when an error behind the map
+        made the run ask for it again.
         """
         return {"frames": len(self._maps), "frames_read": sum(self._maps.values())}
 
@@ -457,6 +485,7 @@ class VideoMotion:
                     self._start(*fitted.popleft())
                     self._next = fitted[0] if fitted else None
                 self._number = waiting[0][0]
+                self._handed += 1
                 yield waiting.popleft()
 
     def _do(self, work: Callable[..., Any], *args: Any) -> Future:
@@ -494,23 +523,42 @@ class VideoMotion:
         """
         started = self._started.pop(self._number, None)
         grid = predict() if started is None else smoke_map.finish_map(started)
-        read = bool(grid.max() >= self.least)
-        if read:
+        change, looks = self._to_use_again(), False
+        if grid.max() >= self.least:
+            looks = change is None or change.shape != grid.shape
             try:
-                grid = self._read(grid)
+                grid = self._read(grid) if looks else _probabilities(_logits(grid) + change)
             except Exception as exc:  # noqa: BLE001 - whatever it is, the map is good without it
                 raise ReaderFailed(type(exc).__name__) from exc
-        self._maps[self._number] = read
+        self._maps[self._number] = looks
         if self._next is not None:
             self._start(*self._next)
         return grid
 
+    def _to_use_again(self) -> np.ndarray | None:
+        """What a look added to the logits of the map before that of the frame in hand, if the reader may rest on it.
+
+        ``None``: it was too much, or that map had no look, so this one gets one.  A second try has the answer of
+        the first, whatever that made of the frame itself.  The map before is that of the last frame or, where only
+        every other one has a map, of the one before it.  One from further back says nothing about this frame.
+        """
+        since = self._handed - self._mapped          # 0: a second try on the same frame
+        if since:
+            self._change_before, self._mapped = self._change if since <= 2 else None, self._handed
+        self._change = None
+        return self._change_before
+
     def _read(self, grid: np.ndarray) -> np.ndarray:
+        """The map after a look at the frame in hand."""
         settings = self.reader.settings
         motion = self._do(_motion_picture, self._around, self._at, settings)
         # Meanwhile a GPU can look at the frame itself.
         frame = self.reader.look(_frame_picture(self._around[self._at].small.result(), settings), "frame")
-        return self.reader.corrected(grid, frame, self.reader.look(motion.result(), "motion"))
+        out, change = self.reader.corrected(grid, frame, self.reader.look(motion.result(), "motion"))
+        highest = np.argsort(grid, axis=None)[-_HIGHEST_PATCHES:]
+        if abs(change.ravel()[highest].mean()) <= _SMALL_CHANGE:
+            self._change = change
+        return out
 
 
 # --------------------------------------------------------------------------- #

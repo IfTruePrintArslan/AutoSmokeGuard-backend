@@ -63,7 +63,7 @@ def test_every_step_has_the_frame_in_hand_while_a_gpu_is_at_the_next_map(analyse
     class Reader(ScriptedReader):
         def corrected(self, grid, frame, motion):
             log.append('reader')
-            return grid
+            return super().corrected(grid, frame, motion)
 
     class Model(Second):
         def predict(self, image, conf, **kwargs):

@@ -43,8 +43,10 @@ from .test_smoke_motion import (  # noqa: F401  (fixtures)
     REACH,
     assert_same_pictures,
     by_the_training_code,
+    logits,
     motion_file,
     motion_files,
+    moved,
     pan,
     settled,
     stream,
@@ -84,20 +86,24 @@ def smoke_of(strength):
 
 
 class ScriptedReader:
-    """The heads: *answer* turns the map of a frame into the corrected one."""
+    """The heads: *answer* turns the map of a frame into the corrected one.
+
+    It says of itself that it changed the map a lot, so that it is asked for every map; with *rests* the truth.
+    """
 
     settings = PictureSettings.from_meta(CONSTANTS, patch=16)
     net, device = SimpleNamespace(fit=lambda raw: raw), 'scripted'
 
-    def __init__(self, answer=lambda grid: grid):
-        self.answer, self.asked = answer, []
+    def __init__(self, answer=lambda grid: grid, rests=False):
+        self.answer, self.rests, self.asked = answer, rests, []
 
     def look(self, picture, _part):
         return picture
 
     def corrected(self, grid, frame, motion):
         self.asked.append((grid, frame, motion))
-        return self.answer(grid)
+        out = self.answer(grid)
+        return out, (logits(out) - logits(grid) if self.rests else np.full(grid.shape, 9)).astype(np.float32)
 
 
 @pytest.fixture
@@ -182,6 +188,28 @@ def test_a_reader_that_changes_nothing_changes_nothing(run, clip):
     without = run(clip, name='without', smoke_motion=False)
     assert findings(with_it, 'smoke_source') == findings(without, 'smoke_source')
     assert with_it['smoke_source'] == {**without['smoke_source'], 'motion_reader': used(8)}
+
+
+def a_little_surer(grid):
+    """The map with one logit more on every patch that shows something."""
+    return np.where(grid > 0, moved(grid, 1), 0).astype(np.float32)
+
+
+@pytest.mark.parametrize('device, stride', [('mps', 1), ('cpu', 2)])
+def test_after_a_look_that_hardly_changed_the_map_the_next_one_is_changed_alike(run, maps, device, stride):
+    """The run goes on as if the reader had looked at every map, and says at how many it did."""
+    clip, settings = [smoke_of(0.8 - i / 50) for i in range(16)], {'device': device, 'grid': map_of}
+    always = run(clip, ScriptedReader(a_little_surer), 'always', **settings)
+    looked_at, reader = maps.copy(), ScriptedReader(a_little_surer, rests=True)
+    maps.clear()
+    result = run(clip, reader, **settings)
+    np.testing.assert_allclose(maps, looked_at, atol=1e-4)
+    assert_same_pictures([asked[1:] for asked in reader.asked], reference.pictures(run.raw)[::2 * stride])
+    assert run.started == (list(range(16)) if stride == 1 else []), 'the next map is started all the same'
+    assert always['total_smoke'] == result['total_smoke'] == 16
+    count = 16 // stride
+    assert always['smoke_source']['motion_reader'] == used(count)
+    assert result['smoke_source'] == {**always['smoke_source'], 'motion_reader': used(count // 2, count)}
 
 
 def test_a_clip_without_a_trace_of_smoke_is_never_read(run, monkeypatch):
@@ -346,8 +374,8 @@ class Failing(ScriptedReader):
     ``'reader'``: in the heads; ``'map'``: before they are asked.  :meth:`map` has to be the smoke map of the run.
     """
 
-    def __init__(self, bad, *places, grid=ScriptedNetworks.grid):
-        super().__init__()
+    def __init__(self, bad, *places, grid=ScriptedNetworks.grid, rests=False):
+        super().__init__(rests=rests)
         self.bad, self.places, self.grid, self.frame = bad, list(places), grid, None
 
     def fail(self, place, error):
@@ -360,10 +388,11 @@ class Failing(ScriptedReader):
         self.fail('map', RuntimeError)
         return self.grid(raw)
 
-    def corrected(self, grid, _frame, _motion):
-        self.asked.append(self.frame)
+    def corrected(self, grid, frame, motion):
+        answer = super().corrected(grid, frame, motion)
+        self.asked[-1] = self.frame
         self.fail('reader', MemoryError)
-        return grid
+        return answer
 
 
 def gave_up(frame, error='MemoryError'):
@@ -379,20 +408,39 @@ def test_a_frame_the_reader_fails_on_gets_a_second_try(run, bad):
     assert reader.asked == sorted([*range(8), bad])
 
 
-def test_an_error_behind_the_map_never_mixes_up_the_maps(run, monkeypatch):
+@pytest.mark.parametrize('bad, looks', [(2, [0, 2, 2, 4, 6]), (3, [0, 2, 4, 6]), (6, [0, 2, 4, 6, 6])])
+def test_a_second_try_rests_where_the_first_one_did(run, bad, looks):
+    """On the frame after a rest the reader fails; on the one it rests on only the map can."""
+    fine = run([SMOKING] * 8, ScriptedReader(rests=True), 'fine')
+    reader = Failing(bad, 'map' if bad % 2 else 'reader', rests=True)
+    result = run([SMOKING] * 8, reader, grid=reader.map)
+    assert reader.places == [] and reader.asked == looks
+    assert findings(result) == findings(fine) and result['smoke_source']['motion_reader'] == used(4, 8)
+
+
+def test_after_two_failures_behind_a_rest_the_map_works_alone(run):
+    reader = Failing(2, 'reader', 'reader', rests=True)
+    result = run([SMOKING] * 8, reader, grid=reader.map)
+    assert reader.asked == [0, 2, 2] and result['smoke_source']['motion_reader'] == gave_up(2)
+    assert result['total_smoke'] == 8
+
+
+@pytest.mark.parametrize('rests', [False, True], ids=['it looks at every map', 'it rests on every other'])
+@pytest.mark.parametrize('bad', [3, 4])
+def test_an_error_behind_the_map_never_mixes_up_the_maps(run, monkeypatch, bad, rests):
     """The next frame's has been started by then, and the second try needs this frame's again."""
     clip = [smoke_of(0.9 - i / 50) for i in range(8)]
-    fine = run(clip, ScriptedReader(), 'fine', grid=map_of)
+    fine = run(clip, ScriptedReader(a_little_surer, rests), 'fine', grid=map_of)
     original, calls = smoke_cver.assign_regions, []
 
     def fails_once(*args, **kwargs):
         calls.append(1)
-        if len(calls) == 4:
+        if len(calls) == bad + 1:
             raise RuntimeError('out of memory')
         return original(*args, **kwargs)
 
     monkeypatch.setattr(smoke_cver, 'assign_regions', fails_once)
-    result = run(clip, ScriptedReader(), grid=map_of)
+    result = run(clip, ScriptedReader(a_little_surer, rests), grid=map_of)
     assert len(calls) == 9 and run.started == list(range(8))
     assert findings(result) == findings(fine), 'which counts each frame once'
 

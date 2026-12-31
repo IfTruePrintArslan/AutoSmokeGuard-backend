@@ -295,8 +295,8 @@ class MLConfig:
     #: machine without a GPU ``smoke_extras_on_cpu`` below has to be on as well.
     smoke_motion: bool = True
     smoke_motion_weights: str | None = None
-    #: It takes time, so it reads only the frames whose map has a patch of at least this P(smoke), at most
-    #: ``smoke_map_region_threshold``.  The others keep their map, which has no region.  0: it reads every frame.
+    #: It takes time, so it corrects only the maps that have a patch of at least this P(smoke), at most
+    #: ``smoke_map_region_threshold``.  The others stay as they are, without a region.  0: it corrects every map.
     smoke_motion_min_map: float = 0.03
     #: Vehicle detector of a run on the smoke map, in place of ``yolo_weights``: a larger one
     #: finds more vehicles, so more smoke has an owner.  The other sources keep

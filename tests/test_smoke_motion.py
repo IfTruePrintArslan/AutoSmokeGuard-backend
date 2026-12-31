@@ -134,16 +134,21 @@ def stream(raw):
     return ((5 * i, 0.2 * i, frame) for i, frame in enumerate(raw))
 
 
+#: What a look changed the logits of ``a_map`` by: after the first the reader looks at the next map as well.
+LARGE, NOTHING = np.full((6, 10), 9, np.float32), np.zeros((6, 10), np.float32)
+
+
 class Looking:
     """A reader without networks: what it makes of a frame are the two pictures it was given."""
 
     settings = PictureSettings.from_meta(CONSTANTS, patch=16)
+    change = LARGE
 
     def look(self, picture, _part):
         return picture
 
     def corrected(self, _grid, frame, motion):
-        return frame, motion
+        return (frame, motion), self.change
 
 
 def a_map(highest=1.0):
@@ -432,6 +437,170 @@ def test_a_map_that_cannot_be_started_is_made_when_it_is_asked_for(early):
     assert early(failing=[0, 2]) == [[9], [1], [9], [3]]
 
 
+# --------------------------------------------------------------------------- #
+# where it hardly changed the map before, it rests
+# --------------------------------------------------------------------------- #
+def logits(p):
+    p = np.clip(p.astype(np.float64), 1e-4, 1 - 1e-4)
+    return np.log(p / (1 - p))
+
+
+def moved(grid, change):
+    """The map after a *change* of its logits."""
+    return 1 / (1 + np.exp(-(logits(grid) + change)))
+
+
+class Changing(Looking):
+    """Changes the logits of a map by what *changes* has for its frame, and notes the frames it looks at."""
+
+    def __init__(self, changes, failing=()):
+        self.changes, self.failing, self.frame, self.looked = changes, list(failing), None, []
+
+    def corrected(self, grid, _frame, _motion):
+        self.looked.append(self.frame)
+        if self.frame in self.failing:
+            self.failing.remove(self.frame)
+            raise RuntimeError('out of memory')
+        change = np.zeros(grid.shape, np.float32) + np.float32(self.changes[self.frame])
+        return moved(grid, change).astype(np.float32), change
+
+
+def some_map(t):
+    """Another one for every frame, with patches that are surely smoke and surely none."""
+    grid = np.random.RandomState(t).uniform(0.05, 0.95, (6, 10)).astype(np.float32)
+    grid[0, :2] = 0, 1
+    return grid
+
+
+def resting(changes, maps=some_map, asked=lambda t: 1, failing=(), least=0.03):
+    """The reader on ``len(changes)`` frames, whose maps are asked for so many times: what came out, and the reader."""
+    reader, out = Changing(changes, failing), []
+    motion = VideoMotion(reader, least)
+    for t, _frame in enumerate(motion.follow(stream(pan(len(changes), 180, 320)))):
+        reader.frame = t
+        out.append([motion.correct(lambda: maps(t)) for _ in range(asked(t))])
+    reader.counts = motion.counts
+    return out, reader
+
+
+@pytest.mark.parametrize('changes, looked', [
+    ([0.5] * 8, [0, 2, 4, 6]),                          # never two rests in a row
+    ([9, 9, -0.5, 9, 9, 9, 0, 9], [0, 1, 2, 4, 5, 6]),  # what counts is the change of the look right before
+    ([1.5, 9], [0]), ([1.51, 9], [0, 1]), ([-1.5, 9], [0]), ([-1.51, 9], [0, 1])])
+def test_after_a_look_that_hardly_changed_the_map_the_reader_rests_once(changes, looked):
+    out, reader = resting(changes)
+    assert reader.looked == looked
+    assert reader.counts == {'frames': len(changes), 'frames_read': len(looked)}, 'a rest is no look'
+    for t, (got,) in enumerate(out):
+        np.testing.assert_allclose(got, moved(some_map(t), changes[t if t in looked else t - 1]), atol=1e-6)
+        assert got.dtype == np.float32 and np.isfinite(got).all()
+
+
+@pytest.mark.parametrize('six, seventh, rests', [
+    ([0] * 6, 9, True), ([1.6] * 6, 0, False), ([9, 0, 0, 0, 0, 0], 9, True), ([9.1, 0, 0, 0, 0, 0], 0, False),
+    ([3, 3, 3, -3, -3, -3], 9, True)])                  # it is their mean that has to be small
+def test_the_six_patches_on_which_the_map_is_highest_tell_whether_it_changed(six, seventh, rests):
+    """Not those of the corrected map: elsewhere it may have changed a lot, and all of that is used again."""
+    first = np.linspace(0.1, 0.2, 60, dtype=np.float32).reshape(6, 10)
+    order = np.random.RandomState(1).permutation(60)
+    first = first.ravel()[order].reshape(6, 10)
+    change = np.full(60, seventh, np.float32)
+    change[np.argsort(first, axis=None)[-6:]] = six
+    change = change.reshape(6, 10)
+    out, reader = resting([change, 9], lambda t: some_map(t) if t else first)
+    assert reader.looked == ([0] if rests else [0, 1])
+    np.testing.assert_allclose(out[1][0], moved(some_map(1), change if rests else 9), atol=1e-6)
+
+
+def test_it_never_rests_behind_a_map_that_it_did_not_look_at():
+    """One without a trace of smoke stays as it is, and is no look."""
+    faint = {2, 5}
+    out, reader = resting([0.5] * 9, lambda t: a_map(0.02) if t in faint else some_map(t))
+    assert reader.looked == [0, 3, 6, 8] and reader.counts == {'frames': 9, 'frames_read': 4}
+    for t in faint:
+        np.testing.assert_array_equal(out[t][0], a_map(0.02))
+
+
+@pytest.mark.parametrize('every, looked', [(2, [0, 4, 8]), (3, [0, 3, 6, 9])])
+def test_the_map_right_before_may_be_that_of_the_frame_before_the_last(every, looked):
+    """As where the map runs on every other frame.  What lies further back says nothing about this one."""
+    _out, reader = resting([0.5] * 12, asked=lambda t: t % every == 0)
+    assert reader.looked == looked
+
+
+def test_a_map_of_another_shape_is_looked_at():
+    _out, reader = resting([0.5] * 4, lambda t: some_map(t).reshape((6, 10) if t < 1 else (10, 6)))
+    assert reader.looked == [0, 1, 3]
+
+
+def test_a_second_try_decides_as_the_first_did():
+    """By the map before the frame, and not by what the first try made of the frame itself."""
+    changes = [0.5, 9, 0.5, 9, 9, 0.5, 9, 9]
+    once, twice = resting(changes), resting(changes, asked=lambda t: 2)
+    assert once[1].looked == [0, 2, 4, 5, 7] and twice[1].looked == [0, 0, 2, 2, 4, 4, 5, 5, 7, 7]
+    assert twice[1].counts == once[1].counts == {'frames': 8, 'frames_read': 5}, 'frames, not tries'
+    for (want,), got in zip(once[0], twice[0]):
+        np.testing.assert_array_equal(got, [want, want])
+
+
+@pytest.mark.parametrize('bad', [0, 1])
+def test_a_map_that_failed_first_gets_what_it_would_have_got(bad):
+    """A map on which the reader looks, and one on which it rests."""
+    calls = []
+
+    def fails_once(t):
+        calls.append(t)
+        if t == bad and calls.count(t) == 1:
+            raise RuntimeError('out of memory')
+        return some_map(t)
+
+    reader, out = Changing([0.5] * 4), []
+    motion = VideoMotion(reader)
+    for reader.frame, _frame in enumerate(motion.follow(stream(pan(4, 180, 320)))):
+        if reader.frame == bad:
+            with pytest.raises(RuntimeError):
+                motion.correct(lambda: fails_once(reader.frame))
+        out.append([motion.correct(lambda: fails_once(reader.frame))])
+    want, fine = resting([0.5] * 4)
+    assert reader.looked == fine.looked == [0, 2]
+    np.testing.assert_array_equal(out, want)
+
+
+@pytest.mark.parametrize('failures', [1, 2])
+def test_an_error_on_the_frame_after_a_rest_is_one_of_that_frame(failures):
+    """It is looked at again.  The next frame rests on that look, not on one that failed."""
+    reader = Changing([0.5] * 5, [2] * failures)
+    motion, got = VideoMotion(reader), []
+    for reader.frame, _frame in enumerate(motion.follow(stream(pan(5, 180, 320)))):
+        for _try in range(failures if reader.frame == 2 else 0):
+            with pytest.raises(ReaderFailed):
+                motion.correct(lambda: some_map(2))
+        if reader.frame != 2 or failures < 2:
+            got.append(motion.correct(lambda: some_map(reader.frame)))
+    if failures == 1:
+        assert reader.looked == [0, 2, 2, 4] and motion.counts == {'frames': 5, 'frames_read': 3}
+        np.testing.assert_allclose(got, [moved(some_map(t), 0.5) for t in range(5)], atol=1e-6)
+    else:                       # nothing was looked at right before the next one
+        assert reader.looked == [0, 2, 2, 3]
+
+
+def test_a_frame_it_rests_on_costs_no_pictures(steps):
+    """They are neighbours all the same.  Each step between two frames is measured once."""
+    raw = pan(9, 180, 320)
+    reader = Logging(raw)
+    reader.change = NOTHING
+    motion = VideoMotion(reader)
+    got = [pictures(motion) for _frame in motion.follow(stream(raw))]
+    assert reader.log == [step for t in range(0, 9, 2) for step in (f'frame {t}', f'motion {t}', 'correction')]
+    assert_same_pictures(got[::2], reference.pictures(raw)[::2])
+    for rested in got[1::2]:
+        np.testing.assert_allclose(rested, a_map(), atol=1e-4)
+    assert len(steps) == 8
+
+
+# --------------------------------------------------------------------------- #
+# errors
+# --------------------------------------------------------------------------- #
 def test_an_error_is_raised_where_the_map_is_asked_for_and_a_second_try_can_help(monkeypatch):
     """In the loop over the frames it would end the analysis."""
     raw, original, calls = pan(8, 180, 320), smoke_motion._motion_picture, []
@@ -547,6 +716,10 @@ def test_the_correction_is_that_of_the_training_code(height, width, seeds, shift
     assert got.shape == grid.shape and got.dtype == np.float32
     np.testing.assert_allclose(got, by_the_training_code(net, seeds, grid, small, motion, shift), atol=2e-5)
     assert np.abs(got - grid).max() > 0.05, 'a correction of nothing would show nothing'
+    again, change = reader.corrected(grid, reader.look(small, 'frame'), reader.look(motion, 'motion'))
+    np.testing.assert_array_equal(again, got)
+    assert change.shape == grid.shape and change.dtype == np.float32
+    np.testing.assert_allclose(moved(grid, change), got, atol=1e-6)
 
 
 def test_a_certain_map_does_not_break_it():
@@ -584,14 +757,17 @@ def test_a_correction_that_is_not_finite_is_an_error_not_a_clean_frame():
         reader.correct(np.full((6, 10), 0.1, np.float32), small, motion)
 
 
-def test_a_video_goes_through_as_a_whole():
-    """:meth:`VideoMotion.correct` takes the pictures of the frame that was handed out last."""
+@pytest.mark.parametrize('limit, looked', [(0, range(8)), (100, range(0, 8, 2))])
+def test_a_video_goes_through_as_a_whole(monkeypatch, limit, looked):
+    """:meth:`VideoMotion.correct` takes the pictures of the frame that was handed out last, or the last change."""
+    monkeypatch.setattr(smoke_motion, '_SMALL_CHANGE', limit)
     net, raw = tiny_net('plain'), pan(8, 180, 320)
-    reader = MotionReader(net, motion_file(), CPU)
-    motion = VideoMotion(reader)
-    for (small, moving), (_index, _time, frame) in zip(reference.pictures(raw), motion.follow(stream(raw))):
-        want = by_the_training_code(net, (4,), predict_map(net, frame, CPU), small, moving)
+    motion, maps = VideoMotion(MotionReader(net, motion_file(), CPU)), [predict_map(net, frame, CPU) for frame in raw]
+    seen = [by_the_training_code(net, (4,), grid, *pair) for grid, pair in zip(maps, reference.pictures(raw))]
+    for t, (_index, _time, frame) in enumerate(motion.follow(stream(raw))):
+        want = seen[t] if t in looked else moved(maps[t], logits(seen[t - 1]) - logits(maps[t - 1]))
         np.testing.assert_allclose(motion.correct(lambda: predict_map(net, frame, CPU)), want, atol=1e-3)
+    assert motion.counts == {'frames': 8, 'frames_read': len(looked)}
 
 
 # --------------------------------------------------------------------------- #
