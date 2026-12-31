@@ -720,9 +720,10 @@ vehicles like any: tracked, given smoke, listed, their plates read, counted. A h
 is the same vehicle as one of them is dropped. Photos and the other smoke sources do not use it.
 
 **Without a GPU it is left out, and so is the motion reader**, because they slow a video down
-there, and the requirement is 5 sampled frames a second. How much was timed before its boxes served
-twice and before the reader rested: this detector took a video from 2.8 a second to 1.7, the reader
-needed about 190 ms for a map, and with both a video took about twice as long. `smoke_source` then
+there, and the requirement is 5 sampled frames a second. The self-test on the processor of the M4
+MacBook Air (31 December, cooled down, nothing else running) gave 6.4 to 6.8 sampled frames a second
+without the two, 4.9 to 6.7 with both, and 4.8 to 6.4 for the version of 29 December; a slower
+processor falls below 5 sooner. `smoke_source` then
 has the reason in `second_vehicle_detector_reason` and in `motion_reader`, and smoke has to reach
 the strengths for the plain map. `smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs both there
 too.
@@ -765,8 +766,9 @@ the pin in `mlcore/config.py`; see `THIRD_PARTY_NOTICES.md`.
 The two tests of 29 December, the photo numbers and the numbers on the severity formula below were
 measured with earlier rules for videos than the one above, and without the motion reader and the
 second vehicle detector: those rules asked for a strength of 0.85 with a vehicle and 0.77 without
-one, and the tests name what else was different. The third test and the development numbers for
-videos below are those of the version described here.
+one, and the tests name what else was different. The fourth test and the development numbers for
+videos below are those of the version described here. The third test ran the version before the
+savings in computing and without the rule for smoke whose owner changes.
 
 **How often it is right: a first test on new footage.** On 29 December 2026 the smoke map and the
 version before it (DB-Net with helper boxes) ran once over 127 clips and 610 photos that no
@@ -814,15 +816,16 @@ them the right one. In the 18 clips whose alarm does not count, the smoke of a m
 truck or motorcycle is put down to a vehicle near it (7), what is marked is not exhaust smoke
 (tyre smoke, dust, an open engine bay, a gas flame, a bush; 7), or the graders could not decide (4).
 
-**A third test, for the version described here.** In the night to 31 December the version
-described here (before the savings in computing named below) and the version of 29 December ran
+**A third test, with the motion reader and the second detector.** In the night to 31 December the
+version of that time (before the savings in computing named below, and without the rule for smoke
+whose owner changes) and the version of 29 December ran
 once over 223 new clips of ten seconds from a public video collection, chosen by their sound label
 (engines, cars, trucks, motorcycles, races). Two AI graders labelled the clips before any run and
 two others graded the alarms without knowing the version, a third where they disagreed. The clips
 fall into two groups ("ordinary footage: vehicles as people meet them", 48 smoky and 120 clean;
 "races, tractor pulls and shows", 14 smoky and 41 clean).
 
-| | New version | Version of 29 December |
+| | Version tested | Version of 29 December |
 |---|---|---|
 | Clips with a smoking vehicle: alarm, and in the right place | 51 of 62 (82 %) | 45 of 62 (73 %) |
 | of these, ordinary footage | 38 of 48 (79 %) | 32 of 48 (67 %) |
@@ -841,12 +844,46 @@ engine counted as smoke of the vehicle for the graders of the alarms this time, 
 exhaust smoke. So the numbers cannot be compared directly with those of the second test; the two
 versions in this table can be compared with each other.
 
-After the test the version was made faster (next passage). The blind test was not run again: its
+After the test the version was made faster (next passage). The third test was not run again: its
 clips had been seen by then. The faster version gives an alarm on exactly the same 57 of the 223
 clips, with the same severity on each. On 758 practice clips, these 223 among them, the faster
-version gives 225 of 277 smoky clips an alarm in the right place (before: 228) and has a false
-alarm on 7 of 481 clean ones (before: 7); on 199 clean clips with dust, fog, steam and the like it
-has 7 (before: 9).
+version, still without the rule for smoke whose owner changes, gives 225 of 277 smoky clips an
+alarm in the right place (before: 228) and has a false alarm on 7 of 481 clean ones (before: 7); on
+199 clean clips with dust, fog, steam and the like it has 7 (before: 9). The fourth test ran the
+faster version on new clips.
+
+**A fourth test, for the version in the app.** On the evening of 31 December the version described
+here, with the savings in computing and with the rule for smoke whose owner changes, and the version
+of 29 December ran once over 184 more new clips of up to ten seconds: another part of the same public
+collection, clips that carry only a general sound label (vehicle, engine, car passing by) or music.
+They were chosen, labelled and graded in the same way, by other AI graders, and the rules for reading
+the result were written down before the run. 51 clips show a smoking vehicle (26 ordinary footage, 25
+races, tractor pulls and shows), 133 are clean (115 and 18).
+
+| | This version | Version of 29 December |
+|---|---|---|
+| Clips with a smoking vehicle: alarm, and in the right place | 42 of 51 (82 %) | 38 of 51 (75 %) |
+| of these, ordinary footage | 20 of 26 | 20 of 26 |
+| of these, races, tractor pulls and shows | 22 of 25 | 18 of 25 |
+| of these, clearly visible smoke | 31 of 33 | 29 of 33 |
+| of these, short or faint smoke | 11 of 18 | 9 of 18 |
+| Clean clips with a false alarm | 2 of 133 | 2 of 133 |
+| Alarms on the smoky clips that are right | 46 of 55 | 40 of 48 |
+
+It gains six clips and loses two (one-sided p 0.14, so this test alone does not show that it is
+better). On ordinary footage it gains nothing: one clip more, one clip less. All 14 clips of ordinary
+footage with clearly visible smoke are caught, by both versions; the six that are missed show short
+or faint smoke. The 95 % interval of 42 of 51 is 70 to 90 %, that of 20 of 26 is 58 to 89 %, that of
+2 of 133 is 0.4 to 5.3 %. 26 smoky clips of ordinary footage are too few to decide about the aim of
+85 %; that had been written down before. In 39 of the 42 the alarm names the smoking vehicle. The rule
+for smoke whose owner changes raised no alarm on any of the 184 clips: the test shows that it does no
+harm here, not what it adds, and its numbers hold for the version without it as well.
+
+**The third and the fourth test together:** alarm in the right place on 93 of 113 smoky clips (82 %,
+95 % interval 74 to 88 %) against 83 (73 %) for the version of 29 December; on ordinary footage 58 of
+74 (78 %, 68 to 86 %) against 52 (70 %), so the aim of 85 % is not reached. Clearly visible smoke on
+ordinary footage: 43 of 45 against 37. Short or faint smoke there: 15 of 29 with both versions. False
+alarms on 4 of 294 clean clips (1.4 %) with both.
 
 **Speed.**
 
@@ -878,11 +915,11 @@ are better than what new footage gives.
 
 | | Smoke found | Clean ones with a false alarm |
 |---|---|---|
-| The 286 clips of the final test of the DB-Net path | 143 of 145 | 0 of 141 |
+| The 286 clips of the final test of the DB-Net path | 145 of 145 | 0 of 141 |
 | 161 older clips | 75 of 78 | 5 of 83 |
 | 138 further clean clips, many of them with dust, fog, clouds or steam | - | 4 of 138 |
 | 73 videos of 20 to 90 seconds | 14 of 14 | 2 of 59 |
-| The 535 clips of the first two tests and of two practice sets, all of them with hard ones among them | 194 of 215, on the right vehicle 169, right smoke without a vehicle 6 | 5 of 320 |
+| The 535 clips of the first two tests and of two practice sets, all of them with hard ones among them | 196 of 215, on the right vehicle 169, right smoke without a vehicle 8 | 7 of 320 |
 | Photos | 1053 of 1082 (faint smoke: 233 of 248) | 8 of 2310 ordinary ones, 9 of 557 clean ones from collections of smoking vehicles, 24 of 1806 with dust, spray, snow, fog, rain or glare |
 
 (The set of 535 has 215 clips with smoke and 320 clean ones.) The motion reader learnt from most of
@@ -893,7 +930,11 @@ with a map on every sampled frame, as on a GPU. Without a GPU (plain map on ever
 second detector) the numbers are 142 of 145 and 1 of 141 on the 286 clips, 73 of 78 and 5 of 83 on
 the older ones, 4 of 138 on the further clean ones, 14 of 14 and 5 of 59 on the long videos, and
 185 of 215 (on the right vehicle 156) and 8 of 320 on the set of 535. In the long videos smoke
-counts as found only at a time when there is some.
+counts as found only at a time when there is some. The rule for smoke whose owner changes was added
+after the third test; on the 758 practice clips it gives three more smoky clips an alarm in the
+right place (228 of 277 instead of 225) and two more clean ones a false alarm (9 of 481 instead of
+7); both show drifting cars with tyre smoke. Without a GPU nothing changes (the rule needs the
+motion reader).
 
 What it mistakes for exhaust most often in photos is steam and smoke that no vehicle made: 79 of
 137 such photos raise an alarm. A photo that some heads learned from was judged by the others.
@@ -927,9 +968,12 @@ What it mistakes for exhaust most often in photos is steam and smoke that no veh
 
   | Slider | 286 clips | 161 older clips | 138 clean clips | 73 long videos | 535 clips |
   |---|---|---|---|---|---|
-  | 0.25 | 143 of 145, false 1 of 141 | 76 of 78, false 6 of 83 | false 6 | 14 of 14, false 7 of 59 | 198 of 215 (right vehicle 174), false 17 of 320 |
-  | 0.5 | 143, 0 | 75, 5 | 4 | 14, 2 | 194 (169), 5 |
-  | 0.75 | 137, 0 | 74, 3 | 2 | 13, 1 | 182 (160), 3 |
+  | 0.25 | 145 of 145, false 1 of 141 | 76 of 78, false 7 of 83 | false 7 | 14 of 14, false 7 of 59 | 200 of 215 (right vehicle 174), false 21 of 320 |
+  | 0.5 | 145, 0 | 75, 5 | 4 | 14, 2 | 196 (169), 7 |
+  | 0.75 | 138, 0 | 74, 3 | 2 | 13, 1 | 184 (160), 5 |
+
+  The line of the rule for smoke whose owner changes, 0.95, moves with the slider like the others:
+  0.86 at 0.25 and 0.98 at 0.75.
 
 - **If it fails during a run** (for example a GPU out-of-memory error), the frame gets a second
   try. If that fails too, the whole file is analysed again with the next detector, exactly as if
@@ -1188,7 +1232,7 @@ above).
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `smoke_map` | the smoke detector to start with; one that cannot run hands over to the next. `smoke_map`: photos and videos; `cver`: videos use DB-Net regions confirmed by the SmokeUNet, stills the exhaust-ROI path; `unet`: the exhaust-ROI path for everything |
 | `ASG_SMOKE_MAP_STRIDE` | `auto` | run the smoke map on every (`1`) or every other (`2`) sampled frame of a video; `auto` = 1 on mps/cuda, 2 on CPU |
-| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the motion reader and the second vehicle detector of videos are left out; `1`/`true` runs them there too, which takes longer (about twice as long when it was timed, before the detector's boxes served twice and the reader rested). A Docker image has the second one only if it was built with `--build-arg FETCH_SECOND_DETECTOR=1` |
+| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the motion reader and the second vehicle detector of videos are left out; `1`/`true` runs them there too, which takes longer (self-test on the processor of the M4 MacBook Air, 31 December: 4.9 to 6.7 sampled frames a second with both, 6.4 to 6.8 without; a slower processor falls below 5 sooner). A Docker image has the second one only if it was built with `--build-arg FETCH_SECOND_DETECTOR=1` |
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_SMOKE_HELPER_BOXES` | unset → `auto` | Helper boxes in the smoke step: `auto` = on with the smoke map, on the DB-Net path on mps only; `on`/`off` (or `true`/`false`) replaces that rule |
