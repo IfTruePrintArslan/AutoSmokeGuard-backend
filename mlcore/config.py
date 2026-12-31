@@ -96,6 +96,14 @@ if not SMOKE_MAP_HEAD.is_file():    # ASG_ML_ASSETS points elsewhere: nothing do
     SMOKE_MAP_HEAD = BACKEND_ROOT / "ml_assets" / "smoke_map" / SMOKE_MAP_HEAD.name
 SMOKE_MAP_HEAD_SHA256: str = "ba6e0d672e49cbdc0c581ae7af06e29600d485e2c7fadf47b58be8666572b721"
 
+#: The second vehicle detector of videos on the smoke map (``mlcore.detector.SecondVehicleDetector``):
+#: Ultralytics' ``yolo26l-objv1-150.pt``, trained on Objects365, AGPL-3.0.  NOT committed (54 MB): the
+#: launcher / Docker build download it (``tools/fetch_vehicle_detector.py``, which repeats these pins; a
+#: test keeps the two in step).  Missing or unverified -> the first detector alone.
+SMOKE_MAP_SECOND_WEIGHTS: Path = ML_ASSETS_DIR / "yolo26l_objects365.pt"
+SMOKE_MAP_SECOND_SHA256: str = "9979d8da65b081857af3a049fb3dc40dc66a341e03a99700433400aa9be17800"
+SMOKE_MAP_SECOND_SIZE_BYTES: int = 54_105_317
+
 #: Smoke sources (``MLConfig.smoke_source``), best first.  A source whose weights are
 #: missing or do not verify hands over to the next one.
 SMOKE_SOURCE_MAP = "smoke_map"   # photos and videos: regions of the smoke map
@@ -277,6 +285,15 @@ class MLConfig:
     #: missing or does not load.  ``None``: ``yolo11s.pt`` in place of the default
     #: ``yolo11n.pt``, any other ``yolo_weights`` stays.  ``""``: ``yolo_weights`` stays.
     smoke_map_yolo_weights: str | None = None
+    #: Second vehicle detector of a video on the smoke map, for the vehicles the first has no class for.
+    #: ``None``: ``yolo26l_objects365.pt`` in ``ml_assets``; ``""``: none.  It is asked for boxes from
+    #: ``smoke_map_second_conf`` on.  At a ``conf_threshold`` above 0.35 its boxes are listed from the
+    #: threshold on, and those under it are helper boxes.
+    smoke_map_second_weights: str | None = None
+    smoke_map_second_conf: float = 0.25
+    #: On a machine without a GPU the second vehicle detector is left out, because it halves the speed of
+    #: a video there; ``True``: it runs there too.  ``ASG_SMOKE_EXTRAS_ON_CPU`` overrides.
+    smoke_extras_on_cpu: bool = False
     # The thresholds of the map hold at a ``mask_threshold`` of 0.5.  Another one moves the four
     # that decide what is smoke (``smoke_map_min_strength``, ``smoke_map_unowned_min_strength``
     # and the two for photos, ``..._photo_confirm_threshold`` and ``..._photo_unowned_threshold``),
@@ -304,19 +321,26 @@ class MLConfig:
     smoke_map_min_run: int = 3
     smoke_map_min_fraction: float = 0.30
     smoke_map_window_rows: int = 30
+    #: A second way to hold these counts, for a short strong puff on a vehicle that is in view
+    #: for long: ``smoke_map_puff_hits`` rows with smoke, ``smoke_map_puff_run`` of them in a
+    #: row, with no share and no window.  0 hits: off.  The strength below is asked in both ways.
+    smoke_map_puff_hits: int = 6
+    smoke_map_puff_run: int = 4
     #: ... and this mean strength over its strongest frames, averaged as logits (over all its
     #: frames with smoke if there are fewer).  0: not asked.  A vehicle's is taken over
     #: ``smoke_map_strength_frames`` frames at every frame rate of a video.  That number and the
-    #: window are those for a ``frame_sample_rate`` of 5 or more; below 5 both grow by 5 / rate.
+    #: window, like the puff counts above, are for a ``frame_sample_rate`` of 5 or more; below 5 they grow by 5 / rate.
     #: Where only every other sampled frame has a map, a skipped one takes over its neighbour's
     #: strength, so 6 frames are 3 maps (on 59 clean long videos: 4 false alarms instead of 3).
-    smoke_map_min_strength: float = 0.85
+    smoke_map_min_strength: float = 0.70
     smoke_map_strength_frames: int = 6
-    #: Smoke without a vehicle (:mod:`mlcore.smoke_unowned`): the same for the regions on frames
-    #: without a vehicle, joined over time.  0: never.  There is no window, and
+    #: Smoke that no box owns (:mod:`mlcore.smoke_unowned`): the strength it needs, its regions
+    #: joined over time.  0: it is never looked for.  There is no window and no puff way, and
     #: ``smoke_map_strength_frames`` is the number at three sampled frames a second: at more it
     #: grows with them (:func:`mlcore.tracking.frames_per_third`).
-    smoke_map_unowned_min_strength: float = 0.77
+    smoke_map_unowned_min_strength: float = 0.70
+    #: Whether it counts on every frame, or only on frames without a vehicle in view.
+    smoke_map_unowned_every_frame: bool = True
     #: One owner for one plume (:mod:`mlcore.plumes`): regions that touching patches of at least
     #: this P(smoke) connect are one plume, and only the vehicle it belongs to is listed with
     #: smoke.  0: every vehicle that some of the smoke was given to is.
@@ -426,8 +450,8 @@ class MLConfig:
     def moved_by_sensitivity(self, strength: float) -> float:
         """*strength*, a threshold of the smoke map, moved by ``mask_threshold``: higher is stricter.
 
-        Their logits are added.  So 0.5 changes nothing, and 0.25 and 0.75 make 0.65 and 0.94 of
-        0.85: the same step for every threshold, in the unit the map is trained in.  0 means "not
+        Their logits are added.  So 0.5 changes nothing, and 0.25 and 0.75 make 0.44 and 0.88 of
+        0.70: the same step for every threshold, in the unit the map is trained in.  0 means "not
         asked" and stays 0.
         """
         if strength <= 0 or self.mask_threshold == 0.5:
@@ -490,6 +514,9 @@ class MLConfig:
         if self.smoke_map_yolo_weights is None:
             default = self.yolo_weights == str(DEFAULT_YOLO_WEIGHTS)
             self.smoke_map_yolo_weights = str(SMOKE_MAP_YOLO_WEIGHTS) if default else ""
+        if self.smoke_map_second_weights is None:
+            self.smoke_map_second_weights = str(SMOKE_MAP_SECOND_WEIGHTS)
+        self.smoke_map_second_conf = float(min(max(self.smoke_map_second_conf, 0.01), 0.99))
         for name in ("smoke_map_min_blocks", "smoke_map_photo_min_blocks", "smoke_map_min_hits",
                      "smoke_map_min_run", "smoke_map_strength_frames"):
             setattr(self, name, max(1, int(getattr(self, name))))
@@ -501,6 +528,8 @@ class MLConfig:
             setattr(self, name, score)
         self.smoke_map_min_fraction = float(min(max(self.smoke_map_min_fraction, 0.0), 1.0))
         self.smoke_map_window_rows = max(0, int(self.smoke_map_window_rows))
+        self.smoke_map_puff_hits = max(0, int(self.smoke_map_puff_hits))
+        self.smoke_map_puff_run = max(1, int(self.smoke_map_puff_run))
         self.dbnet_weights = (os.environ.get("ASG_DBNET_WEIGHTS", "").strip()
                               or (str(self.dbnet_weights) if self.dbnet_weights else str(DBNET_WEIGHTS)))
         self.dbnet_stride = _stride(os.environ.get("ASG_DBNET_STRIDE", "").strip() or self.dbnet_stride)
@@ -521,6 +550,11 @@ class MLConfig:
         if not self.smoke_helper_boxes:
             logger.warning("Unknown smoke_helper_boxes %r; using 'auto'.", helper_boxes)
             self.smoke_helper_boxes = "auto"
+        env_extras = os.environ.get("ASG_SMOKE_EXTRAS_ON_CPU", "").strip().lower()
+        if env_extras in _TRUTHY | _FALSEY:
+            self.smoke_extras_on_cpu = env_extras in _TRUTHY
+        elif env_extras:
+            logger.warning("Ignoring ASG_SMOKE_EXTRAS_ON_CPU=%r: not true or false.", env_extras)
         self.smoke_helper_min_conf = float(min(max(self.smoke_helper_min_conf, 0.01), self.conf_threshold))
         self.smoke_helper_confirm_min_prob = float(min(max(self.smoke_helper_confirm_min_prob, 0.01), 0.99))
         return self

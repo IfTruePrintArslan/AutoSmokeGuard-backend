@@ -1,23 +1,24 @@
-"""Smoke without a vehicle in a video: regions of the smoke map on frames without a vehicle, joined over time.
+"""Smoke without a vehicle in a video: regions of the smoke map that no box owns, joined over time.
 
 Why
 ---
 The detector misses some vehicles altogether: one behind its own smoke, one cut off by the
 picture's edge, a machine it has no class for.  Their smoke belongs to no box, so the video
-stayed silent however plain it was.
+stayed silent however plain it was, also while other vehicles were in view.
 
 Rule
 ----
-* A sampled frame is *free* when the detector has no vehicle box on it; helper boxes do not
-  matter, except those a vehicle threshold above the default has made of vehicle boxes.  On a
-  free frame every region of the smoke map that no helper box owns counts, on any other frame
-  none: there it is as a rule the smoke of the vehicle in the picture.
+* On every sampled frame the regions of the smoke map that neither a vehicle box nor a helper
+  box owns count.  With ``smoke_map_unowned_every_frame`` off, only those of a frame without a
+  vehicle box do; helper boxes do not matter there, except those a vehicle threshold above the
+  default has made of vehicle boxes.
 * Regions are joined into *chains*, frame by frame.  A chain takes a region when its own newest
   one is at most :data:`MAX_GAP` sampled frames without it back, and the two boxes overlap (IoU
   over :data:`MIN_IOU`) or lie close (their centres less than :data:`MAX_DISTANCE` of the
   longest side of the two apart).  The best overlap is served first, then the smallest distance;
   a region and a chain are used once a frame.  A region that is left over starts a chain.
-* A chain is smoke when it has the hits and the run a vehicle needs, and over its strongest
+* A chain is smoke when it has the hits and the run a vehicle needs (the puff way of a vehicle
+  is not for it), and over its strongest
   regions at least ``smoke_map_unowned_min_strength``.  Their number grows with the frame rate
   (:func:`mlcore.tracking.frames_per_third`), where a vehicle's is the same at every one.
 * It is reported only when no vehicle and no helper box of the video smokes.  Next to one it is
@@ -171,7 +172,7 @@ class UnownedSmoke:
 
     def __init__(self, rule: PersistenceRule, max_pictures: int) -> None:
         #: What a chain needs.  No share: with gaps of two frames it is always above 30 %.
-        self.rule = rule._replace(min_fraction=0.0, window_rows=0)
+        self.rule = rule._replace(min_fraction=0.0, window_rows=0, puff_hits=0, puff_run=0)
         self.max_pictures = max_pictures
         self.chains: list[_Chain] = []
         self._joiner = RegionChains()

@@ -389,3 +389,15 @@ def signed_media_path(url):
     verdict = check_signature(relative, query['exp'][0], query['sig'][0])
     assert verdict is None, f'{url}: {verdict}'
     return relative
+
+
+@pytest.fixture(autouse=True)
+def no_second_vehicle_detector(monkeypatch):
+    """The second vehicle detector is off unless a test turns it on.
+
+    Its file is downloaded at setup, so without this the runs of a developer's machine
+    would load the real network where those of CI do not.
+    """
+    from mlcore import config
+
+    monkeypatch.setattr(config, 'SMOKE_MAP_SECOND_WEIGHTS', '', raising=False)

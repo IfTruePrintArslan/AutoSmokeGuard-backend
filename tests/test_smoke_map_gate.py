@@ -38,7 +38,8 @@ CAR_SMOKE, TRUCK_SMOKE = (48, 112, 96, 144), (224, 176, 272, 208)
 
 @pytest.fixture(autouse=True)
 def no_environment_override(monkeypatch):
-    for name in ('ASG_SMOKE_SOURCE', 'ASG_SMOKE_MAP_STRIDE', 'ASG_SMOKE_HELPER_BOXES', 'ASG_DBNET_STRIDE'):
+    for name in ('ASG_SMOKE_SOURCE', 'ASG_SMOKE_MAP_STRIDE', 'ASG_SMOKE_HELPER_BOXES', 'ASG_SMOKE_EXTRAS_ON_CPU',
+                 'ASG_DBNET_STRIDE'):
         monkeypatch.delenv(name, raising=False)
 
 

@@ -34,7 +34,7 @@ Stride, carry-over on skipped frames and helper boxes are those of
 The detector can miss a vehicle that smokes.  When no vehicle and no helper box in a photo
 has smoke, :meth:`MapSource.unidentified` reports the strong regions that belong to no box, as
 one finding of a vehicle type of its own.  In a video :meth:`MapSource.free_regions` hands over
-the regions of every frame without a vehicle, and :mod:`mlcore.smoke_unowned` decides after the
+the regions of every frame that no box owns, and :mod:`mlcore.smoke_unowned` decides after the
 scan.  So does :mod:`mlcore.plumes` with what :meth:`MapSource.plume_regions` says of every map: which
 of several vehicles with smoke is the one that makes it.  That one also gets what the others had of it, so
 in a video the record keeps its ``regions`` apart (:class:`SmokeRegion`, added up again by
@@ -146,16 +146,38 @@ class MapSource(RegionSource):
         #: (index of the frame, its regions).
         self._collects_free = not one_frame and config.smoke_map_unowned_min_strength > 0
         self._free: tuple[int, FreeFrame | None] = (-1, None)
+        #: Whether :meth:`free_regions` is asked on frames with a vehicle in view as well.
+        self.free_on_every_frame = self._collects_free and config.smoke_map_unowned_every_frame
         #: From which P(smoke) on touching patches are one plume (:meth:`plume_regions`); 0: nobody asks.
         self._part_threshold = 0.0 if one_frame else config.smoke_map_part_threshold
+        #: The frame :meth:`has_regions` looked at, its map and regions, until the step that needs them.
+        self._looked: tuple[np.ndarray, np.ndarray, list[dict[str, Any]]] | None = None
         #: Numbers for the regions of the run.
         self._numbers = count()
         #: Set when the vehicle threshold is above the default: a box from this confidence on is not listed
         #: then, but there is a vehicle in the picture all the same, and loose smoke is as a rule that vehicle's.
         self.in_view_conf = (MAX_VEHICLE_THRESHOLD
-                             if self._collects_free and config.conf_threshold > MAX_VEHICLE_THRESHOLD else None)
+                             if self._collects_free and not self.free_on_every_frame
+                             and config.conf_threshold > MAX_VEHICLE_THRESHOLD else None)
+
+    def has_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> bool:
+        """Whether the map of this video frame has a region: somewhere smoke that could be a vehicle's.
+
+        Call before :meth:`analyze`; the map runs here then, and the steps that follow use it.
+        ``False`` on a frame the map skips (stride 2).
+        """
+        self._looked = None
+        if self.stride > 1 and index % self.stride:
+            return False
+        regions = self._regions(raw, working)
+        self._looked = (raw, self._grid, regions)
+        return bool(regions)
 
     def _regions(self, raw: np.ndarray, working: np.ndarray) -> list[dict[str, Any]]:
+        looked, self._looked = self._looked, None
+        if looked is not None and looked[0] is raw:
+            self._grid, self.regions = looked[1], looked[2]
+            return self.regions
         regions = super()._regions(raw, working)
         for region in regions:
             region["number"] = next(self._numbers)
@@ -231,11 +253,12 @@ class MapSource(RegionSource):
         }
 
     def free_regions(self, raw: np.ndarray, working: np.ndarray, index: int) -> FreeFrame | None:
-        """The regions no helper box owns on a video frame without a vehicle in view; ``None``: there are none.
+        """The regions no box owns on a video frame; ``None``: there are none.
 
-        For such a frame only, after :meth:`analyze` and :meth:`analyze_helpers`.  They have no use
-        for the map on a frame without any box, so there it runs here.  A skipped frame (stride 2)
-        takes over the regions of the frame before, unchanged, if that had no vehicle either.
+        Call after :meth:`analyze` and :meth:`analyze_helpers`; without :attr:`free_on_every_frame`
+        only for a frame without a vehicle in view.  Those two have no use for the map on a frame
+        without any box, so there it runs here.  A skipped frame (stride 2) takes over the regions of
+        the frame before, unchanged, if this was called for that one.
         """
         if not self._collects_free:
             return None

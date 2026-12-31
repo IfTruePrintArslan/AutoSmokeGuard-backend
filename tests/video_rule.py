@@ -7,6 +7,7 @@ what came out.  A video is
 
     {"fps": 30.0, "sample_rate": 5, "stride": 1,        stride 2: the map runs on frames 0, 2, 4, ...
      "vehicles": [2, 0, 0],                             vehicle boxes on every sampled frame
+     "every_frame": true,                               smoke_map_unowned_every_frame, if not the shipped one
      "regions": [[[x0, y0, x1, y1, strength]], [], []], regions no box owns, on every sampled frame
      "tracks": [{"id": 0, "rows": [[step, strength or null]]},
                 {"id": "h0", "same_as": [0],            a vehicle with helper boxes, and its own tracks;
@@ -69,7 +70,8 @@ def collected(video, cfg):
     for step, boxes in enumerate(video['vehicles']):
         detections = [A_CAR] * boxes
         source.analyze(step, picture, detections, 0, index=step)
-        found = None if detections else source.free_regions(step, picture, step)
+        found = (source.free_regions(step, picture, step)
+                 if source.free_on_every_frame or not detections else None)
         if found is not None:
             unowned.add(step, step, step / 3, found, picture)
     return unowned
@@ -78,6 +80,7 @@ def collected(video, cfg):
 def judge(video, p, p_u):
     """What the rule makes of *video* when a vehicle needs the strength *p* and smoke without one *p_u*."""
     cfg = MLConfig(frame_sample_rate=video.get('sample_rate', 5), smoke_map_min_strength=p,
+                   smoke_map_unowned_every_frame=video.get('every_frame', True),
                    smoke_map_unowned_min_strength=p_u).validate()
     rule = P._persistence_rule(cfg, MAP_RUN)
 

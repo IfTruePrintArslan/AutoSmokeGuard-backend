@@ -499,18 +499,23 @@ In a video **a vehicle smokes** when both hold:
   row (`smoke_map_window_rows`), so that a long drive without smoke does not hide a
   short stretch with it. A shorter window is also stricter in one case: a vehicle seen on
   32 frames with 5 hits at each end passes with a window of 60 and fails with this one,
-  because no 30 of those frames hold more than 8 of the hits;
-- *strength*: the mean over its strongest frames, averaged as logits, is at least 0.85
-  (`smoke_map_min_strength`). These are 6 frames at every frame rate
+  because no 30 of those frames hold more than 8 of the hits. A short strong puff counts
+  without the share and the window: 6 frames with a region, 4 of them in a row
+  (`smoke_map_puff_hits`, `_puff_run`; 0 hits switches it off). A few seconds of smoke from
+  a vehicle that stays long in view are less than 30 % of any stretch;
+- *strength*, asked in both cases: the mean over its strongest frames, averaged as logits,
+  is at least 0.70 (`smoke_map_min_strength`). Smoke that is plain to a viewer often has a
+  strength between 0.7 and 0.85. The strongest frames are 6 at every frame rate
   (`smoke_map_strength_frames`). If the vehicle has fewer frames with a region, it is the
   mean over all of them. Where only every other sampled frame gets a map (on CPU), the
   skipped one takes over its neighbour's strength, so 6 frames are 3 maps; on the 59 clean
   long videos that makes 4 false alarms instead of 3.
 
-The 30 and the 6 were measured with every 5th frame sampled (`frame_sample_rate` 5, the
-default) and stay as they are above that rate. Below it both grow by 5 / rate, rounded, so
-that they cover the same time: at rate 1 the window is 150 frames and the strength is over
-30. The 4, the 3 and the 30 % do not change.
+The 30, the 6 strongest and the 6 and 4 of a puff were measured with every 5th frame sampled
+(`frame_sample_rate` 5, the default) and stay as they are above that rate. Below it they grow
+by 5 / rate, rounded, so that they cover the same time: at rate 1 the window is 150 frames,
+the strength is over 30 and a puff is 30 frames with a region, 20 of them in a row. The 4,
+the 3 and the 30 % do not change.
 
 Only these vehicles keep their smoke in the result, get a plate reading and count for
 the severity. A region of another vehicle can be as faint as 0.2 and says nothing by
@@ -558,22 +563,25 @@ cloud, only one of them is listed, and it gets the smoke of both.
 (`smoke_map_photo_*`), because one look has to decide: a region, P ≥ 0.2 here as well, is
 smoke when the mean of its five highest patches is at least 0.50.
 
-**Smoke without a vehicle.** The detector can miss the vehicle altogether. So if no vehicle
-and no helper box in the photo or video has smoke, smoke that belongs to no box can count
-as well. It is then **one finding of the type `unidentified`, "Vehicle not identified"**:
+**Smoke without a vehicle.** The detector can miss the vehicle that smokes, also while it
+sees others. So if no vehicle and no helper box in the photo or video has smoke, smoke that
+belongs to no box can count as well. It is then **one finding of the type `unidentified`,
+"Vehicle not identified"**:
 
 - *in a photo*, all regions that belong to no box and have a strength of at least 0.60,
   together (`smoke_map_photo_unowned_threshold`, 0 switches it off);
-- *in a video*, regions on the sampled frames without any vehicle box, followed over time
+- *in a video*, regions on the sampled frames that belong to no box, followed over time
   (`mlcore/smoke_unowned.py`). A region continues one from up to three sampled frames
   before if the two overlap or lie close together. What has 4 regions this way, 3 of them
-  on frames in a row, and a strength of at least 0.77 over its strongest ones is smoke
+  on frames in a row, and a strength of at least 0.70 over its strongest ones is smoke
   (`smoke_map_unowned_min_strength`, 0 switches it off). Unlike a vehicle's, this strength is
   taken over 6 regions only where three frames a second are sampled and over as many times
   more where they lie closer: 12 at 25 or 30 frames a second, of which every fifth is
-  sampled, and 24 at 60. There is no window. Frames with a vehicle box are left
-  out, because there loose smoke is nearly always that vehicle's. A box from 0.35 on counts
-  for that also when a stricter vehicle threshold keeps it out of the list.
+  sampled, and 24 at 60. There is no window and no puff rule. Every frame counts, with a
+  vehicle in view or not (`smoke_map_unowned_every_frame`): the smoking vehicle is often
+  one the detector has no box for, beside others that it has. Switched off, only frames
+  without a vehicle box count, and a box from 0.35 on is one also when a stricter vehicle
+  threshold keeps it out of the list.
 
 The finding is a row in `vehicles` with the box around the smoke, without a detector
 confidence, a crop or a plate reading; in a video it is one such row for every sampled
@@ -586,8 +594,8 @@ valid result. The other two smoke detectors have no such finding.
 The map runs on every sampled frame on a GPU (mps/cuda) and on every other one on
 CPU, where a vehicle on the skipped frame keeps the previous frame's region if its box
 overlaps a vehicle that had one with IoU ≥ 0.3 (`MLConfig.smoke_map_stride`,
-`ASG_SMOKE_MAP_STRIDE=1|2|auto`), and a skipped frame without a vehicle the previous
-frame's regions if that had none either.
+`ASG_SMOKE_MAP_STRIDE=1|2|auto`), and the regions of the previous frame that belonged to
+no box are taken over as they are.
 
 **The vehicles** are found by `ml_assets/yolo11s.pt` instead of the default `yolo11n.pt`
 (`smoke_map_yolo_weights`): smoke needs a vehicle box to belong to, and the larger model
@@ -596,6 +604,53 @@ confidences are higher as well (0.75 against 0.67 on boxes both found). Both fil
 committed. The other two smoke detectors keep `yolo11n`, which they were measured with,
 and so does the map if `yolo11s.pt` is missing or does not load. A detector named in the
 request (`settings.model`) is used as it is.
+
+**A second vehicle detector in videos.** `yolo11s` knows only car, motorcycle, bus and truck:
+it has no class for a tractor or a machine and misses some motorcycles seen from close by, and
+their smoke then goes to a neighbour. So a video on the smoke map is also read by Ultralytics'
+`yolo26l-objv1-150.pt`, trained on Objects365 (`smoke_map_second_weights`, kept as
+`ml_assets/yolo26l_objects365.pt`; `""` switches it off). Its boxes are vehicles of the list and
+decide alarms like the first detector's. It is asked on the sampled frames whose map has a region
+and, once it has added a vehicle of its own, on the two sampled frames after that one as well:
+it follows the vehicle until two frames in a row are without it. So a tractor or a machine is
+counted over the frames it is seen on, not only over those with smoke. It sees the same picture
+as the first detector, at 640 pixels, and is asked for boxes from confidence 0.25
+(`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35 its boxes are
+listed from that threshold on, and those under it are helper boxes like the first detector's:
+never listed unless they smoke. Of these classes only:
+
+| Its class | Listed as |
+|---|---|
+| car, suv, van, sports car, race car, ambulance | `car` |
+| truck, pickup truck, fire truck | `truck` |
+| bus | `bus` |
+| motorcycle | `motorcycle` |
+| machinery vehicle, crane, train, tricycle, rickshaw | `vehicle` |
+
+A box of it that is the same vehicle as one of the first detector (IoU 0.5 or more, or 90 % of
+the smaller box inside the other) or as a surer one of its own is left out. The others are
+vehicles like any: tracked, given smoke, listed, their plates read, counted. A helper box that
+is the same vehicle as one of them is dropped. Photos and the other smoke sources do not use it.
+
+**Without a GPU it is left out**, because a video there is read about half as fast with it
+(2.15 instead of 2.8 sampled frames a second on the machine it was timed on, against a
+requirement of 5): `smoke_source` then has `second_vehicle_detector` `null` with the reason.
+`smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs it there too.
+
+If its file is missing or does not verify, does not load, or it fails on a frame, the run goes
+on with the first detector alone and never fails because of it. For a video on the smoke map
+`smoke_source` has `second_vehicle_detector` (the file name, or `null`) and
+`second_vehicle_detector_reason`; a video of one sampled frame is treated like a photo and
+has neither.
+
+| File | In git | Size (bytes) | How it gets there | Licence |
+|---|---|---|---|---|
+| `ml_assets/yolo11s.pt` | yes | 19 MB | part of the source tree | AGPL-3.0 |
+| `ml_assets/yolo26l_objects365.pt` | no | 54,105,317 | the launcher (phase "ML assets — second vehicle detector"), the Docker build (`--build-arg FETCH_SECOND_DETECTOR=0` to skip) or `python tools/fetch_vehicle_detector.py`; sha256 `9979d8da…7800` | AGPL-3.0 |
+
+The second file is the unchanged asset of
+<https://github.com/ultralytics/assets/releases/tag/v8.4.0>, used only when its sha256 matches
+the pin in `mlcore/config.py`; see `THIRD_PARTY_NOTICES.md`.
 
 **The list and the pictures** (they never change whether there is an alarm):
 
@@ -638,22 +693,25 @@ new videos are still missed**: of the 12 missed ones 7 show only faint smoke, an
 vehicle is only partly in view. The 95 % interval of the 28 of 40 is 55 to 82 %, that of the
 0 of 87 is 0 to 4 %. The clips are 5 to 10 seconds long and ran on mps, with a map on every
 sampled frame. The test ran with a window of 60 sampled frames and, for a vehicle, the 12
-strongest frames at 25 or 30 frames a second, not with the rule for videos described above.
+strongest frames at 25 or 30 frames a second. That is neither the rule of the second test below
+nor the rule for videos described above, which is newer than both.
 
-**A second test, on harder clips.** On the evening of the same day the rule for videos
-described above and the one before it (a window of 60 sampled frames, 12 strongest frames) ran
+**A second test, on harder clips.** On the evening of the same day the rule for videos merged
+on 29 December (a minimum strength of 0.85 for a vehicle and 0.77 for smoke without one; the
+rule before the one described above) and the one before it (a window of 60 sampled frames, 12
+strongest frames) ran
 once over 200 other clips from public video collections, graded in the same way. They hold far
 more than ordinary traffic: tractor pulls, mower races, engines filmed from close up. In 29 of
 the 80 smoky ones the smoke shows for less than half of the clip.
 
-| | This rule | Before |
+| | Rule of 29 December | Before it |
 |---|---|---|
 | Clips with a smoking vehicle: alarm, and in the right place | 45 of 80 (56 %) | 40 of 80 (50 %) |
 | Smoky clips with any alarm | 63 of 80 | 56 of 80 |
 | Clean clips with a false alarm | 2 of 120 | 0 of 120 |
 | Alarms on the smoky clips that are right | 49 of 71 | 42 of 62 |
 
-The new rule gains five clips and loses none. The 95 % interval of the 45 of 80 is 45 to 67 %.
+The rule of 29 December gains five clips and loses none. The 95 % interval of the 45 of 80 is 45 to 67 %.
 **Smoke that shows for at least half of the clip raises an alarm in 47 of 51 clips, but only in
 35 of them on the right thing.** Where the smoke is short, 16 of 29 clips have an alarm, 10 of
 them the right one. In the 18 clips whose alarm does not count, the smoke of a mower, tractor,
@@ -701,8 +759,8 @@ was judged by the others.
 - **Sensitivity.** The admin's `smoke_mask_threshold` (0.5 by default) and the slider of
   the upload page, which sets it for one run (0.25 to 0.75), move the strength that smoke
   must have: with and without a vehicle, in videos and in photos. The logits are added
-  (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.85
-  becomes 0.65 at 0.25 and 0.94 at 0.75. The region thresholds and the counts of frames
+  (`MLConfig.moved_by_sensitivity`), so 0.5 changes nothing, and a threshold of 0.70
+  becomes 0.44 at 0.25 and 0.88 at 0.75. The region thresholds and the counts of frames
   stay, and so does the vehicle threshold. On 182 development videos (102 clean, 80 with
   smoke), with a map on every sampled frame, 0.5 finds 75, with 5 false alarms; 0.25 finds
   no more and has 9; 0.75 finds 67, with 2. With a map on every other frame (CPU) these are
@@ -745,7 +803,8 @@ failed, a missing `yolo11s.pt`, a vehicle detector that failed on every frame ("
 says nothing then) or on a tenth of them or more (some vehicles may be missing), a file of
 which no frame could be processed. A detector chosen by a setting is no backup. Before a run,
 `GET /api/health/` says whether both files of the map are there and match
-(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), and
+(`ml_assets.smoke_map`; without them the app still works, so `status` stays `ok`), the same for
+the second vehicle detector (`ml_assets.second_vehicle_detector`), and
 `GET /api/settings` whether the next analysis will use it (`runtime.smoke_map`).
 
 ### Helper boxes: smoke of vehicles the detector is unsure about
@@ -954,6 +1013,7 @@ above).
 | `ASG_FORCE_CPU` | unset | `1`/`true`/`yes`/`on` forces `cpu`, skipping `cuda`/`mps` auto-detection |
 | `ASG_SMOKE_SOURCE` | `smoke_map` | the smoke detector to start with; one that cannot run hands over to the next. `smoke_map`: photos and videos; `cver`: videos use DB-Net regions confirmed by the SmokeUNet, stills the exhaust-ROI path; `unet`: the exhaust-ROI path for everything |
 | `ASG_SMOKE_MAP_STRIDE` | `auto` | run the smoke map on every (`1`) or every other (`2`) sampled frame of a video; `auto` = 1 on mps/cuda, 2 on CPU |
+| `ASG_SMOKE_EXTRAS_ON_CPU` | unset → off | on a machine without a GPU the second vehicle detector of videos is left out; `1`/`true` runs it there too, at about half the speed |
 | `ASG_DBNET_WEIGHTS` | `<ASG_ML_ASSETS>/dbnet/Coarse2fine.pth` | DB-Net checkpoint (sha256-pinned; missing or wrong → exhaust-ROI path with the reason in `smoke_source`) |
 | `ASG_DBNET_STRIDE` | `auto` | run DB-Net on every (`1`) or every other (`2`) sampled frame; `auto` = 1 on mps/cuda, 2 on CPU |
 | `ASG_SMOKE_HELPER_BOXES` | unset → `auto` | Helper boxes in the smoke step: `auto` = on with the smoke map, on the DB-Net path on mps only; `on`/`off` (or `true`/`false`) replaces that rule |

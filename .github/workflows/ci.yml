@@ -286,7 +286,7 @@ jobs:
       - name: Build backend image
         # FETCH_*=0: no weight downloads per push (Google Drive has a quota); the
         # image then runs the shipped smoke path, which is what this job checks.
-        run: docker build --build-arg FETCH_DBNET=0 --build-arg FETCH_SMOKE_MAP=0 -t asg-backend:ci .
+        run: docker build --build-arg FETCH_DBNET=0 --build-arg FETCH_SMOKE_MAP=0 --build-arg FETCH_SECOND_DETECTOR=0 -t asg-backend:ci .
 
       - name: Run container
         # --network host: the service's published port is on the runner's

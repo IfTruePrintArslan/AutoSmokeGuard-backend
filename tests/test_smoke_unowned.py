@@ -390,11 +390,13 @@ def test_only_when_no_vehicle_of_the_video_smokes(run, tmp_path, beside, kinds):
 
 
 def test_a_frame_with_a_vehicle_is_not_used(run):  # noqa: F811
-    """Neither its region nor its place in the row of frames: the run of three is broken there."""
+    """Switched to frames without a vehicle only.  Neither its region nor its place in the row of
+    frames counts: the run of three is broken there."""
     busy = ([CAR_ROW], [(*SMOKE, 0.95)])
-    result = run([PASSING[2], PASSING[2], busy, PASSING[2], PASSING[2], PASSING[2]])
+    off = {'smoke_map_unowned_every_frame': False}
+    result = run([PASSING[2], PASSING[2], busy, PASSING[2], PASSING[2], PASSING[2]], **off)
     assert [v['frame_number'] for v in findings(result)] == [0, 1, 3, 4, 5]
-    assert findings(run([PASSING[2], PASSING[2], busy, PASSING[2], PASSING[2]], 'b')) == []
+    assert findings(run([PASSING[2], PASSING[2], busy, PASSING[2], PASSING[2]], 'b', **off)) == []
 
 
 def test_smoke_a_helper_box_owns_is_not_used(run):  # noqa: F811
