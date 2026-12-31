@@ -36,7 +36,14 @@ from .config import (
     device_string,
     empty_device_cache,
 )
-from .detector import SECOND_FOLLOW_FRAMES, SecondVehicleDetector, VehicleDetector, _same_vehicle
+from .detector import (
+    SECOND_EMPTY_LOOKS,
+    SECOND_FOLLOW_FRAMES,
+    SECOND_PAUSE_FRAMES,
+    SecondVehicleDetector,
+    VehicleDetector,
+    _same_vehicle,
+)
 from .intensity import (
     REFERENCE_FRAME_AREA,
     aggregate,
@@ -461,6 +468,8 @@ class _FrameAnalyzer:
         self._second_own: int | None = None
         #: The last sampled frame it looked at, and what it saw there (its ``look``); ``None``: none yet.
         self._second_look: tuple[int, Any] | None = None
+        #: How many of its looks in a row added no vehicle.
+        self._second_empty = 0
         self.segmenter = SmokeSegmenter(config)
         #: The region source (smoke map or DB-Net); ``None`` keeps the shipped path.
         self.cver: Any = None
@@ -633,15 +642,19 @@ class _FrameAnalyzer:
         SECOND_FOLLOW_FRAMES sampled frames after one on which it added a vehicle.  Without the latter a
         vehicle that only it sees would be there on frames with smoke alone: all its rows would have smoke
         and follow one another.  Of two such frames in a row it looks at the first alone, and what it saw
-        there serves on both (:meth:`_second_vehicles`).  Its boxes join *detections*, and the helper boxes
-        of *weaker* that double one of them leave it; at a vehicle threshold above the default, its boxes
-        under it join *weaker* (both lists are changed in place).  On a second try it finds those it added
-        already, so it adds nothing twice.
+        there serves on both (:meth:`_second_vehicles`).  Once SECOND_EMPTY_LOOKS looks in a row have added
+        nothing it pauses: a region is no reason to ask it then on the SECOND_PAUSE_FRAMES sampled frames
+        after a look, whose boxes do not serve again either.
+
+        Its boxes join *detections*, and the helper boxes of *weaker* that double one of them leave it; at a
+        vehicle threshold above the default, its boxes under it join *weaker* (both lists are changed in
+        place).  On a second try it finds those it added already, so it adds nothing twice.
         """
         if getattr(self, "second", None) is not None:
             region = cver.has_regions(raw, working, seq)        # the map of the frame is made first
-            last = getattr(self, "_second_own", None)
-            if region or last is not None and seq - last <= SECOND_FOLLOW_FRAMES:
+            follows = self._second_own is not None and seq - self._second_own <= SECOND_FOLLOW_FRAMES
+            pauses = self._second_empty >= SECOND_EMPTY_LOOKS and seq - self._second_look[0] <= SECOND_PAUSE_FRAMES
+            if follows or region and not pauses:
                 found, below = self._second_vehicles(working, detections, weaker, seq)
                 if found or below:
                     self._second_own = seq
@@ -672,13 +685,17 @@ class _FrameAnalyzer:
         compared with that frame's own vehicles.  So it looks at half as many, and the alarms of the
         practice clips were as good.  A second try on a frame does not look again either.
         """
-        looked_at, seen = getattr(self, "_second_look", None) or (None, None)
+        looked_at, seen = self._second_look or (None, None)
+        looks = looked_at is None or seq - looked_at > 1
         try:
-            if looked_at is None or seq - looked_at > 1:
+            if looks:
                 seen = self.second.look(working)
                 self._second_look = seq, seen
             if seen is not None:
-                return self.second.compare(seen, detections, weaker)
+                found, below = self.second.compare(seen, detections, weaker)
+                if looks:
+                    self._second_empty = 0 if found or below else self._second_empty + 1
+                return found, below
         except Exception:  # noqa: BLE001 - it must never fail a run
             logger.debug("Second vehicle detector", exc_info=True)
         self.second = None

@@ -422,6 +422,73 @@ def test_it_follows_its_vehicle_until_two_frames_are_without_it(networks, monkey
     assert frames_with(result, 'vehicle') == listed
 
 
+# --------------------------------------------------------------------------- #
+# after four looks for nothing
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize('stride', ['1', '2'])
+def test_after_four_looks_for_nothing_it_looks_at_every_fourth_frame(networks, monkeypatch, tmp_path, second, stride):
+    networks()
+    model = Watches()
+    clip_of(monkeypatch, tmp_path, second(model=model, smoke_map_stride=stride), [[TRUCK_SMOKE]] * 24)
+    assert model.frames == [0, 2, 4, 6, 10, 14, 18, 22]
+
+
+@pytest.mark.parametrize('every, looks', [(3, [0, 3, 6, 9, 15, 21, 27]), (4, range(0, 30, 4)), (7, range(0, 30, 7))])
+def test_the_pause_is_counted_from_its_last_look(networks, monkeypatch, tmp_path, second, every, looks):
+    """Regions that are rare are looked at as before."""
+    networks()
+    model = Watches()
+    clip_of(monkeypatch, tmp_path, second(model=model), [[] if n % every else [TRUCK_SMOKE] for n in range(30)])
+    assert model.frames == list(looks)
+
+
+@pytest.mark.parametrize('threshold', [0.35, 0.75], ids=['a vehicle', 'a helper box'])
+def test_a_vehicle_it_adds_ends_the_pause_and_the_count(networks, monkeypatch, tmp_path, second, threshold):
+    networks()
+    model = Passes(*range(10, 14))
+    result = clip_of(monkeypatch, tmp_path, second(model=model, conf_threshold=threshold), [[TRUCK_SMOKE]] * 30)
+    assert model.frames == [0, 2, 4, 6, 10, 12, 14, 16, 18, 20, 24, 28]
+    assert frames_with(result, 'vehicle') == list(range(10, 14))
+
+
+@pytest.mark.parametrize('missed, looks, listed', [
+    ((7,), [0, 2, 4, 6, 10], []),                       # the first frame of a pause
+    ((5,), [0, 2, 4, 6, 10], [5]),                      # one before it
+    ((5, 7), [0, 2, 4, 6, 8, 12], [5, 7])])             # 7 is a frame on which it follows its own of 5
+def test_a_pause_never_cuts_the_frames_on_which_it_follows(networks, monkeypatch, tmp_path, second, missed, looks,
+                                                           listed):
+    """The first detector has the vehicle as well, but on the frames it *missed*.
+
+    There the boxes of the last look add it, though not in a pause.
+    """
+    networks()
+    model, truck = Watches(TRACTOR), (*TRUCK_ROW[:4], 0.9, TRUCK)
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([CAR_ROW] if n in missed else [CAR_ROW, truck], [TRUCK_SMOKE]) for n in range(13)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model))
+    assert model.frames == looks
+    assert [v['frame_number'] for v in result['vehicles'] if v['confidence'] == TRACTOR[4]] == listed
+
+
+@pytest.mark.parametrize('bad', [0, 6, 7, 10])
+def test_a_second_try_neither_looks_nor_counts_again(networks, monkeypatch, tmp_path, second, bad):
+    """On the frame of a look, of the fourth one, of a pause and of the look after it."""
+    from mlcore.smoke_map_source import MapSource
+
+    networks()
+    model, planes, calls = Watches(), MapSource.plume_regions, []
+
+    def fails_once(self, boxes):
+        calls.append(1)
+        if len(calls) == bad + 1:
+            raise RuntimeError('out of memory')
+        return planes(self, boxes)
+
+    monkeypatch.setattr(MapSource, 'plume_regions', fails_once)
+    clip_of(monkeypatch, tmp_path, second(model=model), [[TRUCK_SMOKE]] * 14)
+    assert len(calls) == 15 and model.frames == [0, 2, 4, 6, 10]
+
+
 def test_a_box_the_first_one_has_already_is_not_followed(networks, monkeypatch, tmp_path, second):
     networks()
     model = Watches(row(CAR_ROW[:4], 0.9, 'suv'))
