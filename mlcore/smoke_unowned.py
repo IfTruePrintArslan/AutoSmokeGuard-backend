@@ -302,6 +302,18 @@ class AnyOwnerSmoke(UnownedSmoke):
 
     stopped = False
 
+    def __init__(self, rule: PersistenceRule, max_pictures: int) -> None:
+        super().__init__(rule, max_pictures)
+        #: Verdict of each chain, by how many sightings it was reached with.
+        self._verdicts: dict[int, tuple[int, bool]] = {}
+
+    def _passes(self, chain: _Chain) -> bool:
+        """As for :class:`UnownedSmoke`, judged once until the chain grows: the pictures ask on every frame."""
+        known = self._verdicts.get(chain.track.track_id)
+        if known is None or known[0] != len(chain.sightings):
+            known = self._verdicts[chain.track.track_id] = len(chain.sightings), super()._passes(chain)
+        return known[1]
+
     def stop(self) -> None:
         """Forget everything: another alarm is certain, so this finding will not be asked for."""
         self.stopped = True

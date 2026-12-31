@@ -76,7 +76,6 @@ from .tracking import (
     iou,
     mean_strength,
     persistent_tracks,
-    track_is_persistent,
 )
 
 logger = logging.getLogger("asg.ml")
@@ -515,6 +514,8 @@ class _FrameAnalyzer:
         self.free_regions: FreeFrame | None = None
         #: All regions of the last frame whoever owns them, for the same module: videos behind the motion reader only.
         self.all_regions: FreeFrame | None = None
+        #: Whether collecting those failed; they are not asked for again in this video.
+        self.all_regions_failed = False
         #: All regions of the last frame for mlcore.plumes: videos on the smoke map only.  ``None``: no region,
         #: or the map did not run on it.
         self.plume_regions: list[PlumeRegion] | None = None
@@ -702,7 +703,12 @@ class _FrameAnalyzer:
         else:
             self.free_regions = cver.free_regions(raw, working, seq)
         self.plume_regions = cver.plume_regions([*detections, *helpers])
-        self.all_regions = cver.all_regions(raw, working, seq)      # last: the others decide whether the map runs
+        if not getattr(self, "all_regions_failed", False):
+            try:
+                self.all_regions = cver.all_regions(raw, working, seq)  # last: the others decide if the map runs
+            except Exception:  # noqa: BLE001 - costs the finding that asks for them, not the smoke map
+                logger.warning("Smoke whose owner changes is not looked for any more in this video.", exc_info=True)
+                self.all_regions_failed = True
         return smoke
 
     def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]], weaker: list[dict[str, Any]],
@@ -800,7 +806,7 @@ def analyze_media(
         reading adds ``vehicles[i]["track_index"]``, ``identified_vehicles``
         (one entry per tracked vehicle, duplicates merged) and ``plate_run``;
         see :func:`_read_plates` and :func:`_list_duplicates_once`.  Smoke that
-        belongs to no vehicle is a row of ``vehicles`` too (in a video one a
+        could not be assigned to a vehicle is a row of ``vehicles`` too (in a video one a
         frame), of type ``UNIDENTIFIED_VEHICLE_TYPE`` with ``confidence`` and
         ``track_index`` ``None``; ``total_vehicles`` does not count it,
         ``total_smoke`` does.
@@ -1120,9 +1126,12 @@ def _analyze_media(
                 logger.warning("Smoke without a vehicle is not looked for any more in this video.", exc_info=True)
                 unowned = None
 
+        if getattr(analyzer, "all_regions_failed", False):
+            any_owner = None
         if any_owner is not None and not any_owner.stopped:
             try:
-                if any(_alarm_for_good(track, vehicle_rule) for track in tracker.tracks):
+                seen = tracker.tracks       # by id; only those of this frame can have become sure
+                if any(_alarm_for_good(seen[track], vehicle_rule) for track in track_ids):
                     any_owner.stop()
                 elif getattr(analyzer, "all_regions", None):
                     any_owner.add(step, int(frame_index), float(timestamp), analyzer.all_regions, working)
@@ -2088,8 +2097,10 @@ def _alarm_for_good(track: Track, rule: PersistenceRule) -> bool:
     It has the counts of a puff, which later rows cannot take away as they can a share, and as many
     strengths as the mean is taken over, which further ones can only raise.
     """
+    # The puff counts settle the counts of track_is_persistent; its windows need not be gone through.
     return (track.hits >= rule.puff_hits > 0 and track.longest_run >= rule.puff_run
-            and len(track.strengths) >= rule.strength_frames and track_is_persistent(track, *rule))
+            and len(track.strengths) >= rule.strength_frames
+            and mean_strength(track.strengths, rule.strength_frames) >= rule.min_strength)
 
 
 def _any_owner_entry(any_owner: AnyOwnerSmoke, rows: int, other_alarm: bool) -> dict[str, Any]:

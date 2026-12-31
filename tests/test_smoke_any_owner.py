@@ -14,6 +14,7 @@ import pytest
 
 from mlcore import pipeline as P
 from mlcore.config import MLConfig
+from mlcore.smoke_map_source import MapSource
 from mlcore.smoke_unowned import AnyOwnerSmoke
 
 from .test_smoke_before_helper_boxes import CAR
@@ -29,6 +30,7 @@ from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
 from .test_smoke_map_gate import files, written
 from .test_smoke_map_rule import map_of
 from .test_smoke_motion_runs import ScriptedReader, run  # noqa: F401  (fixture)
+from .test_smoke_unowned import PICTURE, free, region
 
 #: One plume, and three boxes that each have a part of it and hardly any of each other.
 PLUME = (144, 112, 192, 144)
@@ -206,3 +208,95 @@ def test_stopping_early_changes_nothing(run, monkeypatch, tmp_path):  # noqa: F8
         assert files(tmp_path / f'early{case}') == files(tmp_path / f'late{case}'), case
         findings_made += bool(entry(early)['rows_reported'])
     assert len(stops) > 5 and findings_made > 5
+
+
+def car(strength=None):
+    return [CAR_ROW], ([] if strength is None else [(*CAR_SMOKE, strength)])
+
+
+#: A second car far away, to let the first one's track end.
+OTHER = ([(250, 160, 310, 230, 0.9, CAR)], [])
+#: A vehicle that is sure for a while only, and is not in the end; then the rows the rule must report.
+SURE_FOR_A_WHILE = {
+    # six rows with smoke among the first seven, never four in a row, then long without: the share falls
+    'the share falls': ('mps', [car(p) for p in (.99, .99, .99, None, .99, .99, .99)] + [car()] * 30, 6),
+    # every other frame has a map, so the strength is over 12 rows: six strong ones, then weak ones
+    'the strength falls': ('cpu', [car(.9)] * 6 + [car(.25)] * 10 + [OTHER] * 4 + passing_by(frames=10), 10),
+    # a vehicle that smokes weakly all the time never gets an alarm
+    'too weak': ('mps', [car(.5)] * 10 + [OTHER] * 4 + passing_by(frames=10), 10),
+}
+
+
+@pytest.mark.parametrize('scene', SURE_FOR_A_WHILE)
+def test_it_does_not_stop_for_a_vehicle_that_is_not_sure_for_good(run, scene):  # noqa: F811
+    device, frames, rows = SURE_FOR_A_WHILE[scene]
+    result = analyse(run, frames, device=device)
+    assert result['smoke_persistence']['confirmed_vehicles'] == 0
+    assert len(found(result)) == rows
+
+
+def test_three_frames_in_a_row_are_enough(run):  # noqa: F811
+    assert len(found(analyse(run, [*passing_by(frames=3), EMPTY, *passing_by(frames=1)]))) == 4
+
+
+@pytest.mark.parametrize('strengths, alarm', [
+    ([0.99] + [0.9] * 5, False),        # the best alone would pass
+    ([0.97] * 6 + [0.3] * 6, True),     # all of them would not
+], ids=['not the best alone', 'not all'])
+def test_the_strength_is_that_of_the_six_strongest(run, strengths, alarm):  # noqa: F811
+    frames = [([BOXES[i % 3]], [(*PLUME, p)]) for i, p in enumerate(strengths)]
+    assert bool(found(analyse(run, frames))) is alarm
+
+
+def test_without_the_rule_for_smoke_without_a_vehicle_the_map_runs_for_this_one(run):  # noqa: F811
+    """No box, and nobody else asks for the map then."""
+    result = analyse(run, [([], [(*PLUME, 0.97)])] * 8, smoke_motion_unowned_min_strength=0)
+    assert len(found(result)) == 8 and entry(result)['rows_reported'] == 8
+
+
+def test_only_the_frame_just_before_is_taken_over():
+    cfg = MLConfig(device='cpu').validate()
+    grid = np.zeros((15, 20), np.float32)
+    grid[2:5, 2:5] = 0.9
+    source = MapSource(cfg, lambda raw: grid, 2, False, corrected=True)
+    picture = np.zeros((240, 320, 3), np.uint8)
+    seen = source.all_regions(picture, picture, 0)
+    assert seen is not None and source.all_regions(picture, picture, 1) is seen
+    assert source.all_regions(picture, picture, 3) is None, 'frame 2 was never looked at'
+
+
+def test_the_pictures_are_the_strongest_and_the_largest(run, monkeypatch):  # noqa: F811
+    collector = AnyOwnerSmoke(P.PersistenceRule(4, 3, 0.3, 0.95, 6), 3)
+
+    def add(step, side, strength, x=0):
+        collector.add(step, step, step / 6, free([region(x, 0, x + side, side, strength)]), PICTURE)
+
+    for step, (side, strength) in enumerate([(50, 0.99), (60, 0.96), (90, 0.96), (70, 0.96), (80, 0.96)]):
+        add(step, side, strength)
+    assert sorted(collector._pictures) == [0, 2, 4], 'the strongest, then by size'
+    add(5, 200, 0.999, x=350)           # larger and stronger, but its chain does not pass so far
+    assert sorted(collector._pictures) == [0, 2, 4]
+
+    taken, picture = [], AnyOwnerSmoke.picture
+    monkeypatch.setattr(AnyOwnerSmoke, 'picture', lambda self, row: (
+        taken.append(picture(self, row)) or taken[-1]))
+    assert len(found(analyse(run, passing_by()))) == 9
+    assert sum(p is not None for p in taken) == P.ANY_OWNER_PICTURES == 4
+
+
+def test_an_error_while_collecting_the_regions_costs_this_finding_only(run, monkeypatch, tmp_path, caplog):  # noqa: F811
+    """The map stays; before, the whole video fell back from it."""
+    real, calls = MapSource.all_regions, []
+
+    def breaks(self, raw, working, index):
+        calls.append(index)
+        if index == 5:
+            raise RuntimeError('broken')
+        return real(self, raw, working, index)
+
+    monkeypatch.setattr(MapSource, 'all_regions', breaks)
+    result = same_as_without(run, tmp_path, passing_by())
+    assert result['smoke_source']['status'] == 'smoke_map' and result['total_smoke'] == 0
+    assert entry(result) is None
+    assert calls == list(range(6)) * 2, 'not asked again'
+    assert any('whose owner changes' in record.getMessage() for record in caplog.records)
