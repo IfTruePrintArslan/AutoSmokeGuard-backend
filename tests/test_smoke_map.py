@@ -11,12 +11,14 @@ The loader accepts only files whose bytes match a pin, never runs code from them
 never raises: a reason comes back instead, and the pipeline uses another smoke source.
 """
 import json
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 
 from mlcore import smoke_map, weights
 from mlcore.config import (
@@ -95,6 +97,63 @@ def test_the_published_backbone_answers_like_the_original(reference):
     (features, cls_token), = seen
     np.testing.assert_allclose(torch.stack([f[0, ::16] for f in features]), reference['published/features'], atol=1e-3)
     np.testing.assert_allclose(cls_token[0, ::4], reference['published/class token'], atol=1e-3)
+
+
+def turned_one_by_one(rows, cols, prefix):
+    """The attention as it was first written, for a grid of this size.
+
+    Queries and keys are turned one after the other, always in float32, and the prefix tokens, which have no
+    position, are cut off before and put back after it.
+    """
+    periods = 100.0 ** (2.0 * torch.arange(16, dtype=torch.float32) / 32)
+    y, x = (2.0 * torch.arange(0.5, n, dtype=torch.float32) / n - 1.0 for n in (rows, cols))
+    centres = torch.stack(torch.meshgrid(y, x, indexing='ij'), dim=-1).reshape(-1, 2, 1)
+    angles = (2.0 * math.pi * centres / periods).flatten(1).repeat(1, 2)
+
+    def turned(tokens):
+        patches = tokens[:, :, prefix:]
+        a, b = patches.chunk(2, dim=-1)
+        return torch.cat([tokens[:, :, :prefix],
+                          patches * angles.cos() + torch.cat([-b, a], dim=-1) * angles.sin()], dim=2)
+
+    def forward(self, x, *_rotary):
+        n, tokens, dim = x.shape
+        q, k, v = self.qkv(x).reshape(n, tokens, 3, dim // 64, 64).permute(2, 0, 3, 1, 4)
+        x = F.scaled_dot_product_attention(turned(q), turned(k), v)
+        return self.proj(x.transpose(1, 2).reshape(n, tokens, dim))
+
+    return forward
+
+
+@pytest.mark.parametrize('picture', tiny.PICTURES)
+@pytest.mark.parametrize('kind', tiny.BACKBONES)
+def test_queries_and_keys_turn_together_as_they_did_one_by_one(monkeypatch, kind, picture):
+    net, im = tiny_net(kind), tiny.picture(*tiny.PICTURES[picture])
+    seen = []
+    net.backbone.register_forward_hook(lambda _m, _a, out: seen.append((*out[0], out[1])))
+    p = predict_map(net, im, CPU)
+    rows, cols = p.shape
+    assert net.backbone.prefix == 5, 'the class token and four registers'
+    monkeypatch.setattr(smoke_map._Attention, 'forward', turned_one_by_one(rows, cols, net.backbone.prefix))
+    np.testing.assert_allclose(p, predict_map(net, im, CPU), atol=1e-5)
+    now, before = seen
+    torch.testing.assert_close(now, before, atol=1e-5, rtol=1e-5)
+    monkeypatch.setattr(smoke_map._Attention, 'forward', turned_one_by_one(cols, rows, net.backbone.prefix))
+    assert rows == cols or np.abs(p - predict_map(net, im, CPU)).max() > 1e-3, 'another grid would show'
+
+
+def test_the_angles_are_float32_whatever_the_network_works_in():
+    """In half precision they would be too coarse.  The last grid is kept, and serves that one alone."""
+    backbone = tiny_net('plain').backbone
+    full = backbone._rotary_on(6, 10, CPU, torch.float32)
+    half = backbone._rotary_on(6, 10, CPU, torch.half)
+    assert [table.dtype for table in half] == [torch.half] * 2
+    assert all(torch.equal(rough, fine.half()) for rough, fine in zip(half, full))
+    assert backbone._rotary_on(6, 10, CPU, torch.half) is half
+    upright = backbone._rotary_on(10, 6, CPU, torch.half)
+    assert upright[0].shape == half[0].shape and not torch.equal(upright[0], half[0]), 'as many patches, another grid'
+    backbone.prefix = 1
+    assert [table.shape[1] for table in backbone._rotary_on(6, 10, CPU, torch.half)] == [61, 61]
 
 
 def test_the_committed_head_is_the_pinned_one_and_fits_the_backbone():

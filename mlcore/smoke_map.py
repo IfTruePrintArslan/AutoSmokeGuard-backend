@@ -70,7 +70,7 @@ _NETS: dict[tuple[str, str, str], "SmokeMapNet"] = {}
 # --------------------------------------------------------------------------- #
 
 def _rotary(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(sin, cos)``, each ``[rows * cols, 64]``, of the rotary embedding of a patch grid.
+    """``(sin, cos)``, each ``[rows * cols, 32]``, of the rotary embedding of a patch grid.
 
     Patch centres run from -1 to 1 along each side; every head has 16 frequencies for y
     and 16 for x.  Always float32: in half precision the angles would be too coarse.
@@ -78,16 +78,20 @@ def _rotary(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
     periods = _ROTARY_BASE ** (2.0 * torch.arange(_HEAD_DIM // 4, dtype=torch.float32) / (_HEAD_DIM // 2))
     y, x = (2.0 * torch.arange(0.5, n, dtype=torch.float32) / n - 1.0 for n in (rows, cols))
     centres = torch.stack(torch.meshgrid(y, x, indexing="ij"), dim=-1).reshape(-1, 2, 1)
-    angles = (2.0 * math.pi * centres / periods).flatten(1).repeat(1, 2)
+    angles = (2.0 * math.pi * centres / periods).flatten(1)
     return angles.sin(), angles.cos()
 
 
-def _rotate(x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
-    """Rotate queries or keys by their patch position; the *prefix* tokens have none."""
+def _rotate(x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """Queries and keys, ``[n, tokens, 2, heads, 64]``, each turned by the position of its token.
+
+    The 64 numbers of a head are 32 pairs, whose first members come first.  Both kinds go in one step
+    and in the precision they have: one after the other in float32, a GPU took 116 ms instead of 98 for
+    the backbone on a 672 x 896 input.
+    """
     sin, cos = rotary
-    a, b = x[:, :, prefix:].chunk(2, dim=-1)
-    turned = x[:, :, prefix:] * cos + torch.cat([-b, a], dim=-1) * sin
-    return torch.cat([x[:, :, :prefix], turned.to(x.dtype)], dim=2)
+    a, b = x.chunk(2, dim=-1)
+    return torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1)
 
 
 class _Attention(nn.Module):
@@ -96,10 +100,13 @@ class _Attention(nn.Module):
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
         self.proj = nn.Linear(dim, dim)
 
-    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         n, tokens, dim = x.shape
-        q, k, v = self.qkv(x).reshape(n, tokens, 3, dim // _HEAD_DIM, _HEAD_DIM).permute(2, 0, 3, 1, 4)
-        x = F.scaled_dot_product_attention(_rotate(q, rotary, prefix), _rotate(k, rotary, prefix), v)
+        heads, qkv = dim // _HEAD_DIM, self.qkv(x)
+        qk = _rotate(qkv[..., :2 * dim].reshape(n, tokens, 2, heads, _HEAD_DIM), rotary)
+        v = qkv[..., 2 * dim:].reshape(n, tokens, heads, _HEAD_DIM)
+        q, k, v = (t.transpose(1, 2) for t in (qk[:, :, 0], qk[:, :, 1], v))
+        x = F.scaled_dot_product_attention(q, k, v)
         return self.proj(x.transpose(1, 2).reshape(n, tokens, dim))
 
 
@@ -136,8 +143,8 @@ class _Layer(nn.Module):
         self.mlp = _GatedMLP(dim, hidden) if gated else _MLP(dim, hidden)
         self.gamma_2 = nn.Parameter(torch.empty(dim))
 
-    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], prefix: int) -> torch.Tensor:
-        x = x + self.gamma_1 * self.attn(self.norm1(x), rotary, prefix)
+    def forward(self, x: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        x = x + self.gamma_1 * self.attn(self.norm1(x), rotary)
         return x + self.gamma_2 * self.mlp(self.norm2(x))
 
 
@@ -168,25 +175,31 @@ class Backbone(nn.Module):
         net.load_state_dict({name: t.float() for name, t in tensors.items()}, strict=True, assign=True)
         return net
 
-    def _rotary_on(self, rows: int, cols: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        """The grid's rotary embedding; kept, because every frame of a clip has the same grid."""
-        key = (rows, cols, device)
+    def _rotary_on(self, rows: int, cols: int, device: torch.device,
+                   dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        """The rotary embedding of all tokens on this grid, ``[1, tokens, 1, 1, 32]`` each, for :func:`_rotate`.
+
+        The prefix tokens have no position: angle 0 leaves them as they are.  Kept, because every
+        frame of a clip has the same grid.
+        """
+        key = (rows, cols, self.prefix, device, dtype)
         grid = self._grid
         if grid is None or grid[0] != key:
-            sin, cos = _rotary(rows, cols)
-            grid = self._grid = (key, (sin.to(device), cos.to(device)))
+            sin, cos = (F.pad(table, (0, 0, self.prefix, 0), value=of_zero)[None, :, None, None].to(dtype).to(device)
+                        for table, of_zero in zip(_rotary(rows, cols), (0.0, 1.0)))
+            grid = self._grid = (key, (sin, cos))
         return grid[1]
 
     def forward(self, x: torch.Tensor, layers: tuple[int, ...]) -> tuple[list[torch.Tensor], torch.Tensor]:
         """``([features of each of *layers*, [n, dim, rows, cols]], class token)``, float32."""
         x = self.patch_embed["proj"](x)
         n, dim, rows, cols = x.shape
-        rotary = self._rotary_on(rows, cols, x.device)
+        rotary = self._rotary_on(rows, cols, x.device, x.dtype)
         x = torch.cat([self.cls_token.expand(n, -1, -1), self.reg_token.expand(n, -1, -1),
                        x.flatten(2).transpose(1, 2)], dim=1)
         kept: dict[int, torch.Tensor] = {}
         for i, block in enumerate(self.blocks):
-            x = block(x, rotary, self.prefix)
+            x = block(x, rotary)
             if i in layers:
                 kept[i] = self.norm(x)
         features = [kept[i][:, self.prefix:].transpose(1, 2).reshape(n, dim, rows, cols).float() for i in layers]
