@@ -704,6 +704,7 @@ class _FrameAnalyzer:
         track and the vehicle begin another one, every other frame: no track would be long enough for an
         alarm.  So a box that the tracker could link to a vehicle of this frame is left out, unless the
         look added it although it overlapped one as much there: then it is another vehicle close by.
+        The same goes for its helper boxes and those of this frame.
 
         The price: a vehicle that only this detector knows is seen on every other frame.  One that moves
         by more than about a quarter of its width per sampled frame can fall into several short tracks,
@@ -720,8 +721,11 @@ class _FrameAnalyzer:
                 found, below = self.second.compare(seen, detections, weaker)
                 if looks:
                     self._second_empty = 0 if found or below else self._second_empty + 1
-                    beside = [dict(d["bbox"]) for d in (*found, *below) if _links_to_one(d, detections)]
+                    beside = [dict(d["bbox"]) for d in found if _links_to_one(d, detections)]
+                    beside += [dict(d["bbox"]) for d in below if _links_to_one(d, [*detections, *weaker])]
                     self._second_look = seq, seen, beside
+                else:
+                    below = [d for d in below if d["bbox"] in beside or not _links_to_one(d, weaker)]
                 return found, below
         except Exception:  # noqa: BLE001 - it must never fail a run
             logger.debug("Second vehicle detector", exc_info=True)

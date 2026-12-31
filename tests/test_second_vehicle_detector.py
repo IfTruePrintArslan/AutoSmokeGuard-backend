@@ -736,6 +736,32 @@ def test_its_helper_boxes_that_serve_again_are_compared_with_those_of_that_frame
     assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 6
 
 
+@pytest.mark.parametrize('found_from', [0, 1], ids=['both see it', 'the first one from the next frame on'])
+def test_a_moving_car_that_both_see_below_the_threshold_is_one_helper_box(networks, monkeypatch, tmp_path, second,
+                                                                          found_from):
+    """Its helper box of the frame before broke the track, as one among the vehicles would."""
+    networks()
+    model = Sees(lambda n: [row(driving(n), 0.6, 'car')])
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([(*driving(n), 0.5, CAR)] if n >= found_from else [], [smoke_of(driving(n))]) for n in range(8)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model, conf_threshold=0.75))
+    assert model.frames == [0, 2, 4, 6]
+    assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 8
+    assert [v['frame_number'] for v in result['vehicles'] if v['smoke']] == list(range(8))
+    assert result['total_smoke'] == 8 and len(result['identified_vehicles']) == 1
+
+
+@pytest.mark.parametrize('confidence, boxes', [(0.5, 12), (0.9, 6)], ids=['a helper box', 'a vehicle'])
+def test_its_own_helper_box_close_to_another_one_stays_when_it_serves_again(networks, monkeypatch, tmp_path, second,
+                                                                            confidence, boxes):
+    networks()
+    beside = (CAR_ROW[0] + 38, CAR_ROW[1], CAR_ROW[2] + 38, CAR_ROW[3])
+    cfg = second(row(beside, 0.6, 'machinery vehicle'), conf_threshold=0.75)
+    result = clip_of(monkeypatch, tmp_path, cfg, [[CAR_SMOKE]] * 6, rows=[(*CAR_ROW[:4], confidence, CAR)])
+    assert len(second.model.calls) == 3
+    assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == boxes
+
+
 def test_its_helper_box_is_followed_too(networks, monkeypatch, tmp_path, second):
     networks()
     blobs = ([[TRUCK_SMOKE]] + [[]] * 9) * 4
