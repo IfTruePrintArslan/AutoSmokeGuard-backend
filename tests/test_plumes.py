@@ -325,14 +325,14 @@ def test_a_mask_file_with_more_than_the_owner_gets_is_not_its_mask(run, tmp_path
 
 
 def test_the_pictures_show_the_smoke_of_its_owner(run, drawn):  # noqa: F811
-    run(passing(), 'before', smoke_map_part_threshold=0)
-    (vehicles, stamp), *_others = drawn
-    assert stamp.startswith('frame 12 ') and [(v['name'], len(v['smoke'])) for v in vehicles] == [
-        ('Car 1', 0), ('Bus 1', 1)], 'the premise'
+    before = run(passing(), 'before', smoke_map_part_threshold=0)
+    (vehicles,) = [vehicles for vehicles, stamp in drawn if stamp.startswith('frame 12 ')]
+    assert before['annotated_frames'][0] == 'frames/frame_000012.jpg' and [
+        (v['name'], len(v['smoke'])) for v in vehicles] == [('Car 1', 0), ('Bus 1', 1)], 'the premise'
     drawn.clear()
     result = run(passing())
     rows = {row['frame_number']: row['smoke'] for row in result['vehicles'] if row['smoke']}
-    assert drawn[0][1].startswith('frame 12 ') and len(drawn) == 12
+    assert result['annotated_frames'][0] == 'frames/frame_000012.jpg' and len(drawn) == 12
     for vehicles, stamp in drawn:
         said = {v['name']: [(smoke['intensity'], smoke['severity']) for smoke in v['smoke']] for v in vehicles}
         smoke = rows[int(stamp.split()[1])]
