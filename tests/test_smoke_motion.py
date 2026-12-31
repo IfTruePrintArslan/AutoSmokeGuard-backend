@@ -143,6 +143,8 @@ class Looking:
 
     settings = PictureSettings.from_meta(CONSTANTS, patch=16)
     change = LARGE
+    #: No map can be started on this device: each is made when it is asked for.
+    net, device = SimpleNamespace(fit=lambda picture, video: picture), 'a GPU'
 
     def look(self, picture, _part):
         return picture
@@ -616,6 +618,109 @@ def test_a_frame_it_rests_on_costs_no_pictures(steps):
 
 
 # --------------------------------------------------------------------------- #
+# where it is certain to look, the two pictures are made ahead
+# --------------------------------------------------------------------------- #
+FAINT = 'a map without a trace of smoke'
+#: Of each frame: what a look changes its map by, and what else there is to it.
+FRAMES = {0: (9, 'the first look'), 1: (9, ''), 2: (0.5, ''), 3: (9, 'a rest'), 4: (0.5, 'behind a rest'),
+          5: (9, 'a rest'), 6: (9, 'behind a rest'), 7: (9, FAINT), 8: (9, 'behind a faint map'),
+          9: (9, 'correction fails'), 10: (9, 'frame fails'), 11: (9, 'motion fails'), 12: (9, FAINT + ', frame fails'),
+          13: (9, 'behind a faint map'), 14: (9, 'its map is not asked for'), 15: (9, ''), 16: (-9, '')}
+
+
+class Seeing(Changing):
+    """Notes the pictures of the frames it looks at as well."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.seen = []
+
+    def corrected(self, grid, frame, motion):
+        self.seen.append((frame, motion))
+        return super().corrected(grid, frame, motion)
+
+
+@pytest.fixture
+def through(monkeypatch):
+    """The reader on ``FRAMES``: what came of each frame, and the reader.
+
+    ``through.ahead`` has the pictures that were made before the map of their frame was asked for, ``through.made``
+    all of them, and whether it was on the reader's own thread.  Those that fail do so once.
+    """
+    raw, original = pan(len(FRAMES), 180, 320), {}
+
+    def noting(part, small_of):
+        name = f'_{part}_picture'
+        original[part] = getattr(smoke_motion, name)
+
+        def make(*args):
+            t = next(t for t, picture in enumerate(raw) if small_of(*args).frame is picture)      # too small to shrink
+            run.made.append((part, t, threading.current_thread().name.startswith('asg-motion')))
+            if (part, t) in run.failing:
+                run.failing.remove((part, t))
+                raise cv2.error('out of memory')
+            return original[part](*args)
+
+        monkeypatch.setattr(smoke_motion, name, make)
+
+    noting('frame', lambda this, _settings: this)
+    noting('motion', lambda around, at, _settings: around[at].small.result())
+
+    def run(early):
+        run.made, run.ahead, out = [], [], []
+        run.failing = [(part, t) for t, (_, how) in FRAMES.items() for part in ('frame', 'motion')
+                       if f'{part} fails' in how]
+        reader = Seeing({t: change for t, (change, _) in FRAMES.items()}, [9])
+        motion = VideoMotion(reader, least=0.03, early=early)
+        for t, _frame in enumerate(motion.follow(stream(raw))):
+            motion._do(int).result()                                # the thread is through with all it was given
+            run.ahead += [made for made in run.made if made[1] == t]
+            reader.frame, how, tries = t, FRAMES[t][1], []
+            for _try in range(0 if 'not asked for' in how else 2):
+                try:
+                    tries.append(motion.correct(lambda: a_map(0.02) if FAINT in how else some_map(t)))
+                    break
+                except ReaderFailed:
+                    tries.append(ReaderFailed)
+            out.append(tries)
+        reader.counts = motion.counts
+        return out, reader
+
+    run.raw = raw
+    return run
+
+
+def test_its_pictures_are_made_ahead_where_the_reader_is_certain_to_look(through):
+    """Behind a look that changed the map a lot, whatever the next map shows; and only on a GPU, which would wait."""
+    through(early=True)
+    certain = [1, 2, 7, 9, 10, 11, 12, 14, 15, 16]
+    assert through.ahead == [(part, t, True) for t in certain for part in ('frame', 'motion')]
+    # The others when it looks at them, and those of a frame on which something failed once more: the frame itself
+    # on the thread that asks, its motion on the other one.
+    late = list(through.made)
+    for picture in through.ahead:
+        late.remove(picture)
+    assert sorted(late) == [(part, t, part == 'motion') for part in ('frame', 'motion')
+                            for t in (0, 4, 6, 8, 9, 10, 11, 13)]
+    through(early=False)
+    assert through.ahead == []
+
+
+def test_the_reader_gets_the_pictures_that_it_would_get_without_that(through):
+    """Whatever becomes of the frame before, and none that failed is used."""
+    (out, reader), (want, plain) = through(early=True), through(early=False)
+    looks = [0, 1, 2, 4, 6, 8, 9, 9, 10, 11, 13, 15, 16]
+    assert reader.looked == plain.looked == looks and reader.counts == plain.counts
+    known = reference.pictures(through.raw)
+    assert_same_pictures(reader.seen, [known[t] for t in looks])
+    for t, (got, expected) in enumerate(zip(out, want, strict=True)):
+        assert [one is ReaderFailed for one in got] == [one is ReaderFailed for one in expected] == {
+            9: [True, False], 10: [True, False], 11: [True, False], 14: []}.get(t, [False])
+        np.testing.assert_array_equal([one for one in got if one is not ReaderFailed],
+                                      [one for one in expected if one is not ReaderFailed])
+
+
+# --------------------------------------------------------------------------- #
 # errors
 # --------------------------------------------------------------------------- #
 def test_an_error_is_raised_where_the_map_is_asked_for_and_a_second_try_can_help(monkeypatch):
@@ -658,10 +763,11 @@ def test_a_step_that_could_not_be_measured_is_measured_again(monkeypatch):
     assert len(calls) == 8
 
 
+@pytest.mark.parametrize('early', [False, True])
 @pytest.mark.parametrize('ends_at', [0, 3, 11])
-def test_a_video_under_analysis_while_the_program_ends_is_finished(monkeypatch, ends_at):
+def test_a_video_under_analysis_while_the_program_ends_is_finished(monkeypatch, ends_at, early):
     """No pool takes work any more then, although the thread that analyses the video still runs to its end."""
-    raw, motion, got = pan(12, 180, 320), VideoMotion(Looking()), []
+    raw, motion, got = pan(12, 180, 320), VideoMotion(Looking(), early=early), []
 
     def frames():
         if ends_at == 0:
@@ -676,13 +782,15 @@ def test_a_video_under_analysis_while_the_program_ends_is_finished(monkeypatch, 
     assert settled(threads, 0) == 0
 
 
-def test_an_error_while_the_program_ends_is_still_one_of_its_own_frame(monkeypatch):
-    """Not one of the loop over the frames, where it would end the analysis."""
+@pytest.mark.parametrize('ends', [False, True])
+@pytest.mark.parametrize('early', [False, True])
+def test_an_error_while_a_frame_is_made_small_is_one_of_its_own(monkeypatch, early, ends):
+    """Not one of the loop over the frames, where it would end the analysis; also while the program *ends*."""
     raw, original = pan(8, 180, 320), smoke_motion._small
-    monkeypatch.setattr(pools, '_shutdown', True)
+    monkeypatch.setattr(pools, '_shutdown', ends)
     monkeypatch.setattr(smoke_motion, '_small', lambda picture, settings: (
         original(picture, settings) if picture is not raw[7] else 1 / 0))
-    motion, want, came = VideoMotion(Looking()), reference.pictures(raw[:2]), 0
+    motion, want, came = VideoMotion(Looking(), early=early), reference.pictures(raw[:2]), 0
     for t, _frame in enumerate(motion.follow(stream(raw))):
         came += 1
         if t < 2:

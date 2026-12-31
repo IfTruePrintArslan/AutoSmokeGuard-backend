@@ -33,7 +33,9 @@ A look at a frame takes two passes through the backbone, so not every frame gets
 map shows next to nothing keeps that map (``MLConfig.smoke_motion_min_map``).  And after a look that
 hardly changed the map the reader rests on the next one: what the look added to the logits is added
 to those of that map as well.  It never rests twice in a row.  Of the frames without a look only the
-small pictures are made, for the frames next to them.
+small pictures are made, for the frames next to them.  But after a look that changed the map a lot only
+a map that shows nothing can keep the reader from the next frame, and on a GPU the two pictures of that
+one are made before its map is there.
 
 Weights: ``{"meta": {...}, "heads": [state_dict, ...]}``, tensors only, accepted like the smoke
 map's own (:func:`load_motion_reader`).  Without them the map works alone.
@@ -448,6 +450,8 @@ class VideoMotion:
 
         *early*: each map is started when the one before it is finished.  Then a GPU makes it while the
         processor measures the smoke of one frame, reads the next one from the file and improves it.
+        And where only a map that shows nothing can keep the reader from looking, its two pictures are made
+        meanwhile, so that the GPU need not wait for them.
         """
         self.reader, self.least, self.early = reader, least, early
         #: The frames with a map so far, by their number: whether the reader has looked at it.
@@ -466,6 +470,10 @@ class VideoMotion:
         #: ``None``: it was a lot, or there was no look.
         self._change: np.ndarray | None = None
         self._change_before: np.ndarray | None = None
+        #: Whether a look changed the last map a lot.  Then the next one gets a look too, unless it shows nothing.
+        self._looks_again = False
+        #: The two pictures of the frame in hand, if they are made ahead.
+        self._ahead: tuple[Future, Future] | None = None
 
     @property
     def counts(self) -> dict[str, int]:
@@ -501,6 +509,7 @@ class VideoMotion:
                     self._next = fitted[0] if fitted else None
                 self._number = waiting[0][0]
                 self._handed += 1
+                self._ahead = self._pictures() if self.early and self._looks_again else None
                 yield waiting.popleft()
 
     def _do(self, work: Callable[..., Any], *args: Any) -> Future:
@@ -546,6 +555,7 @@ class VideoMotion:
             except Exception as exc:  # noqa: BLE001 - whatever it is, the map is good without it
                 raise ReaderFailed(type(exc).__name__) from exc
         self._maps[self._number] = looks
+        self._looks_again = looks and self._change is None
         if self._next is not None:
             self._start(*self._next)
         return grid
@@ -563,12 +573,23 @@ class VideoMotion:
         self._change = None
         return self._change_before
 
+    def _pictures(self) -> tuple[Future, Future]:
+        """The frame in hand and its motion picture, in the making on the other thread."""
+        around, at, settings = self._around, self._at, self.reader.settings
+        return (self._do(lambda: _frame_picture(around[at].small.result(), settings)),
+                self._do(_motion_picture, around, at, settings))
+
     def _read(self, grid: np.ndarray) -> np.ndarray:
         """The map after a look at the frame in hand."""
-        settings = self.reader.settings
-        motion = self._do(_motion_picture, self._around, self._at, settings)
-        # Meanwhile a GPU can look at the frame itself.
-        frame = self.reader.look(_frame_picture(self._around[self._at].small.result(), settings), "frame")
+        ahead, self._ahead = self._ahead, None          # a second try makes them anew
+        if ahead is not None:
+            picture, motion = ahead[0].result(), ahead[1]
+        else:
+            settings = self.reader.settings
+            motion = self._do(_motion_picture, self._around, self._at, settings)
+            picture = _frame_picture(self._around[self._at].small.result(), settings)
+        # While the motion picture is in the making a GPU can look at the frame itself.
+        frame = self.reader.look(picture, "frame")
         out, change = self.reader.corrected(grid, frame, self.reader.look(motion.result(), "motion"))
         highest = np.argsort(grid, axis=None)[-_HIGHEST_PATCHES:]
         if abs(change.ravel()[highest].mean()) <= _SMALL_CHANGE:
