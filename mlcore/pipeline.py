@@ -65,7 +65,16 @@ from .preprocess import MediaError, crop as crop_region, enhance, iter_frames, l
 from .segmenter import SmokeSegmenter
 from .smoke_helpers import MAX_VEHICLE_THRESHOLD, HelperTrack, HelperVehicles, resolve_helper_boxes
 from .smoke_unowned import FreeFrame, UnownedSmoke
-from .tracking import PersistenceRule, Track, VehicleTracker, frames_per_third, mean_strength, persistent_tracks
+from .tracking import (
+    TRACK_IOU_THRESHOLD,
+    PersistenceRule,
+    Track,
+    VehicleTracker,
+    frames_per_third,
+    iou,
+    mean_strength,
+    persistent_tracks,
+)
 
 logger = logging.getLogger("asg.ml")
 
@@ -447,6 +456,11 @@ def _frame_interest(vehicles: Sequence[Mapping[str, Any]]) -> tuple[int, int, in
     return (worst, smoking, len(vehicles), round(confidence, 4))
 
 
+def _links_to_one(detection: Mapping[str, Any], vehicles: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether the tracker could take *detection* for one of *vehicles* on the sampled frame before or after it."""
+    return any(iou(detection["bbox"], vehicle["bbox"]) >= TRACK_IOU_THRESHOLD for vehicle in vehicles)
+
+
 class _FrameAnalyzer:
     """Holds the per-run models and turns one frame into vehicle records.
 
@@ -466,8 +480,9 @@ class _FrameAnalyzer:
         self.second_failure = ""
         #: The last sampled frame on which it added a vehicle; ``None``: none yet.
         self._second_own: int | None = None
-        #: The last sampled frame it looked at, and what it saw there (its ``look``); ``None``: none yet.
-        self._second_look: tuple[int, Any] | None = None
+        #: The last sampled frame it looked at, what it saw there (its ``look``), and the boxes among that which
+        #: it added close beside another vehicle (:meth:`_second_vehicles`); ``None``: none yet.
+        self._second_look: tuple[int, Any, list[dict[str, int]]] | None = None
         #: How many of its looks in a row added no vehicle.
         self._second_empty = 0
         self.segmenter = SmokeSegmenter(config)
@@ -684,17 +699,29 @@ class _FrameAnalyzer:
         It never looks at two sampled frames in a row: on the one after a look, what it saw there is
         compared with that frame's own vehicles.  So it looks at half as many, and the alarms of the
         practice clips were as good.  A second try on a frame does not look again either.
+
+        A vehicle that drives has left its box by then.  Were both listed, the old box would take its
+        track and the vehicle begin another one, every other frame: no track would be long enough for an
+        alarm.  So a box that the tracker could link to a vehicle of this frame is left out, unless the
+        look added it although it overlapped one as much there: then it is another vehicle close by.
+
+        The price: a vehicle that only this detector knows is seen on every other frame.  One that moves
+        by more than about a quarter of its width per sampled frame can fall into several short tracks,
+        and as an empty answer serves twice too, one missed look counts as two missed frames.
         """
-        looked_at, seen = self._second_look or (None, None)
+        looked_at, seen, beside = self._second_look or (None, None, [])
         looks = looked_at is None or seq - looked_at > 1
         try:
             if looks:
                 seen = self.second.look(working)
-                self._second_look = seq, seen
+            else:
+                seen = [(score, d) for score, d in seen if d["bbox"] in beside or not _links_to_one(d, detections)]
             if seen is not None:
                 found, below = self.second.compare(seen, detections, weaker)
                 if looks:
                     self._second_empty = 0 if found or below else self._second_empty + 1
+                    beside = [dict(d["bbox"]) for d in (*found, *below) if _links_to_one(d, detections)]
+                    self._second_look = seq, seen, beside
                 return found, below
         except Exception:  # noqa: BLE001 - it must never fail a run
             logger.debug("Second vehicle detector", exc_info=True)

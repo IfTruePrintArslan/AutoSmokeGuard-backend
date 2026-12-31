@@ -423,6 +423,72 @@ def test_it_follows_its_vehicle_until_two_frames_are_without_it(networks, monkey
 
 
 # --------------------------------------------------------------------------- #
+# its boxes a second time, when the vehicles have moved on
+# --------------------------------------------------------------------------- #
+class Sees(Watches):
+    """Has the rows of *rows_of(frame)* on each frame."""
+
+    def __init__(self, rows_of):
+        super().__init__()
+        self.rows_of = rows_of
+
+    def predict(self, image, conf, **kwargs):
+        self.rows = self.rows_of(ScriptedNetworks.index(image))
+        return super().predict(image, conf, **kwargs)
+
+
+def driving(n, step=24):
+    """Where a car of 60 px is that moves by so many per sampled frame: by 40 % of its width."""
+    return 10 + step * n, 60, 70 + step * n, 120
+
+
+def smoke_of(box):
+    return box[0], 112, box[0] + 32, 144
+
+
+@pytest.mark.parametrize('step, threshold', [
+    (21, 0.35), (24, 0.35), (32, 0.35),     # its boxes on two frames in a row overlap by 0.48, 0.43 and 0.30
+    (24, 0.85)])                            # the second one's are helper boxes
+def test_a_moving_car_that_both_know_is_listed_once(networks, monkeypatch, tmp_path, second, step, threshold):
+    """Its box of the frame before took its track, the real one began another, and no track was long enough."""
+    networks()
+    model = Sees(lambda n: [row(driving(n, step), 0.8, 'car')])
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([(*driving(n, step), 0.9, CAR)], [smoke_of(driving(n, step))]) for n in range(8)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model, conf_threshold=threshold))
+    assert model.frames == [0, 2, 4, 6]
+    assert [(v['frame_number'], v['confidence'], v['track_index']) for v in result['vehicles']] == [
+        (n, 0.9, 0) for n in range(8)]
+    assert all(v['smoke'] for v in result['vehicles']) and result['smoke_persistence']['confirmed_vehicles'] == 1
+    assert result['total_smoke'] == 8 and len(result['identified_vehicles']) == 1
+    assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 0
+
+
+def test_its_own_vehicle_close_to_another_stays_when_its_box_serves_again(networks, monkeypatch, tmp_path, second):
+    """The two boxes overlap by 0.4 on the frame it looks at: there they are two vehicles, and on the next one too."""
+    networks()
+    beside = (CAR_ROW[0] + 38, CAR_ROW[1], CAR_ROW[2] + 38, CAR_ROW[3])
+    model = Watches(row(beside, 0.6, 'machinery vehicle'))
+    result = clip_of(monkeypatch, tmp_path, second(model=model), [[CAR_SMOKE]] * 6)
+    assert model.frames == [0, 2, 4]
+    assert frames_with(result, 'car') == frames_with(result, 'vehicle') == list(range(6))
+    assert {v['track_index'] for v in of_type(result, 'vehicle')} == {1}
+
+
+def test_a_moving_vehicle_that_the_first_one_finds_a_frame_later_is_listed_once(networks, monkeypatch, tmp_path,
+                                                                                second):
+    """Its box that is left out there is no reason to follow it: on 3 nothing asks for the second detector."""
+    networks()
+    model = Sees(lambda n: [row(driving(n), 0.8, 'suv')])
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([(*driving(n), 0.9, CAR)] if n in (1, 2, 4) else [], [] if n else [smoke_of(driving(n))]) for n in range(5)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model))
+    assert model.frames == [0, 2]
+    assert [(v['frame_number'], v['confidence']) for v in result['vehicles']] == [
+        (0, 0.8), (1, 0.9), (2, 0.9), (4, 0.9)]
+
+
+# --------------------------------------------------------------------------- #
 # after four looks for nothing
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize('stride', ['1', '2'])

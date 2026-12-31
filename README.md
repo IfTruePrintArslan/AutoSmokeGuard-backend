@@ -675,12 +675,20 @@ once the motion reader has corrected it (where the map runs on every other frame
 such a one takes its regions over and is asked as well) and, once it has added a vehicle of its
 own, on the two sampled frames after that one as well: it follows the vehicle until two frames in
 a row are without it. So a tractor or a machine is counted over the frames it is seen on, not only
-over those with smoke. It never looks at two sampled frames in a row: on the second one its boxes
-of the first serve once more, compared again with what the first detector sees there. And once four
-looks in a row have added no vehicle, it looks at every fourth sampled frame at most, until a look
-adds one. It sees the same picture as the first detector, at 640 pixels, and is asked for boxes
-from confidence 0.25 (`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35
-its boxes are listed from that threshold on, and those under it are helper boxes like the first
+over those with smoke.
+
+It never looks at two sampled frames in a row: on the second one its boxes of the first serve once
+more, compared again with what the first detector sees there. A vehicle that drives has left its
+box by then, so a box that overlaps a vehicle of that frame enough for the tracking to link the two
+(IoU 0.3 or more) is left out, unless the look had listed it beside one that it overlaps as much.
+The price: a vehicle that only this detector sees can fall into several short tracks if it moves by
+more than about a quarter of its width per sampled frame, and one look that misses it counts as two
+missed frames. And once four looks in a row have added no vehicle, it looks at every fourth sampled
+frame at most, until a look adds one.
+
+It sees the same picture as the first detector, at 640 pixels, and is asked for boxes from
+confidence 0.25 (`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35 its
+boxes are listed from that threshold on, and those under it are helper boxes like the first
 detector's: never listed unless they smoke. Of these classes only:
 
 | Its class | Listed as |
