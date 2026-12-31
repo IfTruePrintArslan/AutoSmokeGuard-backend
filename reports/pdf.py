@@ -1454,7 +1454,7 @@ def _smoke_detector_name(analysis, segmenter_mode):
     if detector == 'dinov3_smoke_map':
         motion = source.get('motion_reader')
         corrected = isinstance(motion, dict) and motion.get('used')
-        return _SMOKE_MAP_NAME + (', with motion' if corrected else '')
+        return _SMOKE_MAP_NAME + (', with the motion reader' if corrected else '')
     if detector == 'dbnet+smokeunet':
         return 'DB-Net regions confirmed by SmokeUNet' + (f' ({no_map})' if no_map else '')
     if detector == 'none':
@@ -1473,6 +1473,25 @@ def _smoke_detector_name(analysis, segmenter_mode):
     if status == 'fallback':
         return f'{name} (fallback: {reason})' if reason else f'{name} (fallback)'
     return name
+
+
+def _second_vehicle_detector_note(analysis):
+    """
+    The second vehicle detector of a video on the smoke map, or why it was left out;
+    ``None``: none was wanted, or the analysis is older than the record.
+    """
+    runtime = (analysis.settings_snapshot or {}).get(_RUNTIME_SNAPSHOT_KEY)
+    source = runtime.get('smoke_source') if isinstance(runtime, dict) else None
+    if not isinstance(source, dict) or 'second_vehicle_detector' not in source:
+        return None
+    if source['second_vehicle_detector']:
+        return 'YOLO26-L trained on Objects365 (Ultralytics), adds vehicles the first detector missed'
+    reason = str(source.get('second_vehicle_detector_reason') or '')
+    if 'without a GPU' in reason:
+        return 'Not used: this machine has no graphics processor (GPU).'
+    if reason.startswith('it failed on sampled frame'):
+        return 'Stopped during the video because it failed; the first detector did the rest.'
+    return 'Not used: it was not available.'
 
 
 def _helper_boxes_note(analysis):
@@ -1507,11 +1526,16 @@ def _methodology_section(analysis):
             rows.append([label, _esc(snapshot[key])])
     # Paragraphs, because a reason can need more than one line.
     rows.append(['Vehicle detector', Paragraph(_esc(_vehicle_detector_name(analysis)), styles['cell_left'])])
+    second = _second_vehicle_detector_note(analysis)
+    if second:
+        rows.append(['Second vehicle detector', Paragraph(_esc(second), styles['cell_left'])])
     rows.append(['Smoke detector', Paragraph(_esc(smoke_detector), styles['cell_left'])])
     helper_boxes = _helper_boxes_note(analysis)
     if helper_boxes:
         rows.append(['Low-confidence vehicle boxes', Paragraph(_esc(helper_boxes), styles['cell_left'])])
-    rows.append(['Segmenter mode', _esc(segmenter_mode)])
+    # The segmenter is the backup model: not part of a result of the smoke map.
+    if not smoke_detector.startswith((_SMOKE_MAP_NAME, 'None')):
+        rows.append(['Segmenter mode', _esc(segmenter_mode)])
     rows.append(['Compute device', _esc(device)])
 
     table = Table(rows, colWidths=[CONTENT_WIDTH * 0.42, CONTENT_WIDTH * 0.58],

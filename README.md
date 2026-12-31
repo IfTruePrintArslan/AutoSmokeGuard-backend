@@ -1261,8 +1261,9 @@ The response also includes a read-only `runtime` block: `device`
 `smoke_map` (whether it uses the smoke map or one of its stand-ins),
 `segmenter_mode` (`unet`/`classical`),
 `yolo_weights_present`, `segmenter_weights_present`, `worker_threads`, and
-`model_metrics` (the `dice`/`iou`/`pixel_accuracy` from `ml_assets/metrics.json`,
-or `null` if it has not been generated).
+`smoke_detector` (the name of the active smoke detector), and `model_metrics`
+(the `dice`/`iou`/`pixel_accuracy` of the backup segmenter SmokeUNet from
+`ml_assets/metrics.json`, not of the smoke map; `null` if it has not been generated).
 
 ## The `sysconfig` → `system_config` naming decision
 

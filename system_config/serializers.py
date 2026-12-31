@@ -177,6 +177,27 @@ def _model_metrics():
     return metrics
 
 
+def _active_smoke_detector(smoke_map, segmenter_present):
+    """
+    The name of the smoke detector a new analysis uses, for the runtime block.
+    Goes by the files and the configuration alone: no model is loaded.
+    """
+    if smoke_map:
+        return 'Smoke map (DINOv3)'
+    try:
+        from mlcore import MLConfig
+
+        config = MLConfig().validate()
+        if not segmenter_present:
+            return 'Backup: simple image filter'
+        if config.smoke_source != 'unet' and Path(config.dbnet_weights).is_file():
+            return 'Backup: DB-Net with SmokeUNet (videos), SmokeUNet (photos)'
+        return 'Backup: SmokeUNet'
+    except Exception:  # noqa: BLE001 - like the rest of the runtime block
+        logger.warning('Could not tell which smoke detector is active.', exc_info=True)
+        return 'unknown'
+
+
 def _runtime_snapshot():
     """
     Best-effort description of what the ML pipeline is actually running on.
@@ -206,13 +227,15 @@ def _runtime_snapshot():
             exc_info=True,
         )
 
+    smoke_map = smoke_map_runs()
     return {
         'device': device,
         'detector_model': default_model_name(),
         'segmenter_mode': segmenter_mode,
         'yolo_weights_present': yolo_present,
         'segmenter_weights_present': segmenter_present,
-        'smoke_map': smoke_map_runs(),
+        'smoke_map': smoke_map,
+        'smoke_detector': _active_smoke_detector(smoke_map, segmenter_present),
         'worker_threads': asg['WORKER_THREADS'],
         'model_metrics': _model_metrics(),
     }
@@ -237,7 +260,11 @@ class SystemRuntimeSerializer(serializers.Serializer):
                   'files are missing or damaged, or a setting chose another '
                   'smoke detector.')
     worker_threads = serializers.IntegerField()
-    model_metrics = serializers.DictField(allow_null=True)
+    smoke_detector = serializers.CharField(
+        help_text='Name of the smoke detector a new analysis uses.')
+    model_metrics = serializers.DictField(
+        allow_null=True,
+        help_text='Scores of the backup segmenter SmokeUNet, not of the smoke map.')
 
 
 # ---------------------------------------------------------------------------

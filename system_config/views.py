@@ -53,6 +53,7 @@ _EXAMPLE_SETTINGS = {
         'yolo_weights_present': True,
         'segmenter_weights_present': True,
         'smoke_map': True,
+        'smoke_detector': 'Smoke map (DINOv3)',
         'worker_threads': 2,
         'model_metrics': {'dice': 0.87, 'iou': 0.79, 'pixel_accuracy': 0.94},
     },
