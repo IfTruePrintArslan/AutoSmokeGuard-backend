@@ -2,8 +2,8 @@
 The motion reader and the second vehicle detector in one video.
 
 On every sampled frame: the smoke map, the reader where that map has a trace of smoke, and the second detector
-where the corrected map has a region or its own vehicle was a moment ago.  Only the networks are scripted; the
-run around them is real.
+where the corrected map has a region or its own vehicle was a moment ago, though never on two frames in a row.
+Only the networks are scripted; the run around them is real.
 """
 import numpy as np
 import pytest
@@ -49,12 +49,12 @@ def test_it_is_asked_where_only_the_reader_sees_smoke_and_gets_that_frame(analys
     model = Passes(*there)
     result = analyse([FAINT if n in there else FAINTER for n in range(10)],
                      ScriptedReader(lambda grid: np.where(grid > 0.05, np.float32(0.9), grid)), model)
-    assert model.frames == [*there, 6, 7], 'and looks for its vehicle on two frames more'
+    assert model.frames == [2, 4, 6], 'every other one, and it looks for its vehicle once more'
     assert frames_with(result, 'vehicle', smoking=True) == [5 * n for n in there], 'its numbers in the file'
 
 
 def test_every_step_has_the_frame_in_hand_while_a_gpu_is_at_the_next_map(analyse, run):  # noqa: F811
-    """And runs once on it, although the map is made before the vehicles are complete."""
+    """And runs once on it at most, although the map is made before the vehicles are complete."""
     log = []
 
     def note(step, picture):
@@ -72,9 +72,9 @@ def test_every_step_has_the_frame_in_hand_while_a_gpu_is_at_the_next_map(analyse
 
     analyse([STRONG] * 4, Reader(), Model(TRACTOR), grid=lambda raw: note('map', raw) or map_of(raw))
     assert log == [('map', 0, 0), 'reader', ('second detector', 0, 1),
-                   ('map', 1, 1), 'reader', ('second detector', 1, 2),
+                   ('map', 1, 1), 'reader',
                    ('map', 2, 2), 'reader', ('second detector', 2, 3),
-                   ('map', 3, 3), 'reader', ('second detector', 3, 3)]
+                   ('map', 3, 3), 'reader']
 
 
 @pytest.mark.parametrize('trouble', ['the reader', 'behind the map', 'the second detector'])

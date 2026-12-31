@@ -459,6 +459,8 @@ class _FrameAnalyzer:
         self.second_failure = ""
         #: The last sampled frame on which it added a vehicle; ``None``: none yet.
         self._second_own: int | None = None
+        #: The last sampled frame it looked at, and what it saw there (its ``look``); ``None``: none yet.
+        self._second_look: tuple[int, Any] | None = None
         self.segmenter = SmokeSegmenter(config)
         #: The region source (smoke map or DB-Net); ``None`` keeps the shipped path.
         self.cver: Any = None
@@ -630,9 +632,11 @@ class _FrameAnalyzer:
         The second vehicle detector is asked first, on a frame whose map has a region and on the
         SECOND_FOLLOW_FRAMES sampled frames after one on which it added a vehicle.  Without the latter a
         vehicle that only it sees would be there on frames with smoke alone: all its rows would have smoke
-        and follow one another.  Its boxes join *detections*, and the helper boxes of *weaker* that double
-        one of them leave it; at a vehicle threshold above the default, its boxes under it join *weaker* (both
-        lists are changed in place).  On a second try it finds those it added already, so it adds nothing twice.
+        and follow one another.  Of two such frames in a row it looks at the first alone, and what it saw
+        there serves on both (:meth:`_second_vehicles`).  Its boxes join *detections*, and the helper boxes
+        of *weaker* that double one of them leave it; at a vehicle threshold above the default, its boxes
+        under it join *weaker* (both lists are changed in place).  On a second try it finds those it added
+        already, so it adds nothing twice.
         """
         if getattr(self, "second", None) is not None:
             region = cver.has_regions(raw, working, seq)        # the map of the frame is made first
@@ -662,14 +666,21 @@ class _FrameAnalyzer:
 
     def _second_vehicles(self, working: np.ndarray, detections: list[dict[str, Any]], weaker: list[dict[str, Any]],
                          seq: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """What the second detector adds; after a failure it is not asked again in this run."""
+        """What the second detector adds; after a failure it is not asked again in this run.
+
+        It never looks at two sampled frames in a row: on the one after a look, what it saw there is
+        compared with that frame's own vehicles.  So it looks at half as many, and the alarms of the
+        practice clips were as good.  A second try on a frame does not look again either.
+        """
+        looked_at, seen = getattr(self, "_second_look", None) or (None, None)
         try:
-            found = self.second.find(working, detections, weaker)
+            if looked_at is None or seq - looked_at > 1:
+                seen = self.second.look(working)
+                self._second_look = seq, seen
+            if seen is not None:
+                return self.second.compare(seen, detections, weaker)
         except Exception:  # noqa: BLE001 - it must never fail a run
             logger.debug("Second vehicle detector", exc_info=True)
-            found = None
-        if found is not None:
-            return found
         self.second = None
         self.second_failure = (f"it failed on sampled frame {seq + 1}; that frame and the rest used the first "
                                "detector alone")

@@ -19,6 +19,7 @@ from .test_smoke_map_gate import (  # noqa: F401  (fixtures)
     CAR_ROW,
     CAR_SMOKE,
     NOT_FOUND,
+    TRUCK,
     TRUCK_ROW,
     TRUCK_SMOKE,
     config,
@@ -88,6 +89,11 @@ def frame():
     return np.zeros((240, 320, 3), dtype=np.uint8)
 
 
+def added(made, known=(), helpers=()):
+    """``(vehicles, helper boxes)`` that it adds to these of the first detector on one frame."""
+    return made.compare(made.look(frame()), known, helpers)
+
+
 def box(x, y, w, h, vehicle_type='car'):
     return {'bbox': {'x': x, 'y': y, 'w': w, 'h': h}, 'vehicle_type': vehicle_type, 'confidence': 0.9}
 
@@ -114,7 +120,7 @@ def test_types_go_by_the_class_names_of_the_model(second):
     rows = [row((8 * i, 0, 8 * i + 6, 6), 0.9 - i / 100, name) for i, name in enumerate(TYPES)]
     rows += [row((0, 100, 50, 150), 0.99, name) for name in ('person', 'carriage', 'bicycle')]
     made = finder(second, *rows)
-    got, _below = made.find(frame(), [])
+    got, _below = added(made)
     assert [d['vehicle_type'] for d in got] == list(TYPES.values())
     (call,) = second.model.calls
     assert sorted(call['classes']) == sorted(NUMBER[name] for name in TYPES) and call['imgsz'] == 640
@@ -128,7 +134,7 @@ def test_known_vehicles_are_not_taken_again(second):
         row((60, 0, 160, 100), 0.8, 'truck'),       # IoU 0.25, 40 % inside: another vehicle
         row((10, 10, 40, 40), 0.7, 'car'),          # wholly inside the known box
     )
-    assert [d['vehicle_type'] for d in made.find(frame(), known)[0]] == ['truck']
+    assert [d['vehicle_type'] for d in added(made, known)[0]] == ['truck']
 
 
 @pytest.mark.parametrize('other, taken', [
@@ -140,19 +146,19 @@ def test_known_vehicles_are_not_taken_again(second):
 ])
 def test_the_limits_are_those_of_the_same_vehicle(second, other, taken):
     made = finder(second, row(other, 0.9, 'car'))
-    assert bool(made.find(frame(), [box(0, 0, 100, 100)])[0]) is taken
+    assert bool(added(made, [box(0, 0, 100, 100)])[0]) is taken
 
 
 def test_ninety_percent_inside_is_the_same_vehicle_and_less_is_not(second):
     known = [box(0, 0, 100, 100)]
-    assert finder(second, row((91, 0, 101, 100), 0.9, 'car')).find(frame(), known) == ([], [])
-    assert len(finder(second, row((92, 0, 112, 100), 0.9, 'car')).find(frame(), known)[0]) == 1
+    assert added(finder(second, row((91, 0, 101, 100), 0.9, 'car')), known) == ([], [])
+    assert len(added(finder(second, row((92, 0, 112, 100), 0.9, 'car')), known)[0]) == 1
 
 
 def test_of_two_of_its_own_boxes_on_one_vehicle_the_surer_stays(second):
     made = finder(second, row((200, 100, 300, 200), 0.4, 'car'), row((202, 100, 302, 200), 0.8, 'machinery vehicle'),
                   row((20, 20, 80, 80), 0.6, 'bus'))
-    assert [(d['vehicle_type'], d['confidence']) for d in made.find(frame(), [])[0]] == [('vehicle', 0.8), ('bus', 0.6)]
+    assert [(d['vehicle_type'], d['confidence']) for d in added(made)[0]] == [('vehicle', 0.8), ('bus', 0.6)]
 
 
 @pytest.mark.parametrize('threshold, listed, below', [
@@ -164,7 +170,7 @@ def test_of_two_of_its_own_boxes_on_one_vehicle_the_surer_stays(second):
 def test_above_the_default_threshold_the_rest_are_helper_boxes(second, threshold, listed, below):
     made = finder(second, row((0, 0, 50, 50), 0.66, 'car'), row((100, 0, 150, 50), 0.3, 'car'),
                   row((200, 0, 250, 50), 0.2, 'car'), conf_threshold=threshold)
-    got = made.find(frame(), [])
+    got = added(made)
     assert second.model.calls[0]['conf'] == pytest.approx(0.25)
     assert [[d['confidence'] for d in part] for part in got] == [listed, below]
 
@@ -172,8 +178,23 @@ def test_above_the_default_threshold_the_rest_are_helper_boxes(second, threshold
 def test_its_helper_boxes_leave_out_the_vehicles_of_the_first_one(second):
     made = finder(second, row((0, 0, 100, 100), 0.6, 'car'), row((200, 0, 300, 100), 0.6, 'bus'),
                   row((0, 140, 100, 240), 0.6, 'truck'), conf_threshold=0.75)
-    listed, below = made.find(frame(), [box(0, 0, 100, 100)], [box(200, 0, 100, 100)])
+    listed, below = added(made, [box(0, 0, 100, 100)], [box(200, 0, 100, 100)])
     assert listed == [] and [d['vehicle_type'] for d in below] == ['truck']
+
+
+def test_one_look_can_be_compared_again_and_gives_new_records_each_time(second):
+    """The records of a frame are changed further on; the next frame must not see that."""
+    made = finder(second, row((0, 0, 100, 100), 0.9, 'car'), row((200, 0, 300, 100), 0.8, 'bus'),
+                  row((0, 140, 100, 240), 0.6, 'truck'), conf_threshold=0.75)
+    seen = made.look(frame())
+    (_car, bus), (truck,) = made.compare(seen, [])
+    for record in (bus, truck):
+        record['bbox']['x'] = 7
+        record['vehicle_type'] = 'changed'
+    (bus,), (truck,) = made.compare(seen, [box(0, 0, 100, 100)])
+    assert (bus['vehicle_type'], bus['bbox']) == ('bus', {'x': 200, 'y': 0, 'w': 100, 'h': 100})
+    assert (truck['vehicle_type'], truck['bbox']) == ('truck', {'x': 0, 'y': 140, 'w': 100, 'h': 100})
+    assert (made.asked, made.failed, len(second.model.calls)) == (1, 0, 1), 'the looks are counted'
 
 
 # --------------------------------------------------------------------------- #
@@ -202,7 +223,7 @@ def test_its_vehicles_follow_the_first_ones_and_are_vehicles_like_them(networks,
     source = result['smoke_source']
     assert source['second_vehicle_detector'] == NAME and source['second_vehicle_detector_reason'] == ''
     assert result['vehicle_detector'] == {'model': 'yolo11n', 'reason': ''}
-    assert len(second.model.calls) == 8
+    assert len(second.model.calls) == 4
 
 
 def test_a_weak_box_of_the_first_one_that_it_doubles_is_no_helper_box(networks, monkeypatch, tmp_path, second):
@@ -235,7 +256,8 @@ def test_it_gets_the_frame_of_the_first_one(networks, monkeypatch, tmp_path, sec
     monkeypatch.setattr(ScriptedNetworks, 'predict', lambda self, image, conf, **kw: (
         seen.setdefault('first', []).append(image.copy()), first(self, image, conf, **kw))[1])
     run(monkeypatch, tmp_path, second(model=Looks(), enhance=True), frames=3)
-    assert len(seen['first']) == 3 and all((a == b).all() for a, b in zip(seen['first'], seen['second']))
+    assert (len(seen['first']), len(seen['second'])) == (3, 2)
+    assert all((a == b).all() for a, b in zip(seen['first'][::2], seen['second']))
 
 
 def test_off_the_result_says_nothing_of_it(networks, monkeypatch, tmp_path, second):
@@ -331,8 +353,46 @@ def test_it_is_asked_from_the_first_region_on_as_long_as_it_sees_its_vehicle(net
     model = Watches(TRACTOR)
     blobs = [[], [TRUCK_SMOKE], [ONE_PATCH], [TRUCK_SMOKE], [], [], [], []]
     result = clip_of(monkeypatch, tmp_path, second(model=model), blobs)
-    assert model.frames == list(range(1, 8)) == frames_with(result, 'vehicle')
+    assert model.frames == [1, 3, 5, 7] and frames_with(result, 'vehicle') == list(range(1, 8))
     assert frames_with(result, 'car') == list(range(8))
+
+
+@pytest.mark.parametrize('regions, looks', [
+    ([0, 1, 2, 3, 4, 5], [0, 2, 4]),
+    ([1, 2, 3, 4, 5], [1, 3, 5]),
+    ([0, 2, 3, 5], [0, 2, 5]),              # a frame without a region between two: both are looked at
+    ([0, 1, 3, 4, 5], [0, 3, 5]),           # and it starts anew after one
+])
+def test_it_never_looks_at_two_sampled_frames_in_a_row(networks, monkeypatch, tmp_path, second, regions, looks):
+    networks()
+    model = Watches()
+    clip_of(monkeypatch, tmp_path, second(model=model), [[TRUCK_SMOKE] if n in regions else [] for n in range(6)])
+    assert model.frames == looks
+
+
+@pytest.mark.parametrize('first_has_it', [(0, 2), (1, 3)], ids=['on the frames it looks at', 'on the others'])
+def test_boxes_that_serve_again_are_compared_with_the_vehicles_of_that_frame(networks, monkeypatch, tmp_path, second,
+                                                                             first_has_it):
+    networks()
+    model, truck = Watches(TRACTOR), (*TRUCK_ROW[:4], 0.9, TRUCK)
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([CAR_ROW, truck] if n in first_has_it else [CAR_ROW], [TRUCK_SMOKE]) for n in range(4)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model))
+    assert model.frames == [0, 2]
+    assert [v['frame_number'] for v in result['vehicles'] if v['bounding_box']['x'] == TRUCK_ROW[0]] == [0, 1, 2, 3]
+    assert [v['frame_number'] for v in result['vehicles'] if v['confidence'] == TRACTOR[4]] == [
+        n for n in range(4) if n not in first_has_it]
+
+
+def test_a_box_that_serves_again_counts_as_its_own_vehicle(networks, monkeypatch, tmp_path, second):
+    """Added on frame 1, it is followed until 3: there it is needed, though the first detector had it on 2."""
+    networks()
+    model, truck = Watches(TRACTOR), (*TRUCK_ROW[:4], 0.9, TRUCK)
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([CAR_ROW, truck] if n == 2 else [CAR_ROW], [] if n else [TRUCK_SMOKE]) for n in range(6)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(model=model))
+    assert model.frames == [0, 2, 4]
+    assert [v['frame_number'] for v in result['vehicles'] if v['confidence'] == TRACTOR[4]] == [0, 1, 3, 4, 5]
 
 
 class Passes(Watches):
@@ -347,18 +407,19 @@ class Passes(Watches):
         return found if self.frames[-1] in self.there else ScriptedYolo([]).predict(image, conf)
 
 
-@pytest.mark.parametrize('there, asked', [
-    ((1,), [1, 2, 3]),                  # two frames without it, then not any more
-    ((1, 3), [1, 2, 3, 4, 5]),          # seen again on the second: followed on
-    ((1, 2, 3, 4), [1, 2, 3, 4, 5, 6]),
-    ((), [1]),                          # nothing of its own: nothing to follow
+@pytest.mark.parametrize('there, looks, listed', [
+    ((1,), [1, 3], [1, 2]),                     # its box serves on 2 as well; 3 and 4 are without it
+    ((1, 3), [1, 3, 5], [1, 2, 3, 4]),          # seen again on 3: followed on
+    ((1, 2, 3, 4), [1, 3, 5], [1, 2, 3, 4]),
+    ((), [1], []),                              # nothing of its own: nothing to follow
 ])
-def test_it_follows_its_vehicle_until_two_frames_are_without_it(networks, monkeypatch, tmp_path, second, there, asked):
+def test_it_follows_its_vehicle_until_two_frames_are_without_it(networks, monkeypatch, tmp_path, second, there, looks,
+                                                                listed):
     networks()
     model = Passes(*there)
     result = clip_of(monkeypatch, tmp_path, second(model=model), [[], [TRUCK_SMOKE]] + [[]] * 7)
-    assert model.frames == asked
-    assert frames_with(result, 'vehicle') == list(there)
+    assert model.frames == looks
+    assert frames_with(result, 'vehicle') == listed
 
 
 def test_a_box_the_first_one_has_already_is_not_followed(networks, monkeypatch, tmp_path, second):
@@ -386,7 +447,8 @@ def test_a_tractor_smoking_in_bursts_is_one_vehicle(networks, monkeypatch, tmp_p
     assert len({v['track_index'] for v in of_type(result, 'vehicle')}) == 1
 
 
-def test_a_second_try_on_a_followed_frame_changes_nothing(networks, monkeypatch, tmp_path, second):
+@pytest.mark.parametrize('failing', [2, 3], ids=['its boxes serve again', 'it looks at the frame'])
+def test_a_second_try_on_a_followed_frame_changes_nothing(networks, monkeypatch, tmp_path, second, failing):
     from mlcore.smoke_map_source import MapSource
 
     networks()
@@ -394,14 +456,14 @@ def test_a_second_try_on_a_followed_frame_changes_nothing(networks, monkeypatch,
 
     def fails_once(self, boxes):
         calls.append(1)
-        if len(calls) == 3:                 # the third frame, one asked only to follow
+        if len(calls) == failing:           # without a region: there only to follow
             raise RuntimeError('out of memory')
         return planes(self, boxes)
 
     monkeypatch.setattr(MapSource, 'plume_regions', fails_once)
     result = clip_of(monkeypatch, tmp_path, second(model=model), [[TRUCK_SMOKE]] + [[]] * 5)
     assert result['smoke_source']['status'] == 'smoke_map'
-    assert model.frames == [0, 1, 2, 2, 3, 4, 5]
+    assert len(calls) == 7 and model.frames == [0, 2, 4]
     assert frames_with(result, 'vehicle') == list(range(6))
 
 
@@ -428,11 +490,11 @@ def test_the_map_still_runs_once_a_frame(networks, monkeypatch, tmp_path, second
     assert seen == list(range(6))
 
 
-@pytest.mark.parametrize('there, asked', [((), [0, 1, 4, 5, 6, 7]), (range(8), list(range(8)))],
+@pytest.mark.parametrize('there, looks', [((), [0, 4, 6]), (range(8), [0, 2, 4, 6])],
                          ids=['nothing of its own', 'a tractor, which it follows'])
-def test_a_frame_that_the_map_skips_is_asked_if_the_one_before_was(networks, monkeypatch, tmp_path, second,
-                                                                   there, asked):
-    """It takes over that one's regions, so a vehicle only this detector sees has a hit there too."""
+def test_a_frame_that_the_map_skips_has_its_boxes_of_the_one_before(networks, monkeypatch, tmp_path, second,
+                                                                    there, looks):
+    """It takes over that one's regions too, so a vehicle only this detector sees has a hit there as well."""
     seen, model = [], Passes(*there)
 
     def grid(raw):
@@ -443,7 +505,7 @@ def test_a_frame_that_the_map_skips_is_asked_if_the_one_before_was(networks, mon
     blobs = [[TRUCK_SMOKE], [], [], [TRUCK_SMOKE], [TRUCK_SMOKE], [], [TRUCK_SMOKE], [TRUCK_SMOKE]]
     result = clip_of(monkeypatch, tmp_path, second(model=model, smoke_map_stride='2'), blobs)
     assert seen == [0, 2, 4, 6], 'the map itself still skips it'
-    assert model.frames == asked
+    assert model.frames == looks
     assert frames_with(result, 'vehicle') == list(there)
     assert frames_with(result, 'vehicle', smoking=True) == ([0, 1, 4, 5, 6, 7] if there else [])
 
@@ -454,7 +516,7 @@ def test_with_a_map_on_every_other_frame_it_follows_over_the_frames_between(netw
     model = Watches(TRACTOR)
     blobs = [[], [TRUCK_SMOKE], [TRUCK_SMOKE]] + [[]] * 5
     result = clip_of(monkeypatch, tmp_path, second(model=model, smoke_map_stride='2'), blobs)
-    assert model.frames == list(range(2, 8)) == frames_with(result, 'vehicle')
+    assert model.frames == [2, 4, 6] and frames_with(result, 'vehicle') == list(range(2, 8))
 
 
 def test_a_map_that_needs_a_second_try_adds_each_vehicle_once(networks, monkeypatch, tmp_path, second):
@@ -477,7 +539,7 @@ def test_it_is_asked_in_full_precision_on_every_device(second, device):
     """In half precision a practice clip's smoke went to another vehicle than the smoking one."""
     made = finder(second, row((0, 0, 50, 50), 0.66, 'car'))
     made.device = device
-    assert made.find(frame(), [])[0]
+    assert made.look(frame())
     (call,) = second.model.calls
     assert 'quantize' not in call and 'half' not in call and call['imgsz'] == 640
 
@@ -511,6 +573,17 @@ def test_a_second_try_adds_its_helper_box_once(networks, monkeypatch, tmp_path, 
     assert result['smoke_source']['status'] == 'smoke_map'
     assert seen == [2] * 5
     assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 4
+
+
+def test_its_helper_boxes_that_serve_again_are_compared_with_those_of_that_frame(networks, monkeypatch, tmp_path,
+                                                                                 second):
+    """The first detector's weak box is there on every other frame, and stays the only one there."""
+    networks()
+    clip = scripted_clip(monkeypatch, tmp_path, [
+        ([CAR_ROW, TRUCK_ROW] if n % 2 else [CAR_ROW], [TRUCK_SMOKE]) for n in range(6)])
+    result = P.analyze_media(clip, tmp_path / 'out', second(TRACTOR, conf_threshold=0.75))
+    assert len(second.model.calls) == 3
+    assert result['smoke_persistence']['helper_boxes']['boxes_considered'] == 6
 
 
 def test_its_helper_box_is_followed_too(networks, monkeypatch, tmp_path, second):
@@ -570,11 +643,11 @@ def test_an_error_on_a_frame_ends_it_for_the_rest_of_the_run(networks, monkeypat
     alone = without_it(monkeypatch, tmp_path, second)
     caplog.clear()
     result = run(monkeypatch, tmp_path, second(TRACTOR, broken_from=3))
-    assert [v['frame_number'] for v in of_type(result, 'vehicle')] == [0, 1, 2]
+    assert [v['frame_number'] for v in of_type(result, 'vehicle')] == [0, 1, 2, 3, 4, 5], 'three looks, twice each'
     assert [v['bounding_box'] for v in of_type(result, 'car')] == [v['bounding_box'] for v in of_type(alone, 'car')]
     assert len(second.model.calls) == 4, 'not asked again'
     assert result['smoke_source']['second_vehicle_detector'] is None
-    assert 'failed on sampled frame 4' in result['smoke_source']['second_vehicle_detector_reason']
+    assert 'failed on sampled frame 7' in result['smoke_source']['second_vehicle_detector_reason']
     assert [r.levelname for r in caplog.records if 'Second vehicle detector' in r.getMessage()] == ['WARNING']
     assert result['smoke_detector'] == alone['smoke_detector'], 'the first one did not fail'
 

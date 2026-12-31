@@ -661,10 +661,12 @@ once the motion reader has corrected it (where the map runs on every other frame
 such a one takes its regions over and is asked as well) and, once it has added a vehicle of its
 own, on the two sampled frames after that one as well: it follows the vehicle until two frames in
 a row are without it. So a tractor or a machine is counted over the frames it is seen on, not only
-over those with smoke. It sees the same picture as the first detector, at 640 pixels, and is asked
-for boxes from confidence 0.25 (`smoke_map_second_conf`). At a vehicle threshold above the default
-of 0.35 its boxes are listed from that threshold on, and those under it are helper boxes like the
-first detector's: never listed unless they smoke. Of these classes only:
+over those with smoke. It never looks at two sampled frames in a row: on the second one its boxes
+of the first serve once more, compared again with what the first detector sees there. It sees the
+same picture as the first detector, at 640 pixels, and is asked for boxes from confidence 0.25
+(`smoke_map_second_conf`). At a vehicle threshold above the default of 0.35 its boxes are listed
+from that threshold on, and those under it are helper boxes like the first detector's: never listed
+unless they smoke. Of these classes only:
 
 | Its class | Listed as |
 |---|---|
@@ -680,11 +682,11 @@ vehicles like any: tracked, given smoke, listed, their plates read, counted. A h
 is the same vehicle as one of them is dropped. Photos and the other smoke sources do not use it.
 
 **Without a GPU it is left out, and so is the motion reader**, because a video there is read
-about half as fast with both: this detector takes it from 2.8 sampled frames a second to 1.7 on
-the machine it was timed on, the reader adds about 190 ms for a map that it reads, and the
-requirement is 5 a second. `smoke_source` then has the reason in `second_vehicle_detector_reason`
-and in `motion_reader`, and smoke has to reach the strengths for the plain map.
-`smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs both there too.
+about half as fast with both. When it was timed, this detector still looked at every frame it was
+asked on, and took the video from 2.8 sampled frames a second to 1.7; the reader adds about 190 ms
+for a map that it reads, and the requirement is 5 a second. `smoke_source` then has the reason in
+`second_vehicle_detector_reason` and in `motion_reader`, and smoke has to reach the strengths for
+the plain map. `smoke_extras_on_cpu` (`ASG_SMOKE_EXTRAS_ON_CPU=1`) runs both there too.
 
 If its file is missing or does not verify, does not load, or it fails on a frame, the run goes
 on with the first detector alone and never fails because of it. For a video on the smoke map

@@ -44,7 +44,8 @@ SECOND_VEHICLE_CLASSES: dict[str, str] = {
 #: The second detector's input size.
 SECOND_IMGSZ = 640
 #: Sampled frames without a vehicle of its own after which the second detector is no longer asked
-#: for that reason (``mlcore.pipeline._FrameAnalyzer._ask_source``).
+#: for that reason (``mlcore.pipeline._FrameAnalyzer._ask_source``).  Its boxes of the frame before
+#: that serve once more count like new ones.
 SECOND_FOLLOW_FRAMES = 2
 
 #: A helper box overlapping a kept box this much is the same vehicle (any class).
@@ -349,6 +350,10 @@ class SecondVehicleDetector(VehicleDetector):
     COCO has no class for a tractor or a machine, and the first detector misses some
     motorcycles seen from close by; their smoke then goes to the neighbour.  What this one
     adds to the first one's detections are vehicles like those.
+
+    :meth:`look` and :meth:`compare` are two steps, because the boxes of one look serve on two
+    sampled frames in a row (``mlcore.pipeline._FrameAnalyzer._second_vehicles``).  ``asked`` and
+    ``failed`` count the looks alone.
     """
 
     def __init__(self, config: MLConfig) -> None:
@@ -374,28 +379,31 @@ class SecondVehicleDetector(VehicleDetector):
         # Full precision: in half precision, though faster, smoke moved to another vehicle on a practice clip.
         return self.classes, {"imgsz": SECOND_IMGSZ}
 
-    def find(self, frame_bgr: np.ndarray, known: list[dict[str, Any]],
-             helpers: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
-        """``(vehicles, helper boxes)`` this frame has beyond *known* and *helpers*, surest first;
-        ``None``: the model failed.
+    def look(self, frame_bgr: np.ndarray) -> list[tuple[float, dict[str, Any]]] | None:
+        """``[(raw score, vehicle)]`` on this picture from ``smoke_map_second_conf`` on, surest first;
+        ``None``: the model failed."""
+        failed = self.failed
+        seen = self._scored(frame_bgr, float(self.config.smoke_map_second_conf))
+        return seen if self.failed == failed else None
+
+    def compare(self, seen: list[tuple[float, dict[str, Any]]], known: list[dict[str, Any]],
+                helpers: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """``(vehicles, helper boxes)`` of a :meth:`look` beyond *known* and *helpers*, surest first.
 
         Vehicles are its boxes from ``smoke_map_second_conf`` on, and at a vehicle threshold above
         the default from that threshold on; those under it are helper boxes, as the first
         detector's are.  One vehicle, one box: a box that is the same vehicle
         (:func:`_same_vehicle`) as one of *known* or as a surer one of this model is left out, a
-        helper box also when it is the same as one of *helpers*.
+        helper box also when it is the same as one of *helpers*.  New records each time: those of
+        a frame are changed further on, and *seen* serves on the next one again.
         """
         conf = float(self.config.smoke_map_second_conf)
         raised = float(self.config.conf_threshold)
         listed_from = max(conf, raised) if raised > MAX_VEHICLE_THRESHOLD else conf
-        failed = self.failed
-        scored = self._scored(frame_bgr, conf)
-        if self.failed != failed:
-            return None
         found: list[dict[str, Any]] = []
         below: list[dict[str, Any]] = []
-        for score, d in scored:
+        for score, d in seen:
             into, others = (found, ()) if score >= listed_from else (below, helpers)
             if not any(_same_vehicle(d["bbox"], k["bbox"]) for k in (*known, *others, *found, *below)):
-                into.append(d)
+                into.append({**d, "bbox": dict(d["bbox"])})
         return found, below
