@@ -1,8 +1,9 @@
 # AutoSmokeGuard — Backend
 
-Django REST API for AutoSmokeGuard: upload traffic images/video, run a YOLO
-vehicle-detection + U-Net smoke-segmentation pipeline, review per-vehicle
-emission severity, and download a PDF report. This document covers the
+Django REST API for AutoSmokeGuard: upload traffic images/video, find vehicles
+with YOLO and exhaust smoke with a DINOv3-based smoke map, review per-vehicle
+emission severity, and download a PDF report. SmokeUNet and DB-Net are only the
+backup when the smoke map cannot run. This document covers the
 backend in isolation; see the [root README](../README.md) for the one-command
 launcher and a whole-system view, and [`API_CONTRACT.md`](../API_CONTRACT.md)
 for the frozen wire format.
